@@ -16,6 +16,9 @@ static int fails;
 - (void)_mwLayerChanged { self.changes++; }
 @end
 
+@interface NSWindow (TestViewsNeedDisplay)
+- (BOOL)viewsNeedDisplay;
+@end
 @interface NSView (TestDisplayLink)
 - (CADisplayLink *)displayLinkWithTarget:(id)target selector:(SEL)selector;
 @end
@@ -177,7 +180,7 @@ int main(void) {
         [win orderFront:nil];
         [win display];
         CHECK(ulv.updateCalls >= 1);
-        CHECK(!win.viewsNeedDisplay);
+        CHECK(![win viewsNeedDisplay]);
 
         /* CALayer.mask (rounded body + CAShapeLayer arrow using relativeCurveToPoint:) */
         CALayer *bodyMask = [CALayer layer];
