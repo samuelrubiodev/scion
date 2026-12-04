@@ -3,6 +3,7 @@
  * NSEvents sent with -sendEvent: (or queued for -nextEventMatchingMask: when the app pulls events itself); window changes
  * (resize, focus, close...) become delegate calls and notifications, like AppKit does inside its event loop. */
 #import "internal.h"
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -58,6 +59,7 @@ void mw_screens_changed(void) {
 }
 + (NSScreen *)deepestScreen { return [self mainScreen]; }
 + (BOOL)screensHaveSeparateSpaces { return NO; }
+- (CADisplayLink *)displayLinkWithTarget:(id)target selector:(SEL)selector { return [CADisplayLink displayLinkWithTarget:target selector:selector]; }
 - (NSRect)frame { return _frame; }
 - (NSRect)visibleFrame { return _visible; }
 - (CGFloat)backingScaleFactor { return _scale; }
@@ -237,9 +239,62 @@ NSEvent *mw_run_event_monitors(NSEvent *e) {
     [NSApp performSelector:@selector(_mwSetCurrentEvent:) withObject:e];
     return e;
 }
+/* opt-in UI/render profiler (SCION_UI_PROF=1) */
+static int g_prof_init = -1;
+static uint64_t g_prof_renders, g_prof_pixels, g_prof_inval[5], g_prof_ev[5];
+static double g_prof_render_ms, g_prof_render_max_ms, g_prof_last_dump;
+static void ui_prof_dump(const char *tag) {
+    if (!g_prof_renders && !g_prof_inval[0] && !g_prof_inval[1] && !g_prof_ev[0]) return;
+    double avg = g_prof_renders ? g_prof_render_ms / g_prof_renders : 0;
+    fprintf(stderr, "[ui-prof %s] renders=%llu avg=%.2fms max=%.2fms total=%.1fms px=%llu "
+                    "inval(disp=%llu layer=%llu layout=%llu supp=%llu updLayer=%llu) "
+                    "ev(move=%llu coal=%llu enter=%llu exit=%llu click=%llu)\n",
+            tag, (unsigned long long)g_prof_renders, avg, g_prof_render_max_ms, g_prof_render_ms,
+            (unsigned long long)g_prof_pixels,
+            (unsigned long long)g_prof_inval[0], (unsigned long long)g_prof_inval[1],
+            (unsigned long long)g_prof_inval[2], (unsigned long long)g_prof_inval[3],
+            (unsigned long long)g_prof_inval[4],
+            (unsigned long long)g_prof_ev[0], (unsigned long long)g_prof_ev[1],
+            (unsigned long long)g_prof_ev[2], (unsigned long long)g_prof_ev[3],
+            (unsigned long long)g_prof_ev[4]);
+    fflush(stderr);
+}
+static void ui_prof_atexit(void) { ui_prof_dump("exit"); }
+int mw_ui_prof_enabled(void) {
+    if (g_prof_init < 0) {
+        const char *v = getenv("SCION_UI_PROF");
+        g_prof_init = (v && v[0] && strcmp(v, "0") != 0) ? 1 : 0;
+        if (g_prof_init) { g_prof_last_dump = CACurrentMediaTime(); atexit(ui_prof_atexit); }
+    }
+    return g_prof_init;
+}
+void mw_ui_prof_render(double ms, uint64_t pixels) {
+    g_prof_renders++; g_prof_render_ms += ms; g_prof_pixels += pixels;
+    if (ms > g_prof_render_max_ms) g_prof_render_max_ms = ms;
+    double now = CACurrentMediaTime();
+    if (now - g_prof_last_dump >= 5.0) { g_prof_last_dump = now; ui_prof_dump("5s"); }
+}
+void mw_ui_prof_inval(int kind) { if (kind >= 0 && kind < 5) g_prof_inval[kind]++; }
+void mw_ui_prof_event(int kind) { if (kind >= 0 && kind < 5) g_prof_ev[kind]++; }
 static void dispatch_input(NSEvent *e) {
-    if (g_collect) { if (!g_queue) g_queue = [[NSMutableArray alloc] init]; [g_queue addObject:e]; }
-    else [NSApp sendEvent:e];
+    if (mw_ui_prof_enabled()) {
+        NSEventType t = e.type;
+        if (t == NSEventTypeMouseMoved) mw_ui_prof_event(0);
+        else if (t == NSEventTypeLeftMouseDown || t == NSEventTypeRightMouseDown) mw_ui_prof_event(4);
+    }
+    if (g_collect) {
+        if (!g_queue) g_queue = [[NSMutableArray alloc] init];
+        if (e.type == NSEventTypeMouseMoved && [g_queue count]) {
+            NSEvent *last = [g_queue lastObject];
+            if (last.type == NSEventTypeMouseMoved && last.windowNumber == e.windowNumber && last.modifierFlags == e.modifierFlags) {
+                e->_dx += last->_dx; e->_dy += last->_dy;
+                [g_queue replaceObjectAtIndex:[g_queue count] - 1 withObject:e];
+                if (mw_ui_prof_enabled()) mw_ui_prof_event(1);
+                return;
+            }
+        }
+        [g_queue addObject:e];
+    } else [NSApp sendEvent:e];
 }
 static BOOL g_check_active;
 static void handle(const MwEvent *h) {
