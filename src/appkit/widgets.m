@@ -55,6 +55,8 @@ C(systemPurpleColor, 0.749, 0.353, 0.949, 1) C(systemTealColor, 0.353, 0.784, 0.
 C(systemBrownColor, 0.675, 0.557, 0.408, 1) C(systemGrayColor, 0.596, 0.596, 0.616, 1) C(systemMintColor, 0.4, 0.831, 0.812, 1)
 C(systemCyanColor, 0.392, 0.824, 1, 1) C(labelColor, 1, 1, 1, 0.85) C(secondaryLabelColor, 1, 1, 1, 0.55) C(tertiaryLabelColor, 1, 1, 1, 0.25)
 C(quaternaryLabelColor, 1, 1, 1, 0.1) C(textColor, 1, 1, 1, 1) C(textBackgroundColor, 0.118, 0.118, 0.118, 1)
+C(systemFillColor, 0.47, 0.47, 0.50, 0.36) C(secondarySystemFillColor, 0.47, 0.47, 0.50, 0.32)
+C(tertiarySystemFillColor, 0.46, 0.46, 0.50, 0.24) C(quaternarySystemFillColor, 0.46, 0.46, 0.50, 0.18)
 C(windowBackgroundColor, 0.196, 0.196, 0.196, 1) C(controlColor, 1, 1, 1, 0.25) C(controlBackgroundColor, 0.118, 0.118, 0.118, 1)
 C(controlTextColor, 1, 1, 1, 0.85) C(disabledControlTextColor, 1, 1, 1, 0.25) C(controlAccentColor, 0.039, 0.518, 1, 1)
 C(selectedControlColor, 0, 0.345, 0.816, 1) C(selectedTextBackgroundColor, 0.247, 0.388, 0.545, 1) C(separatorColor, 1, 1, 1, 0.1)
@@ -312,12 +314,50 @@ static BOOL is_text(NSString *t) { return [t isEqualToString:NSPasteboardTypeStr
 }
 - (NSData *)dataForType:(NSPasteboardType)t { return [[self stringForType:t] dataUsingEncoding:NSUTF8StringEncoding]; }
 - (BOOL)writeObjects:(NSArray *)o {
-    for (id x in o) if ([x isKindOfClass:[NSString class]]) return [self setString:x forType:NSPasteboardTypeString];
+    for (id x in o) {
+        if ([x isKindOfClass:[NSString class]]) return [self setString:x forType:NSPasteboardTypeString];
+        if ([x isKindOfClass:[NSPasteboardItem class]]) {
+            NSString *s = [x stringForType:NSPasteboardTypeString] ?: [x stringForType:NSStringPboardType] ?: [x stringForType:@"public.plain-text"];
+            if (s) return [self setString:s forType:NSPasteboardTypeString];
+        }
+    }
     return NO;
 }
 - (NSArray *)readObjectsForClasses:(NSArray *)c options:(NSDictionary *)o { NSString *s = [self stringForType:NSPasteboardTypeString]; return s ? @[s] : @[]; }
 - (NSPasteboardType)availableTypeFromArray:(NSArray *)t { for (NSString *x in t) if (is_text(x) && [self stringForType:x]) return x; return nil; }
 - (BOOL)canReadObjectForClasses:(NSArray *)c options:(NSDictionary *)o { return [self stringForType:NSPasteboardTypeString] != nil; }
+@end
+@implementation NSPasteboardItem { NSMutableDictionary *_data; NSMutableArray *_types; }
+- (instancetype)init { if ((self = [super init])) { _data = [[NSMutableDictionary alloc] init]; _types = [[NSMutableArray alloc] init]; } return self; }
+- (void)dealloc { [_data release]; [_types release]; [super dealloc]; }
+- (NSArray<NSPasteboardType> *)types { return [[_types copy] autorelease]; }
+- (BOOL)setData:(NSData *)d forType:(NSPasteboardType)t {
+    if (!t || !d) return NO;
+    if (![_types containsObject:t]) [_types addObject:t];
+    _data[t] = [[d copy] autorelease];
+    return YES;
+}
+- (BOOL)setString:(NSString *)s forType:(NSPasteboardType)t {
+    NSData *d = [s dataUsingEncoding:NSUTF8StringEncoding];
+    return d ? [self setData:d forType:t] : NO;
+}
+- (BOOL)setPropertyList:(id)p forType:(NSPasteboardType)t {
+    NSData *d = p ? [NSPropertyListSerialization dataWithPropertyList:p format:NSPropertyListXMLFormat_v1_0 options:0 error:NULL] : nil;
+    return d ? [self setData:d forType:t] : NO;
+}
+- (NSData *)dataForType:(NSPasteboardType)t { return t ? _data[t] : nil; }
+- (NSString *)stringForType:(NSPasteboardType)t {
+    NSData *d = [self dataForType:t];
+    return d ? [[[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding] autorelease] : nil;
+}
+- (id)propertyListForType:(NSPasteboardType)t {
+    NSData *d = [self dataForType:t];
+    return d ? [NSPropertyListSerialization propertyListWithData:d options:0 format:NULL error:NULL] : nil;
+}
+- (NSPasteboardType)availableTypeFromArray:(NSArray<NSPasteboardType> *)ts {
+    for (NSPasteboardType t in ts) if (_data[t]) return t;
+    return nil;
+}
 @end
 
 /* ======================================================================= NSAlert (a Windows message box), panels */
@@ -948,8 +988,9 @@ SET_VAL(Bordered, _bordered, BOOL)
 - (BOOL)resignFirstResponder { self.needsDisplay = YES; return YES; }
 - (void)selectText:(id)s { [self.window makeFirstResponder:self]; }
 - (BOOL)validateUserInterfaceItem:(id)i { return YES; }
-- (void)mouseDown:(NSEvent *)e { if (_editable || _selectable) [self.window makeFirstResponder:self]; }
-- (void)mouseUp:(NSEvent *)e { }
+- (void)mouseDown:(NSEvent *)e { if (_editable || _selectable) [self.window makeFirstResponder:self]; else [self.nextResponder mouseDown:e]; }
+- (void)mouseDragged:(NSEvent *)e { if (!_editable && !_selectable) [self.nextResponder mouseDragged:e]; }
+- (void)mouseUp:(NSEvent *)e { if (!_editable && !_selectable) [self.nextResponder mouseUp:e]; }
 /* minimal editing: typing appends, Backspace deletes the last character, Return sends the action */
 - (void)keyDown:(NSEvent *)e { if (_editable) [self interpretKeyEvents:@[e]]; else [super keyDown:e]; }
 - (void)_mwChanged {
@@ -1351,8 +1392,9 @@ SET_OBJ(Image, _image, NSImage *)
 SET_OBJ(ContentTintColor, _contentTintColor, NSColor *)
 SET_VAL(ImageScaling, _imageScaling, NSImageScaling)
 - (NSSize)intrinsicContentSize { return _image ? _image.size : NSMakeSize(-1, -1); }
-- (void)mouseDown:(NSEvent *)e { }
-- (void)mouseUp:(NSEvent *)e { }
+- (void)mouseDown:(NSEvent *)e { if (self.action) [super mouseDown:e]; else [self.nextResponder mouseDown:e]; }
+- (void)mouseDragged:(NSEvent *)e { if (self.action) [super mouseDragged:e]; else [self.nextResponder mouseDragged:e]; }
+- (void)mouseUp:(NSEvent *)e { if (self.action) [super mouseUp:e]; else [self.nextResponder mouseUp:e]; }
 - (void)drawRect:(NSRect)r {
     if (!_image) return;
     NSRect b = self.bounds;

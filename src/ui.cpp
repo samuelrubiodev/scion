@@ -115,6 +115,7 @@ struct Win {
     int clicks = 0; uint64_t last_click = 0; int click_btn = -1, clickx = 0, clicky = 0;
     std::mutex pmu; std::vector<uint32_t> px; int pw = 0, ph = 0; /* UI_PRESENT: what WM_PAINT shows */
     bool layered = false;     /* UI_W_TRANSPARENT: the pixels go to UpdateLayeredWindow instead */
+    bool ignores_mouse = false;
 };
 static std::mutex g_wmu;
 static std::vector<Win *> g_wins;
@@ -306,6 +307,8 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM wp, LPARAM l) {
     case WM_RBUTTONDOWN: SetCapture(h); mouse_event(w, UI_EV_MOUSE_DOWN, l, 1, wp); return 0;
     case WM_MBUTTONDOWN: SetCapture(h); mouse_event(w, UI_EV_MOUSE_DOWN, l, 2, wp); return 0;
     case WM_XBUTTONDOWN: SetCapture(h); mouse_event(w, UI_EV_MOUSE_DOWN, l, 2 + HIWORD(wp), wp); return TRUE;
+    case WM_NCHITTEST: if (w->ignores_mouse) return HTTRANSPARENT; break;
+    case WM_CAPTURECHANGED: w->lastx = INT32_MIN; return 0;
     case WM_LBUTTONUP: ReleaseCapture(); mouse_event(w, UI_EV_MOUSE_UP, l, 0, wp); return 0;
     case WM_RBUTTONUP: ReleaseCapture(); mouse_event(w, UI_EV_MOUSE_UP, l, 1, wp); return 0;
     case WM_MBUTTONUP: ReleaseCapture(); mouse_event(w, UI_EV_MOUSE_UP, l, 2, wp); return 0;
@@ -469,7 +472,7 @@ static void tray_click(int id, int button) {
 }
 static LRESULT CALLBACK trayproc(HWND h, UINT m, WPARAM wp, LPARAM l) {
     if (m == WM_TRAY) {
-        if (l == WM_LBUTTONDOWN) tray_click((int)wp, 0);
+        if (l == WM_LBUTTONUP) tray_click((int)wp, 0);
         else if (l == WM_RBUTTONUP) tray_click((int)wp, 1);
         return 0;
     }
@@ -792,11 +795,11 @@ static A ui_thread_op(Req *q) {
             return 0;
         }
         case UI_W_SHOW:
-            if (!q->c) ShowWindow(w->hwnd, SW_HIDE);
+            if (!q->c) { if (GetCapture() == w->hwnd) ReleaseCapture(); ShowWindow(w->hwnd, SW_HIDE); }
             else if (q->c == 1) ShowWindow(w->hwnd, IsWindowVisible(w->hwnd) ? SW_SHOWNOACTIVATE : SW_SHOWNA);
             else { ShowWindow(w->hwnd, SW_SHOW); SetForegroundWindow(w->hwnd); SetFocus(w->hwnd); }
             return 0;
-        case UI_W_CLOSE: DestroyWindow(w->hwnd); w->hwnd = nullptr; return 0;
+        case UI_W_CLOSE: if (GetCapture() == w->hwnd) ReleaseCapture(); DestroyWindow(w->hwnd); w->hwnd = nullptr; return 0;
         case UI_W_MINIMIZE: ShowWindow(w->hwnd, q->c ? SW_MINIMIZE : SW_RESTORE); return 0;
         case UI_W_FULLSCREEN: set_fullscreen(w, q->c != 0); return 0;
         case UI_W_MIN_SIZE: w->minw = (int)q->c; w->minh = (int)q->d; return 0;
@@ -825,6 +828,14 @@ static A ui_thread_op(Req *q) {
             LONG_PTR ex = GetWindowLongPtrW(w->hwnd, GWL_EXSTYLE);
             SetWindowLongPtrW(w->hwnd, GWL_EXSTYLE, on ? ex | WS_EX_LAYERED : ex & ~WS_EX_LAYERED);
             if (on) PostMessageW(w->hwnd, WM_LAYERED_UPDATE, 0, 0); else InvalidateRect(w->hwnd, nullptr, FALSE);
+            return 0;
+        }
+        case UI_W_IGNORES_MOUSE: {
+            bool on = q->c != 0;
+            w->ignores_mouse = on;
+            LONG_PTR ex = GetWindowLongPtrW(w->hwnd, GWL_EXSTYLE);
+            SetWindowLongPtrW(w->hwnd, GWL_EXSTYLE, on ? ex | WS_EX_TRANSPARENT : ex & ~WS_EX_TRANSPARENT);
+            if (on && GetCapture() == w->hwnd) ReleaseCapture();
             return 0;
         }
         }

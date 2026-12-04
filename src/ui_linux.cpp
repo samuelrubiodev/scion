@@ -408,6 +408,7 @@ static A ui_thread_op(Req *q) {
             return 0;
         case UI_W_CURSOR_HIDDEN: w->cursor_hidden = q->c != 0; return 0;
         case UI_W_TRANSPARENT: return 0;   /* ponytail: opaque */
+        case UI_W_IGNORES_MOUSE: return 0;
         }
         return -1;
     }

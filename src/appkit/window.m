@@ -18,7 +18,7 @@ static NSRect px2pt(int x, int y, int w, int h, CGFloat sc) {
 /* ======================================================================= NSWindow */
 @interface NSWindow () {
     uint32_t _wid; uint64_t _hwnd; MwWindowInfo _info; NSRect _frameRect, _contentRect; CGFloat _scale;
-    BOOL _isKey, _isVisible, _isMini, _isFS, _closed, _needsRender; NSString *_frameAutosaveName; NSResponder *_first; NSView *_mouseDownView; NSMutableSet *_inside; NSRect _unzoomed;
+    BOOL _isKey, _isVisible, _isMini, _isFS, _closed, _needsRender, _accessibilityElement, _ignoresMouseEvents; NSString *_frameAutosaveName; NSResponder *_first; NSView *_mouseDownView; NSMutableSet *_inside; NSRect _unzoomed;
 }
 @end
 
@@ -39,6 +39,13 @@ static const struct { const char *sel; NSString *const *name; } g_window_notes[]
 @implementation NSWindow
 + (BOOL)allowsAutomaticWindowTabbing { return NO; }
 + (void)setAllowsAutomaticWindowTabbing:(BOOL)f { }
+- (BOOL)isAccessibilityElement { return _accessibilityElement; }
+- (void)setAccessibilityElement:(BOOL)b { _accessibilityElement = b; }
+- (BOOL)ignoresMouseEvents { return _ignoresMouseEvents; }
+- (void)setIgnoresMouseEvents:(BOOL)f {
+    _ignoresMouseEvents = f;
+    ui(UI_WINDOW_SET, _wid, UI_W_IGNORES_MOUSE, f ? 1 : 0, 0, 0);
+}
 + (NSRect)frameRectForContentRect:(NSRect)r styleMask:(NSWindowStyleMask)s {
     if (!(s & NSWindowStyleMaskTitled) || (s & NSWindowStyleMaskFullScreen)) return r;
     return NSMakeRect(r.origin.x - g_insets.width / 2, r.origin.y - g_insets.width / 2, r.size.width + g_insets.width, r.size.height + g_insets.height);
@@ -149,6 +156,7 @@ static const struct { const char *sel; NSString *const *name; } g_window_notes[]
             [self becomeKeyWindow]; [self becomeMainWindow];
         } else if (!e->a && _isKey) {
             _isKey = NO;
+            [_mouseDownView release]; _mouseDownView = nil;
             [self resignKeyWindow]; [self resignMainWindow];
             mw_tracking_update(self, nil, YES);
         }
@@ -305,6 +313,7 @@ static void set_size_limit(NSWindow *w, uint32_t wid, int what, NSSize s, CGFloa
 - (void)_mwShow:(int)how {
     if (_closed) return;
     BOOL was = _isVisible;
+    if (!how) { [_mouseDownView release]; _mouseDownView = nil; }
     ui(UI_WINDOW_SET, _wid, UI_W_SHOW, (uint64_t)how, 0, 0);
     _isVisible = how != 0;
     if (_isVisible && !was) { g_needs_update = YES; [_contentView setNeedsLayout:YES]; [self _mwSetNeedsRender]; }
@@ -327,6 +336,7 @@ static void set_size_limit(NSWindow *w, uint32_t wid, int what, NSSize s, CGFloa
     if (_closed) return;
     [self retain];
     [self _mwPost:NSWindowWillCloseNotification];
+    [_mouseDownView release]; _mouseDownView = nil;
     _closed = YES; _isVisible = NO;
     [_contentView _mwDetachLayers]; /* Metal stops presenting before the host window goes */
     ui(UI_WINDOW_SET, _wid, UI_W_CLOSE, 0, 0, 0);
@@ -541,7 +551,7 @@ void mw_tracking_update(NSWindow *w, NSEvent *e, BOOL exited) {
         NSValue *k = [NSValue valueWithPointer:a];
         [now addObject:k];
         if (![inside containsObject:k] && (a.options & NSTrackingMouseEnteredAndExited)) [a.owner mouseEntered:area_event(NSEventTypeMouseEntered, e, a, w)];
-        if ((a.options & NSTrackingMouseMoved) && e.type == NSEventTypeMouseMoved && a.owner != [w firstResponder]) [a.owner mouseMoved:e];
+        if ((a.options & NSTrackingMouseMoved) && e.type == NSEventTypeMouseMoved && !(w.acceptsMouseMovedEvents && a.owner == [w firstResponder])) [a.owner mouseMoved:e];
     }
     for (NSValue *k in [[inside copy] autorelease]) {
         if ([now containsObject:k]) continue;

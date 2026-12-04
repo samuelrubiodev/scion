@@ -14,8 +14,8 @@ NS_ASSUME_NONNULL_BEGIN
 
 @class NSApplication, NSWindow, NSView, NSEvent, NSScreen, NSMenu, NSMenuItem, NSCursor, NSColor, NSFont, NSImage,
     NSResponder, NSTrackingArea, NSLayoutConstraint, NSAppearance, NSGraphicsContext, NSWindowController, NSViewController,
-    NSLayoutXAxisAnchor, NSLayoutYAxisAnchor, NSLayoutDimension, NSPasteboard, NSTextField, NSButton, NSControl, NSGridColumn,
-    NSGridRow, NSGridCell, NSBitmapImageRep, NSImageRep, NSRunningApplication, NSColorSpace;
+    NSLayoutXAxisAnchor, NSLayoutYAxisAnchor, NSLayoutDimension, NSPasteboard, NSPasteboardItem, NSTextField, NSButton, NSControl, NSGridColumn,
+    NSGridRow, NSGridCell, NSBitmapImageRep, NSImageRep, NSImageSymbolConfiguration, NSRunningApplication, NSColorSpace;
 
 /* ============================================================================================ enums */
 typedef NS_OPTIONS(NSUInteger, NSWindowStyleMask) {
@@ -157,6 +157,7 @@ typedef NS_ENUM(NSInteger, NSGridCellPlacement) { NSGridCellPlacementInherited =
 typedef NS_ENUM(NSInteger, NSGridRowAlignment) { NSGridRowAlignmentInherited = 0, NSGridRowAlignmentNone, NSGridRowAlignmentFirstBaseline,
     NSGridRowAlignmentLastBaseline };
 APPKIT_EXTERN const CGFloat NSGridViewSizeForContent;
+APPKIT_EXTERN const CGFloat NSViewNoIntrinsicMetric;
 typedef NS_ENUM(NSUInteger, NSSegmentSwitchTracking) { NSSegmentSwitchTrackingSelectOne = 0, NSSegmentSwitchTrackingSelectAny = 1,
     NSSegmentSwitchTrackingMomentary = 2, NSSegmentSwitchTrackingMomentaryAccelerator = 3 };
 typedef NS_ENUM(NSInteger, NSSegmentDistribution) { NSSegmentDistributionFit = 0, NSSegmentDistributionFill, NSSegmentDistributionFillEqually,
@@ -582,6 +583,7 @@ APPKIT_EXTERN NSNotificationName const NSViewFrameDidChangeNotification, NSViewB
 @property NSWindowTitleVisibility titleVisibility;
 @property NSWindowTabbingMode tabbingMode;
 @property NSWindowAnimationBehavior animationBehavior;
+@property(getter=isAccessibilityElement) BOOL accessibilityElement;
 @property NSWindowToolbarStyle toolbarStyle;
 @property(nullable, assign) NSWindowController *windowController;
 @property(retain) id toolbar;
@@ -813,6 +815,10 @@ void NSRectFillList(const NSRect *r, NSInteger n); void NSRectClipList(const NSR
 @property(class, readonly) NSColor *secondaryLabelColor NS_SWIFT_NAME(secondaryLabelColor);
 @property(class, readonly) NSColor *tertiaryLabelColor NS_SWIFT_NAME(tertiaryLabelColor);
 @property(class, readonly) NSColor *quaternaryLabelColor NS_SWIFT_NAME(quaternaryLabelColor);
+@property(class, readonly) NSColor *systemFillColor NS_SWIFT_NAME(systemFill);
+@property(class, readonly) NSColor *secondarySystemFillColor NS_SWIFT_NAME(secondarySystemFill);
+@property(class, readonly) NSColor *tertiarySystemFillColor NS_SWIFT_NAME(tertiarySystemFill);
+@property(class, readonly) NSColor *quaternarySystemFillColor NS_SWIFT_NAME(quaternarySystemFill);
 @property(class, readonly) NSColor *textColor NS_SWIFT_NAME(textColor);
 @property(class, readonly) NSColor *textBackgroundColor NS_SWIFT_NAME(textBackgroundColor);
 @property(class, readonly) NSColor *windowBackgroundColor NS_SWIFT_NAME(windowBackgroundColor);
@@ -943,10 +949,25 @@ APPKIT_EXTERN NSString *const NSImageCompressionFactor;
 @property(readonly) CGImageRef CGImage;
 - (NSData *)representationUsingType:(NSBitmapImageFileType)t properties:(NSDictionary *)p;
 @end
+typedef NS_ENUM(NSInteger, NSImageSymbolScale) {
+    NSImageSymbolScaleSmall = 1, NSImageSymbolScaleMedium = 2, NSImageSymbolScaleLarge = 3
+};
+@interface NSImageSymbolConfiguration : NSObject <NSCopying>
++ (instancetype)configurationWithPointSize:(CGFloat)pointSize weight:(NSFontWeight)weight scale:(NSImageSymbolScale)scale;
++ (instancetype)configurationWithPointSize:(CGFloat)pointSize weight:(NSFontWeight)weight;
++ (instancetype)configurationWithTextStyle:(NSFontTextStyle)style scale:(NSImageSymbolScale)scale;
++ (instancetype)configurationWithTextStyle:(NSFontTextStyle)style;
++ (instancetype)configurationWithScale:(NSImageSymbolScale)scale;
++ (instancetype)configurationWithHierarchicalColor:(NSColor *)hierarchicalColor;
++ (instancetype)configurationWithPaletteColors:(NSArray<NSColor *> *)paletteColors;
++ (instancetype)configurationPreferringMulticolor;
+- (instancetype)configurationByApplyingConfiguration:(NSImageSymbolConfiguration *)configuration;
+@end
 @interface NSImage : NSObject <NSCopying>
 + (nullable NSImage *)imageNamed:(NSString *)n;
 + (nullable NSImage *)imageWithSystemSymbolName:(NSString *)n accessibilityDescription:(nullable NSString *)d;
 + (NSImage *)imageWithSize:(NSSize)s flipped:(BOOL)f drawingHandler:(BOOL (^)(NSRect r))h;
+- (nullable NSImage *)imageWithSymbolConfiguration:(NSImageSymbolConfiguration *)configuration;
 - (instancetype)initWithSize:(NSSize)s;
 - (instancetype)initWithContentsOfFile:(NSString *)f;
 - (instancetype)initWithContentsOfURL:(NSURL *)u;
@@ -1087,6 +1108,16 @@ APPKIT_EXTERN NSString *const NSImageCompressionFactor;
 - (NSArray *)readObjectsForClasses:(NSArray<Class> *)c options:(NSDictionary *)o;
 - (NSPasteboardType)availableTypeFromArray:(NSArray<NSPasteboardType> *)t;
 - (BOOL)canReadObjectForClasses:(NSArray<Class> *)c options:(NSDictionary *)o;
+@end
+@interface NSPasteboardItem : NSObject
+@property(readonly, copy) NSArray<NSPasteboardType> *types;
+- (BOOL)setData:(NSData *)data forType:(NSPasteboardType)type;
+- (BOOL)setString:(NSString *)string forType:(NSPasteboardType)type;
+- (BOOL)setPropertyList:(id)propertyList forType:(NSPasteboardType)type;
+- (nullable NSData *)dataForType:(NSPasteboardType)type;
+- (nullable NSString *)stringForType:(NSPasteboardType)type;
+- (nullable id)propertyListForType:(NSPasteboardType)type;
+- (nullable NSPasteboardType)availableTypeFromArray:(NSArray<NSPasteboardType> *)types;
 @end
 @interface NSAlert : NSObject
 + (NSAlert *)alertWithError:(NSError *)e;
@@ -2063,5 +2094,9 @@ APPKIT_EXTERN NSNotificationName const NSTextDidBeginEditingNotification, NSText
 @property(readonly, copy) NSArray<NSTabViewItem *> *tabViewItems;
 @property(nullable, readonly, retain) NSTabViewItem *selectedTabViewItem;
 @end
+
+APPKIT_EXTERN NSString *const NSAccessibilityButtonRole, *const NSAccessibilityCheckBoxRole, *const NSAccessibilityDisclosureTriangleRole,
+    *const NSAccessibilityGroupRole, *const NSAccessibilityLinkRole;
+APPKIT_EXTERN NSArray *NSAccessibilityUnignoredChildren(NSArray *originalChildren);
 
 NS_ASSUME_NONNULL_END

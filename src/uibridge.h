@@ -70,6 +70,7 @@ enum {
     UI_W_STYLE,         /* style mask */
     UI_W_CURSOR_HIDDEN, /* 1 hides the cursor over this window's content */
     UI_W_TRANSPARENT,   /* 1: per-pixel alpha (what UI_PRESENT shows is blended over the desktop; clear pixels let clicks through) */
+    UI_W_IGNORES_MOUSE, /* 1: mouse events pass through to windows underneath */
 };
 
 typedef struct {

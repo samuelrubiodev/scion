@@ -380,7 +380,72 @@ static void defaults_changed(NSString *k, BOOL did) {   /* observers of values.<
     return NO;   /* ponytail: no Trash yet; never delete for real in its place */
 }
 @end
-@implementation NSImage (MWMore) - (void)lockFocusFlipped:(BOOL)f { [self lockFocus]; } @end
+@implementation NSImageSymbolConfiguration {
+    CGFloat _pointSize;
+    NSFontWeight _weight;
+    NSImageSymbolScale _scale;
+    NSFontTextStyle _textStyle;
+    NSColor *_hierarchicalColor;
+    NSArray *_paletteColors;
+    BOOL _multicolor;
+}
++ (instancetype)configurationWithPointSize:(CGFloat)p weight:(NSFontWeight)w scale:(NSImageSymbolScale)s {
+    NSImageSymbolConfiguration *c = [[[self alloc] init] autorelease];
+    c->_pointSize = p; c->_weight = w; c->_scale = s;
+    return c;
+}
++ (instancetype)configurationWithPointSize:(CGFloat)p weight:(NSFontWeight)w { return [self configurationWithPointSize:p weight:w scale:0]; }
++ (instancetype)configurationWithTextStyle:(NSFontTextStyle)st scale:(NSImageSymbolScale)s {
+    NSImageSymbolConfiguration *c = [[[self alloc] init] autorelease];
+    c->_textStyle = [st copy]; c->_scale = s;
+    return c;
+}
++ (instancetype)configurationWithTextStyle:(NSFontTextStyle)st { return [self configurationWithTextStyle:st scale:0]; }
++ (instancetype)configurationWithScale:(NSImageSymbolScale)s {
+    NSImageSymbolConfiguration *c = [[[self alloc] init] autorelease];
+    c->_scale = s;
+    return c;
+}
++ (instancetype)configurationWithHierarchicalColor:(NSColor *)col {
+    NSImageSymbolConfiguration *c = [[[self alloc] init] autorelease];
+    c->_hierarchicalColor = [col retain];
+    return c;
+}
++ (instancetype)configurationWithPaletteColors:(NSArray<NSColor *> *)cols {
+    NSImageSymbolConfiguration *c = [[[self alloc] init] autorelease];
+    c->_paletteColors = [cols copy];
+    return c;
+}
++ (instancetype)configurationPreferringMulticolor {
+    NSImageSymbolConfiguration *c = [[[self alloc] init] autorelease];
+    c->_multicolor = YES;
+    return c;
+}
+- (instancetype)configurationByApplyingConfiguration:(NSImageSymbolConfiguration *)o {
+    if (!o) return self;
+    NSImageSymbolConfiguration *c = [[self copy] autorelease];
+    if (o->_pointSize > 0) { c->_pointSize = o->_pointSize; c->_weight = o->_weight; }
+    if (o->_scale) c->_scale = o->_scale;
+    if (o->_textStyle) { [c->_textStyle release]; c->_textStyle = [o->_textStyle copy]; }
+    if (o->_hierarchicalColor) { [c->_hierarchicalColor release]; c->_hierarchicalColor = [o->_hierarchicalColor retain]; }
+    if (o->_paletteColors) { [c->_paletteColors release]; c->_paletteColors = [o->_paletteColors copy]; }
+    if (o->_multicolor) c->_multicolor = YES;
+    return c;
+}
+- (id)copyWithZone:(NSZone *)z {
+    NSImageSymbolConfiguration *c = [[[self class] alloc] init];
+    c->_pointSize = _pointSize; c->_weight = _weight; c->_scale = _scale;
+    c->_textStyle = [_textStyle copy]; c->_hierarchicalColor = [_hierarchicalColor retain];
+    c->_paletteColors = [_paletteColors copy]; c->_multicolor = _multicolor;
+    return c;
+}
+- (void)dealloc { [_textStyle release]; [_hierarchicalColor release]; [_paletteColors release]; [super dealloc]; }
+@end
+@implementation NSImage (MWMore)
+- (void)lockFocusFlipped:(BOOL)f { [self lockFocus]; }
+/* ponytail: symbol configuration is accepted and ignored when drawing the placeholder glyph */
+- (NSImage *)imageWithSymbolConfiguration:(NSImageSymbolConfiguration *)c { return self; }
+@end
 @implementation NSFont (MWMore)
 - (NSSize)maximumAdvancement { return NSMakeSize(mw_text_size(@"W", self).width, 0); }
 - (NSCharacterSet *)coveredCharacterSet { return [(id)CTFontCopyCharacterSet((CTFontRef)self) autorelease]; }
@@ -471,10 +536,14 @@ NSString *const NSFontFeatureSettingsAttribute = @"NSCTFontFeatureSettingsAttrib
     *const NSFontFeatureSelectorIdentifierKey = @"CTFeatureSelectorIdentifier";
 NSString *const NSMultipleValuesPlaceholderBindingOption = @"NSMultipleValuesPlaceholder", *const NSNoSelectionPlaceholderBindingOption = @"NSNoSelectionPlaceholder",
     *const NSNotApplicablePlaceholderBindingOption = @"NSNotApplicablePlaceholder";
+const CGFloat NSViewNoIntrinsicMetric = -1.0;
 /* accessibility: no screen reader bridge (ponytail: UI Automation) */
 NSString *const NSAccessibilityAnnouncementKey = @"AXAnnouncementKey", *const NSAccessibilityPriorityKey = @"AXPriorityKey",
-    *const NSAccessibilityAnnouncementRequestedNotification = @"AXAnnouncementRequested", *const NSAccessibilityButtonRole = @"AXButton";
+    *const NSAccessibilityAnnouncementRequestedNotification = @"AXAnnouncementRequested", *const NSAccessibilityButtonRole = @"AXButton",
+    *const NSAccessibilityCheckBoxRole = @"AXCheckBox", *const NSAccessibilityDisclosureTriangleRole = @"AXDisclosureTriangle",
+    *const NSAccessibilityGroupRole = @"AXGroup", *const NSAccessibilityLinkRole = @"AXLink";
 void NSAccessibilityPostNotificationWithUserInfo(id element, NSString *n, NSDictionary *info) {}
+NSArray *NSAccessibilityUnignoredChildren(NSArray *originalChildren) { return originalChildren ? originalChildren : @[]; }
 
 /* NSDictionaryOfVariableBindings(a, b) -> @{@"a": a, @"b": b} */
 NSDictionary *_NSDictionaryOfVariableBindings(NSString *names, id first, ...) {
