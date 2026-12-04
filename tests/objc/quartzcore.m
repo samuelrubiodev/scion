@@ -35,6 +35,69 @@ static int fails;
 @property NSInteger preferredImageVisibility;
 @end
 
+@interface ReentrantBindingTransformer : NSValueTransformer
+@end
+@implementation ReentrantBindingTransformer
++ (Class)transformedValueClass { return [NSString class]; }
++ (BOOL)allowsReverseTransformation { return YES; }
+- (id)transformedValue:(id)value { return value ? [NSString stringWithFormat:@"v:%@", value] : nil; }
+- (id)reverseTransformedValue:(id)value {
+    if ([value isKindOfClass:[NSString class]] && [value hasPrefix:@"v:"]) return [value substringFromIndex:2];
+    return value;
+}
+@end
+
+@interface PropagatingBindView : NSView
+@property (nonatomic, copy) NSString *shortcutValue;
+@property (nonatomic, assign) int setCalls;
+@end
+@implementation PropagatingBindView
+- (void)setShortcutValue:(NSString *)v {
+    _setCalls++;
+    _shortcutValue = [v copy];
+    NSDictionary *info = [self infoForBinding:@"shortcutValue"];
+    id obs = info[NSObservedObjectKey];
+    NSString *kp = info[NSObservedKeyPathKey];
+    NSDictionary *opts = info[NSOptionsKey];
+    if (obs && kp) {
+        id out = v;
+        NSValueTransformer *t = opts[NSValueTransformerBindingOption];
+        if (!t && opts[NSValueTransformerNameBindingOption])
+            t = [NSValueTransformer valueTransformerForName:opts[NSValueTransformerNameBindingOption]];
+        if (t && [[t class] allowsReverseTransformation]) out = [t reverseTransformedValue:out];
+        [obs setValue:out forKeyPath:kp];
+    }
+}
+@end
+
+@interface PeerBindObserver : NSObject
+@property (nonatomic, copy) NSString *observedShortcut;
+@property (nonatomic, assign) int setCalls;
+@end
+@implementation PeerBindObserver
+- (void)setObservedShortcut:(NSString *)v {
+    _setCalls++;
+    _observedShortcut = [v copy];
+}
+@end
+
+@interface PrefsChildTestVC : NSViewController
+@property (nonatomic, strong) PropagatingBindView *shortcutView;
+@end
+@implementation PrefsChildTestVC
+- (void)loadView {
+    NSView *v = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 200, 100)];
+    PropagatingBindView *sv = [[PropagatingBindView alloc] initWithFrame:NSMakeRect(10, 10, 120, 24)];
+    [v addSubview:sv];
+    self.shortcutView = sv;
+    [sv bind:@"shortcutValue"
+    toObject:[NSUserDefaultsController sharedUserDefaultsController]
+ withKeyPath:@"values.ScionReentrantBindKey"
+     options:@{NSValueTransformerNameBindingOption: @"ReentrantBindingTransformer"}];
+    self.view = v;
+}
+@end
+
 @interface ContainerTestVC : NSViewController
 @property int setCalls;
 @end
@@ -195,6 +258,40 @@ int main(void) {
         [parentVC removeChildViewControllerAtIndex:0];
         CHECK(parentVC.childViewControllers.count == 1 && c1.parentViewController == nil && parentVC.childViewControllers[0] == c3);
         [win layoutIfNeeded];
+
+        /* Parent NSViewController deallocation clears child's parentViewController */
+        NSViewController *survivingChild = [NSViewController new];
+        @autoreleasepool {
+            NSViewController *tempParent = [NSViewController new];
+            [tempParent addChildViewController:survivingChild];
+            CHECK(survivingChild.parentViewController == tempParent);
+        }
+        CHECK(survivingChild.parentViewController == nil);
+
+        /* Re-entrant Cocoa Binding via NSUserDefaultsController (MASShortcutView pattern) */
+        [NSValueTransformer setValueTransformer:[ReentrantBindingTransformer new] forName:@"ReentrantBindingTransformer"];
+        [[NSUserDefaults standardUserDefaults] removeObjectForKey:@"ScionReentrantBindKey"];
+        PeerBindObserver *peerObs = [PeerBindObserver new];
+        [peerObs bind:@"observedShortcut"
+             toObject:[NSUserDefaultsController sharedUserDefaultsController]
+          withKeyPath:@"values.ScionReentrantBindKey"
+              options:@{NSValueTransformerNameBindingOption: @"ReentrantBindingTransformer"}];
+        ContainerTestVC *prefsRoot = [ContainerTestVC new];
+        PrefsChildTestVC *prefsChild = [PrefsChildTestVC new];
+        [prefsRoot setChildViewControllers:@[prefsChild]];
+        NSView *loadedPrefsView = prefsChild.view;
+        CHECK(loadedPrefsView != nil && prefsChild.shortcutView != nil);
+        CHECK(prefsChild.shortcutView.setCalls == 1);
+        [[NSUserDefaults standardUserDefaults] setObject:@"Cmd+Shift+C" forKey:@"ScionReentrantBindKey"];
+        CHECK([prefsChild.shortcutView.shortcutValue isEqualToString:@"v:Cmd+Shift+C"]);
+        CHECK([peerObs.observedShortcut isEqualToString:@"v:Cmd+Shift+C"]);
+        CHECK(prefsChild.shortcutView.setCalls == 2);
+        [prefsChild.shortcutView unbind:@"shortcutValue"];
+        [peerObs unbind:@"observedShortcut"];
+        [[NSUserDefaults standardUserDefaults] setObject:@"AfterUnbind" forKey:@"ScionReentrantBindKey"];
+        CHECK([prefsChild.shortcutView.shortcutValue isEqualToString:@"v:Cmd+Shift+C"]);
+        CHECK([peerObs.observedShortcut isEqualToString:@"v:Cmd+Shift+C"]);
+        [[NSUserDefaults standardUserDefaults] removeObjectForKey:@"ScionReentrantBindKey"];
 
         /* NSMenuItem.preferredImageVisibility */
         NSMenuItem *mi = [[NSMenuItem alloc] initWithTitle:@"Item" action:NULL keyEquivalent:@""];

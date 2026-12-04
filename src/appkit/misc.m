@@ -464,17 +464,24 @@ static void defaults_changed(NSString *k, BOOL did) {   /* observers of values.<
 
 /* ======================================================================= bindings: the bound value follows the model through KVO */
 @interface NSObject (MWBindingStore) - (NSMutableDictionary *)_mwBindings; @end
-@interface _MWBinding : NSObject { @public id target; NSString *binding, *keyPath; id observed; NSDictionary *options; } @end
+@interface _MWBinding : NSObject { @public id target; NSString *binding, *keyPath; id observed; NSDictionary *options; BOOL applying; } @end
 @implementation _MWBinding
-- (void)dealloc { [observed removeObserver:self forKeyPath:keyPath]; [binding release]; [keyPath release]; [observed release]; [options release]; [super dealloc]; }
+- (void)_mwInvalidate {
+    if (observed) { [observed removeObserver:self forKeyPath:keyPath]; [observed release]; observed = nil; }
+    target = nil;
+}
+- (void)dealloc { [self _mwInvalidate]; [binding release]; [keyPath release]; [options release]; [super dealloc]; }
 - (void)_mwApply {
-    id v = [observed valueForKeyPath:keyPath];
-    NSValueTransformer *t = options[NSValueTransformerBindingOption];
-    if (!t && options[NSValueTransformerNameBindingOption]) t = [NSValueTransformer valueTransformerForName:options[NSValueTransformerNameBindingOption]];
-    if (t) v = [t transformedValue:v];
-    if (!v && options[NSNullPlaceholderBindingOption]) v = options[NSNullPlaceholderBindingOption];
-    NSString *b = binding;
+    if (applying || !target || !observed) return;
+    applying = YES;
+    [[self retain] autorelease];
     @try {
+        id v = [observed valueForKeyPath:keyPath];
+        NSValueTransformer *t = options[NSValueTransformerBindingOption];
+        if (!t && options[NSValueTransformerNameBindingOption]) t = [NSValueTransformer valueTransformerForName:options[NSValueTransformerNameBindingOption]];
+        if (t) v = [t transformedValue:v];
+        if (!v && options[NSNullPlaceholderBindingOption]) v = options[NSNullPlaceholderBindingOption];
+        NSString *b = binding;
         if ([b hasPrefix:@"displayPatternValue"] || [b hasPrefix:@"displayPatternTitle"]) {   /* "%{value1}@ of %{value2}@" */
             NSString *pattern = nil; NSMutableString *out = nil;
             BOOL title = [b hasPrefix:@"displayPatternTitle"];
@@ -503,7 +510,10 @@ static void defaults_changed(NSString *k, BOOL did) {   /* observers of values.<
         else if ([b isEqualToString:@"selectedIndex"] && [target respondsToSelector:@selector(selectItemAtIndex:)]) [target selectItemAtIndex:[v integerValue]];
         else if ([b isEqualToString:@"selectedTag"] && [target respondsToSelector:@selector(selectItemWithTag:)]) [target selectItemWithTag:[v integerValue]];
         else [target setValue:v forKey:b];
-    } @catch (NSException *e) {}
+    } @catch (NSException *e) {
+    } @finally {
+        applying = NO;
+    }
 }
 - (void)observeValueForKeyPath:(NSString *)p ofObject:(id)o change:(NSDictionary *)c context:(void *)ctx { [self _mwApply]; }
 @end
@@ -521,7 +531,7 @@ static void defaults_changed(NSString *k, BOOL did) {   /* observers of values.<
     [o addObserver:bi forKeyPath:p options:0 context:NULL];
     [bi _mwApply];
 }
-- (void)unbind:(NSString *)b { [[self _mwBindings] removeObjectForKey:b]; }
+- (void)unbind:(NSString *)b { NSMutableDictionary *d = objc_getAssociatedObject(self, "mw_bindings"); _MWBinding *bi = d[b]; [bi _mwInvalidate]; [d removeObjectForKey:b]; }
 - (NSDictionary *)infoForBinding:(NSString *)b {
     _MWBinding *bi = [self _mwBindings][b];
     return bi ? @{NSObservedObjectKey: bi->observed, NSObservedKeyPathKey: bi->keyPath, NSOptionsKey: bi->options ?: @{}} : nil;
@@ -683,14 +693,23 @@ static CGAffineTransform affine(NSAffineTransform *t) { MWAffine a = [t transfor
 @end
 
 /* Child view controller hierarchy (AppKit container view controllers) */
+@interface _MWChildControllers : NSObject { @public NSMutableArray *items; } @end
+@implementation _MWChildControllers
+- (instancetype)init { if ((self = [super init])) items = [[NSMutableArray alloc] init]; return self; }
+- (void)dealloc {
+    for (id c in items) objc_setAssociatedObject(c, "mw_parent", nil, OBJC_ASSOCIATION_ASSIGN);
+    [items release];
+    [super dealloc];
+}
+@end
 @implementation NSViewController (MWChildControllers)
 - (NSMutableArray *)_mwChildren:(BOOL)create {
-    NSMutableArray *a = objc_getAssociatedObject(self, "mw_children");
-    if (!a && create) {
-        a = [NSMutableArray array];
-        objc_setAssociatedObject(self, "mw_children", a, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    _MWChildControllers *box = objc_getAssociatedObject(self, "mw_children");
+    if (!box && create) {
+        box = [[[_MWChildControllers alloc] init] autorelease];
+        objc_setAssociatedObject(self, "mw_children", box, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
-    return a;
+    return box ? box->items : nil;
 }
 - (NSArray *)childViewControllers {
     NSMutableArray *a = [self _mwChildren:NO];
