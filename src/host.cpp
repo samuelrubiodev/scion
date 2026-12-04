@@ -1251,15 +1251,41 @@ int wmain(int wargc, wchar_t **wargv) {
     for (int i = raw ? 3 : 2; i < wargc; i++) s.argv.push_back(raw ? narrow(wargv[i]) : conv_arg(narrow(wargv[i])));
     s.argc = (int)s.argv.size();
     wchar_t *env = GetEnvironmentStringsW();
+    bool has_lang = false, has_pref = false;
     for (wchar_t *e = env; *e; e += wcslen(e) + 1) {
         std::string kv = narrow(e);
         if (kv[0] == '=' || kv.rfind("SCION_RAW_ARGS=", 0) == 0) continue;
         std::string k = kv.substr(0, kv.find('='));
+        if (k == "LC_ALL" || k == "LANG") has_lang = true;
+        if (k == "SCION_PREFERRED_LANGUAGES") has_pref = true;
         if (k == "USERPROFILE") s.envp.push_back("HOME=" + win_to_darwin(kv.substr(k.size() + 1)));
         if (k == "TEMP") s.envp.push_back("TMPDIR=" + win_to_darwin(kv.substr(k.size() + 1)));
         s.envp.push_back(kv);
     }
     FreeEnvironmentStringsW(env);
+    if (!has_lang) {
+        wchar_t loc[LOCALE_NAME_MAX_LENGTH]{};
+        if (GetUserDefaultLocaleName(loc, LOCALE_NAME_MAX_LENGTH) > 1) {
+            std::string l = narrow(loc);
+            std::replace(l.begin(), l.end(), '-', '_');
+            s.envp.push_back("LANG=" + l + ".UTF-8");
+        }
+    }
+    if (!has_pref) {
+        ULONG nlangs = 0, bufsz = 0;
+        GetUserPreferredUILanguages(MUI_LANGUAGE_NAME, &nlangs, nullptr, &bufsz);
+        if (bufsz > 1) {
+            std::vector<wchar_t> buf(bufsz);
+            if (GetUserPreferredUILanguages(MUI_LANGUAGE_NAME, &nlangs, buf.data(), &bufsz)) {
+                std::string joined;
+                for (const wchar_t *p = buf.data(); *p; p += wcslen(p) + 1) {
+                    if (!joined.empty()) joined += ',';
+                    joined += narrow(p);
+                }
+                if (!joined.empty()) s.envp.push_back("SCION_PREFERRED_LANGUAGES=" + joined);
+            }
+        }
+    }
     s.apple.push_back("executable_path=" + s.argv[0]);
     HANDLE h = CreateThread(nullptr, 8 << 20, guest_main, &s, 0, nullptr); /* 8 MB committed main stack */
     /* SCION_THREAD_DUMP=<s>: every <s> seconds, where each guest thread is (pc, lr and its frame chain, by image and

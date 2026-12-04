@@ -334,6 +334,15 @@ NS_SWIFT_BRIDGE(Swift.Set)
 - (void)addObject:(id)o; - (void)removeObject:(id)o; - (void)removeAllObjects; - (void)addObjectsFromArray:(NSArray *)a;
 - (void)unionSet:(NSSet *)s; - (void)minusSet:(NSSet *)s; - (void)intersectSet:(NSSet *)s;
 @end
+@interface NSCountedSet<ObjectType> : NSMutableSet<ObjectType>
+- (instancetype)initWithCapacity:(NSUInteger)numItems;
+- (instancetype)initWithArray:(NSArray<ObjectType> *)array;
+- (instancetype)initWithSet:(NSSet<ObjectType> *)set;
+- (void)addObject:(ObjectType)object;
+- (void)removeObject:(ObjectType)object;
+- (NSUInteger)countForObject:(ObjectType)object;
+- (NSEnumerator<ObjectType> *)objectEnumerator;
+@end
 /* NSOrderedSet: an array without duplicates (ponytail: linear membership tests) */
 @interface NSOrderedSet<__covariant ObjectType> : NSObject <NSCopying, NSMutableCopying, NSFastEnumeration>
 + (instancetype)orderedSet; + (instancetype)orderedSetWithArray:(NSArray<ObjectType> *)a; + (instancetype)orderedSetWithObject:(ObjectType)o;
@@ -1387,6 +1396,8 @@ FOUNDATION_EXPORT NSStringTransform const NSStringTransformLatinToKatakana, NSSt
 - (nullable Class)principalClass; - (Class)classNamed:(NSString *)className;
 @property (readonly, copy) NSArray<NSString *> *preferredLocalizations, *localizations;
 @property (nullable, readonly, copy) NSString *developmentLocalization;
++ (NSArray<NSString *> *)preferredLocalizationsFromArray:(NSArray<NSString *> *)localizationsArray;
++ (NSArray<NSString *> *)preferredLocalizationsFromArray:(NSArray<NSString *> *)localizationsArray forPreferences:(nullable NSArray<NSString *> *)preferencesArray;
 @end
 
 /* ---- formatters */
@@ -1428,6 +1439,33 @@ NS_SWIFT_NAME(ISO8601DateFormatter)
 - (NSString *)stringFromDate:(NSDate *)date;
 - (nullable NSDate *)dateFromString:(NSString *)string;
 + (NSString *)stringFromDate:(NSDate *)date timeZone:(NSTimeZone *)timeZone formatOptions:(NSISO8601DateFormatOptions)formatOptions;
+@end
+typedef NS_ENUM(NSInteger, NSDateComponentsFormatterUnitsStyle) {
+    NSDateComponentsFormatterUnitsStylePositional = 0, NSDateComponentsFormatterUnitsStyleAbbreviated = 1,
+    NSDateComponentsFormatterUnitsStyleShort = 2, NSDateComponentsFormatterUnitsStyleFull = 3,
+    NSDateComponentsFormatterUnitsStyleSpellOut = 4, NSDateComponentsFormatterUnitsStyleBrief = 5,
+};
+typedef NS_OPTIONS(NSUInteger, NSDateComponentsFormatterZeroFormattingBehavior) {
+    NSDateComponentsFormatterZeroFormattingBehaviorNone = 0,
+    NSDateComponentsFormatterZeroFormattingBehaviorDefault = 1 << 0,
+    NSDateComponentsFormatterZeroFormattingBehaviorDropLeading = 1 << 1,
+    NSDateComponentsFormatterZeroFormattingBehaviorDropMiddle = 1 << 2,
+    NSDateComponentsFormatterZeroFormattingBehaviorDropTrailing = 1 << 3,
+    NSDateComponentsFormatterZeroFormattingBehaviorDropAll = 0x0E,
+    NSDateComponentsFormatterZeroFormattingBehaviorPad = 1 << 16,
+};
+@interface NSDateComponentsFormatter : NSFormatter
+@property NSDateComponentsFormatterUnitsStyle unitsStyle;
+@property NSCalendarUnit allowedUnits;
+@property NSDateComponentsFormatterZeroFormattingBehavior zeroFormattingBehavior;
+@property (nullable, copy) NSCalendar *calendar;
+@property NSInteger maximumUnitCount;
+@property BOOL allowsFractionalUnits, collapsesLargestUnit, includesApproximationPhrase, includesTimeRemainingPhrase;
+@property NSInteger formattingContext;
++ (nullable NSString *)localizedStringFromDateComponents:(NSDateComponents *)components unitsStyle:(NSDateComponentsFormatterUnitsStyle)unitsStyle;
+- (nullable NSString *)stringFromDateComponents:(NSDateComponents *)components;
+- (nullable NSString *)stringFromDate:(NSDate *)startDate toDate:(NSDate *)endDate;
+- (nullable NSString *)stringFromTimeInterval:(NSTimeInterval)ti;
 @end
 
 /* ---- property lists and archiving */

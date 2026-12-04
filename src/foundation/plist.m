@@ -646,16 +646,45 @@ static NSString *bundle_root_of_executable(NSString *exe) {
     NSMutableArray *a = [NSMutableArray array];
     for (NSString *f in [[NSFileManager defaultManager] contentsOfDirectoryAtPath:[self resourcePath] error:0])
         if ([[f pathExtension] isEqualToString:@"lproj"]) [a addObject:[f stringByDeletingPathExtension]];
+    NSString *dev = [self developmentLocalization];
+    if ([dev length]) {
+        BOOL found = NO;
+        for (NSString *h in a) if ([h caseInsensitiveCompare:dev] == NSOrderedSame) { found = YES; break; }
+        if (!found) [a addObject:dev];
+    }
     return a;
 }
 + (NSArray *)preferredLocalizationsFromArray:(NSArray *)have forPreferences:(NSArray *)prefs {
     if (!prefs) prefs = [NSLocale preferredLanguages];
-    for (NSString *p in prefs) {
-        NSString *lang = [[p componentsSeparatedByCharactersInSet:[NSCharacterSet characterSetWithCharactersInString:@"-_"]] firstObject];
-        for (NSString *h in have) if ([h caseInsensitiveCompare:p] == NSOrderedSame) return @[h];
-        for (NSString *h in have) if ([h caseInsensitiveCompare:lang] == NSOrderedSame || [[h lowercaseString] hasPrefix:[[lang lowercaseString] stringByAppendingString:@"-"]]) return @[h];
+    for (NSString *raw in prefs) {
+        NSString *p = [raw stringByReplacingOccurrencesOfString:@"_" withString:@"-"];
+        NSArray *parts = [p componentsSeparatedByString:@"-"];
+        NSString *lang = [parts firstObject];
+        NSString *langScript = ([parts count] >= 2 && [(NSString *)parts[1] length] == 4)
+            ? [NSString stringWithFormat:@"%@-%@", parts[0], parts[1]] : nil;
+        for (NSString *h in have) {
+            NSString *nh = [h stringByReplacingOccurrencesOfString:@"_" withString:@"-"];
+            if ([nh caseInsensitiveCompare:p] == NSOrderedSame) return @[h];
+        }
+        if (langScript) {
+            for (NSString *h in have) {
+                NSString *nh = [h stringByReplacingOccurrencesOfString:@"_" withString:@"-"];
+                if ([nh caseInsensitiveCompare:langScript] == NSOrderedSame ||
+                    [[nh lowercaseString] hasPrefix:[[langScript lowercaseString] stringByAppendingString:@"-"]])
+                    return @[h];
+            }
+        }
+        if ([lang length]) {
+            NSString *ll = [lang lowercaseString];
+            for (NSString *h in have) if ([h caseInsensitiveCompare:lang] == NSOrderedSame) return @[h];
+            for (NSString *h in have) {
+                NSString *nh = [[h stringByReplacingOccurrencesOfString:@"_" withString:@"-"] lowercaseString];
+                if ([nh hasPrefix:[ll stringByAppendingString:@"-"]]) return @[h];
+            }
+        }
     }
-    for (NSString *h in @[@"en", @"English", @"Base"]) if ([have containsObject:h]) return @[h];
+    for (NSString *fb in @[@"en", @"English", @"Base"])
+        for (NSString *h in have) if ([h caseInsensitiveCompare:fb] == NSOrderedSame) return @[h];
     return [have count] ? @[have[0]] : @[];
 }
 + (NSArray *)preferredLocalizationsFromArray:(NSArray *)have { return [self preferredLocalizationsFromArray:have forPreferences:nil]; }

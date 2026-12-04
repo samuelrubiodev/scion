@@ -180,6 +180,7 @@ static void hgrow(struct htab *t) {
     free(t->k); free(t->v); *t = n;
 }
 static id hget(struct htab *t, id k) { if (!t->n || !k) return nil; NSUInteger i = hslot(t, k); return t->k[i] ? t->v[i] : nil; }
+static id hkey(struct htab *t, id k) { if (!t->n || !k) return nil; NSUInteger i = hslot(t, k); return t->k[i]; }
 static void hput(struct htab *t, id k, id v) { /* takes ownership of retained k and v */
     if ((t->n + 1) * 2 > t->cap) hgrow(t);
     NSUInteger i = hslot(t, k);
@@ -328,7 +329,7 @@ static void hfree(struct htab *t) { for (NSUInteger i = 0; i < t->cap; i++) if (
 - (id)anyObject { for (id o in self) return o; return nil; }
 - (NSEnumerator *)objectEnumerator { return [[self allObjects] objectEnumerator]; }
 - (NSUInteger)countByEnumeratingWithState:(NSFastEnumerationState *)s objects:(id *)b count:(NSUInteger)n {
-    if ([self class] != [NSSet class] && [self class] != [NSMutableSet class]) { /* a subclass: through objectEnumerator */
+    if ([self class] != [NSSet class] && [self class] != [NSMutableSet class] && [self class] != [NSCountedSet class]) { /* a subclass: through objectEnumerator */
         if (!s->state) { s->state = 1; s->extra[1] = (unsigned long)[[self objectEnumerator] retain]; }
         NSEnumerator *e = (NSEnumerator *)s->extra[1]; NSUInteger k = 0; id o = nil;
         s->mutationsPtr = &s->extra[0]; s->itemsPtr = b;
@@ -362,6 +363,39 @@ static void hfree(struct htab *t) { for (NSUInteger i = 0; i < t->cap; i++) if (
 - (void)minusSet:(NSSet *)s { for (id o in [s allObjects]) [self removeObject:o]; }
 - (void)intersectSet:(NSSet *)s { for (id o in [self allObjects]) if (![s containsObject:o]) [self removeObject:o]; }
 - (id)copyWithZone:(NSZone *)z { return [[NSSet alloc] initWithArray:[self allObjects]]; }
+@end
+@implementation NSCountedSet
+- (instancetype)initWithCapacity:(NSUInteger)n { return [self init]; }
+- (instancetype)initWithArray:(NSArray *)a { if ((self = [self init])) { for (id o in a) [self addObject:o]; } return self; }
+- (instancetype)initWithSet:(NSSet *)s {
+    if ((self = [self init])) {
+        BOOL counted = [s isKindOfClass:[NSCountedSet class]];
+        for (id o in s) {
+            NSUInteger n = counted ? [(NSCountedSet *)s countForObject:o] : 1;
+            for (NSUInteger i = 0; i < n; i++) [self addObject:o];
+        }
+    }
+    return self;
+}
+- (id)member:(id)o { return hkey(&_t, o); }
+- (NSUInteger)countForObject:(id)o { NSNumber *n = hget(&_t, o); return n ? [n unsignedIntegerValue] : 0; }
+- (void)addObject:(id)o {
+    if (!o) mw_raise("NSInvalidArgumentException", "*** -[NSCountedSet addObject:]: object cannot be nil");
+    id k = hkey(&_t, o);
+    NSUInteger c = k ? [(NSNumber *)hget(&_t, o) unsignedIntegerValue] + 1 : 1;
+    hput(&_t, [(k ?: o) retain], [[NSNumber alloc] initWithUnsignedInteger:c]);
+    _mut++;
+}
+- (void)removeObject:(id)o {
+    id k = hkey(&_t, o);
+    if (!k) return;
+    NSUInteger c = [(NSNumber *)hget(&_t, o) unsignedIntegerValue];
+    if (c <= 1) hdel(&_t, o);
+    else hput(&_t, [k retain], [[NSNumber alloc] initWithUnsignedInteger:c - 1]);
+    _mut++;
+}
+- (id)copyWithZone:(NSZone *)z { return [[NSCountedSet alloc] initWithSet:self]; }
+- (id)mutableCopyWithZone:(NSZone *)z { return [[NSCountedSet alloc] initWithSet:self]; }
 @end
 
 /* ================================================================ NSNull */

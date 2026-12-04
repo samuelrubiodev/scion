@@ -134,13 +134,34 @@ static NSDictionary *abbr_dict;
 - (id)copyWithZone:(NSZone *)z { return [self retain]; }
 + (instancetype)localeWithLocaleIdentifier:(NSString *)s { return [[[self alloc] initWithLocaleIdentifier:s] autorelease]; }
 static NSLocale *current_locale;
+static NSString *norm_locale_id(const char *l) {
+    if (!l || !*l || !strcmp(l, "C") || !strcmp(l, "POSIX")) return nil;
+    char buf[64]; size_t i = 0;
+    while (l[i] && l[i] != '.' && l[i] != '@' && i < sizeof(buf) - 1) {
+        buf[i] = l[i] == '-' ? '_' : l[i];
+        i++;
+    }
+    buf[i] = 0;
+    return i ? [NSString stringWithUTF8String:buf] : nil;
+}
+static NSString *bcp47_tag(NSString *s) {
+    if (![s length]) return nil;
+    NSString *t = [s stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    NSRange dot = [t rangeOfString:@"."];
+    if (dot.location != NSNotFound) t = [t substringToIndex:dot.location];
+    NSRange at = [t rangeOfString:@"@"];
+    if (at.location != NSNotFound) t = [t substringToIndex:at.location];
+    if (![t length] || [t isEqualToString:@"C"] || [t isEqualToString:@"POSIX"]) return nil;
+    return [t stringByReplacingOccurrencesOfString:@"_" withString:@"-"];
+}
 + (NSLocale *)currentLocale {
     @synchronized(self) {
         if (!current_locale) {
-            const char *l = getenv("LC_ALL"); if (!l || !*l) l = getenv("LANG");
-            char buf[32] = "en_US";
-            if (l && *l && strcmp(l, "C") && strcmp(l, "POSIX")) { size_t i = 0; while (l[i] && l[i] != '.' && l[i] != '@' && i < 31) { buf[i] = l[i]; i++; } buf[i] = 0; }
-            current_locale = [[NSLocale alloc] initWithLocaleIdentifier:[NSString stringWithUTF8String:buf]];
+            const char *l = getenv("LC_ALL");
+            if (!l || !*l) l = getenv("LC_MESSAGES");
+            if (!l || !*l) l = getenv("LANG");
+            NSString *ident = norm_locale_id(l);
+            current_locale = [[NSLocale alloc] initWithLocaleIdentifier:ident ? ident : @"en_US"];
         }
         return current_locale;
     }
@@ -156,7 +177,48 @@ static NSLocale *current_locale;
 + (NSArray<NSString *> *)ISOCountryCodes { return @[@"AR", @"AU", @"BR", @"CA", @"CN", @"DE", @"ES", @"FR", @"GB", @"IN", @"IT", @"JP", @"KR", @"MX", @"NL", @"PT", @"RU", @"SE", @"TW", @"US"]; }
 + (NSArray<NSString *> *)ISOCurrencyCodes { return @[@"EUR", @"USD", @"GBP", @"JPY", @"CNY", @"BRL", @"MXN", @"CAD", @"AUD", @"CHF", @"SEK", @"INR", @"KRW", @"RUB"]; }
 + (NSArray<NSString *> *)commonISOCurrencyCodes { return [self ISOCurrencyCodes]; }
-+ (NSArray<NSString *> *)preferredLanguages { NSString *l = [[self currentLocale] languageCode]; return @[l ? l : @"en"]; }
++ (NSArray<NSString *> *)preferredLanguages {
+    NSMutableArray<NSString *> *out = [NSMutableArray array];
+    NSArray *ud = [[NSUserDefaults standardUserDefaults] stringArrayForKey:@"AppleLanguages"];
+    for (id x in ud) {
+        if (![x isKindOfClass:[NSString class]]) continue;
+        NSString *t = bcp47_tag(x);
+        if (t && ![out containsObject:t]) [out addObject:t];
+    }
+    if ([out count]) return out;
+    const char *pref = getenv("SCION_PREFERRED_LANGUAGES");
+    if (pref && *pref) {
+        for (NSString *part in [[NSString stringWithUTF8String:pref] componentsSeparatedByString:@","]) {
+            NSString *t = bcp47_tag(part);
+            if (t && ![out containsObject:t]) [out addObject:t];
+        }
+        if ([out count]) return out;
+    }
+    const char *langs = getenv("LANGUAGE");
+    if (langs && *langs) {
+        for (NSString *part in [[NSString stringWithUTF8String:langs] componentsSeparatedByString:@":"]) {
+            NSString *t = bcp47_tag(part);
+            if (t && ![out containsObject:t]) [out addObject:t];
+        }
+        if ([out count]) return out;
+    }
+    const char *lc = getenv("LC_ALL");
+    if (!lc || !*lc) lc = getenv("LC_MESSAGES");
+    if (!lc || !*lc) lc = getenv("LANG");
+    NSString *envTag = lc ? bcp47_tag([NSString stringWithUTF8String:lc]) : nil;
+    if (envTag) {
+        [out addObject:envTag];
+        NSString *base = [[envTag componentsSeparatedByString:@"-"] firstObject];
+        if ([base length] && ![out containsObject:base]) [out addObject:base];
+        return out;
+    }
+    NSLocale *cur = [self currentLocale];
+    NSString *full = bcp47_tag([cur localeIdentifier]);
+    NSString *lang = [cur languageCode];
+    if ([full length]) [out addObject:full];
+    if ([lang length] && ![out containsObject:lang]) [out addObject:lang];
+    return [out count] ? out : @[@"en"];
+}
 + (NSDictionary *)componentsFromLocaleIdentifier:(NSString *)s {
     NSLocale *l = [self localeWithLocaleIdentifier:s]; NSMutableDictionary *d = [NSMutableDictionary dictionary];
     if ([l languageCode]) d[NSLocaleLanguageCode] = [l languageCode];
@@ -783,5 +845,145 @@ static NSString *iso_pattern(NSISO8601DateFormatOptions o) {
 + (NSString *)stringFromDate:(NSDate *)d timeZone:(NSTimeZone *)tz formatOptions:(NSISO8601DateFormatOptions)o {
     NSCalendar *cal = [NSCalendar calendarWithIdentifier:NSCalendarIdentifierISO8601];
     return format_date(iso_pattern(o), d, tz, cal);
+}
+@end
+
+@implementation NSDateComponentsFormatter {
+    NSDateComponentsFormatterUnitsStyle _unitsStyle;
+    NSCalendarUnit _allowedUnits;
+    NSDateComponentsFormatterZeroFormattingBehavior _zeroBehavior;
+    NSCalendar *_calendar;
+    NSInteger _maxUnits, _ctx;
+    BOOL _allowFrac, _collapse, _approx, _remaining;
+}
+- (instancetype)init {
+    if ((self = [super init])) _zeroBehavior = NSDateComponentsFormatterZeroFormattingBehaviorDefault;
+    return self;
+}
+- (void)dealloc { [_calendar release]; [super dealloc]; }
+- (NSDateComponentsFormatterUnitsStyle)unitsStyle { return _unitsStyle; }
+- (void)setUnitsStyle:(NSDateComponentsFormatterUnitsStyle)s { _unitsStyle = s; }
+- (NSCalendarUnit)allowedUnits { return _allowedUnits; }
+- (void)setAllowedUnits:(NSCalendarUnit)u { _allowedUnits = u; }
+- (NSDateComponentsFormatterZeroFormattingBehavior)zeroFormattingBehavior { return _zeroBehavior; }
+- (void)setZeroFormattingBehavior:(NSDateComponentsFormatterZeroFormattingBehavior)b { _zeroBehavior = b; }
+- (NSCalendar *)calendar { return _calendar; }
+- (void)setCalendar:(NSCalendar *)c { [_calendar release]; _calendar = [c copy]; }
+- (NSInteger)maximumUnitCount { return _maxUnits; }
+- (void)setMaximumUnitCount:(NSInteger)n { _maxUnits = n; }
+- (BOOL)allowsFractionalUnits { return _allowFrac; }
+- (void)setAllowsFractionalUnits:(BOOL)b { _allowFrac = b; }
+- (BOOL)collapsesLargestUnit { return _collapse; }
+- (void)setCollapsesLargestUnit:(BOOL)b { _collapse = b; }
+- (BOOL)includesApproximationPhrase { return _approx; }
+- (void)setIncludesApproximationPhrase:(BOOL)b { _approx = b; }
+- (BOOL)includesTimeRemainingPhrase { return _remaining; }
+- (void)setIncludesTimeRemainingPhrase:(BOOL)b { _remaining = b; }
+- (NSInteger)formattingContext { return _ctx; }
+- (void)setFormattingContext:(NSInteger)c { _ctx = c; }
+static NSString *dcf_label(NSCalendarUnit u, long v, NSDateComponentsFormatterUnitsStyle st) {
+    BOOL pl = v != 1 && v != -1;
+    if (st == NSDateComponentsFormatterUnitsStyleAbbreviated) {
+        switch (u) {
+        case NSCalendarUnitYear: return @"y"; case NSCalendarUnitMonth: return @"mo"; case NSCalendarUnitWeekOfMonth: return @"w";
+        case NSCalendarUnitDay: return @"d"; case NSCalendarUnitHour: return @"h"; case NSCalendarUnitMinute: return @"m";
+        case NSCalendarUnitSecond: return @"s"; default: return @"";
+        }
+    }
+    if (st == NSDateComponentsFormatterUnitsStyleShort || st == NSDateComponentsFormatterUnitsStyleBrief) {
+        switch (u) {
+        case NSCalendarUnitYear: return pl ? @"yrs" : @"yr"; case NSCalendarUnitMonth: return pl ? @"mths" : @"mth";
+        case NSCalendarUnitWeekOfMonth: return pl ? @"wks" : @"wk"; case NSCalendarUnitDay: return pl ? @"days" : @"day";
+        case NSCalendarUnitHour: return pl ? @"hrs" : @"hr"; case NSCalendarUnitMinute: return @"min";
+        case NSCalendarUnitSecond: return @"sec"; default: return @"";
+        }
+    }
+    switch (u) {
+    case NSCalendarUnitYear: return pl ? @"years" : @"year"; case NSCalendarUnitMonth: return pl ? @"months" : @"month";
+    case NSCalendarUnitWeekOfMonth: return pl ? @"weeks" : @"week"; case NSCalendarUnitDay: return pl ? @"days" : @"day";
+    case NSCalendarUnitHour: return pl ? @"hours" : @"hour"; case NSCalendarUnitMinute: return pl ? @"minutes" : @"minute";
+    case NSCalendarUnitSecond: return pl ? @"seconds" : @"second"; default: return @"";
+    }
+}
+- (NSString *)stringFromDateComponents:(NSDateComponents *)c {
+    if (!c) return nil;
+    NSCalendarUnit mask = _allowedUnits ? _allowedUnits : (NSCalendarUnitYear | NSCalendarUnitMonth | NSCalendarUnitDay | NSCalendarUnitHour | NSCalendarUnitMinute | NSCalendarUnitSecond);
+    static const NSCalendarUnit order[] = {
+        NSCalendarUnitYear, NSCalendarUnitMonth, NSCalendarUnitWeekOfMonth,
+        NSCalendarUnitDay, NSCalendarUnitHour, NSCalendarUnitMinute, NSCalendarUnitSecond
+    };
+    long vals[7]; NSCalendarUnit used[7]; int n = 0; BOOL neg = NO;
+    for (int i = 0; i < 7; i++) {
+        NSCalendarUnit u = order[i];
+        if (!(mask & u)) continue;
+        NSInteger v = [c valueForComponent:u];
+        if (u == NSCalendarUnitWeekOfMonth && v == NSDateComponentUndefined) v = [c valueForComponent:NSCalendarUnitWeekOfYear];
+        if (v == NSDateComponentUndefined) v = 0;
+        if (v < 0) { neg = YES; v = -v; }
+        vals[n] = (long)v; used[n] = u; n++;
+    }
+    if (!n) return @"";
+    int first = 0, last = n - 1;
+    BOOL dropDefault = (_zeroBehavior == NSDateComponentsFormatterZeroFormattingBehaviorDefault) || (_zeroBehavior & NSDateComponentsFormatterZeroFormattingBehaviorDropLeading);
+    if (dropDefault && _unitsStyle != NSDateComponentsFormatterUnitsStylePositional)
+        while (first < last && vals[first] == 0) first++;
+    if (_unitsStyle == NSDateComponentsFormatterUnitsStylePositional) {
+        while (first < last && vals[first] == 0 && !(used[first] == NSCalendarUnitMinute && (mask & NSCalendarUnitSecond))) first++;
+        NSMutableString *out = [NSMutableString string];
+        if (neg) [out appendString:@"-"];
+        for (int i = first; i <= last && (_maxUnits <= 0 || i - first < _maxUnits); i++) {
+            if (i > first) [out appendString:@":"];
+            [out appendFormat:(i > first || (_zeroBehavior & NSDateComponentsFormatterZeroFormattingBehaviorPad)) ? @"%02ld" : @"%ld", vals[i]];
+        }
+        return out;
+    }
+    NSMutableArray *parts = [NSMutableArray array];
+    for (int i = first; i <= last; i++) {
+        if (vals[i] == 0 && ((_zeroBehavior & NSDateComponentsFormatterZeroFormattingBehaviorDropMiddle) || _zeroBehavior == NSDateComponentsFormatterZeroFormattingBehaviorDefault) && !(i == last && ![parts count]))
+            continue;
+        NSString *lbl = dcf_label(used[i], vals[i], _unitsStyle);
+        NSString *p = (_unitsStyle == NSDateComponentsFormatterUnitsStyleAbbreviated || _unitsStyle == NSDateComponentsFormatterUnitsStyleBrief)
+            ? [NSString stringWithFormat:@"%ld%@", vals[i], lbl]
+            : [NSString stringWithFormat:@"%ld %@", vals[i], lbl];
+        [parts addObject:p];
+        if (_maxUnits > 0 && (NSInteger)[parts count] >= _maxUnits) break;
+    }
+    if (![parts count]) {
+        NSCalendarUnit u = used[last];
+        NSString *lbl = dcf_label(u, 0, _unitsStyle);
+        [parts addObject:(_unitsStyle == NSDateComponentsFormatterUnitsStyleAbbreviated || _unitsStyle == NSDateComponentsFormatterUnitsStyleBrief)
+            ? [NSString stringWithFormat:@"0%@", lbl] : [NSString stringWithFormat:@"0 %@", lbl]];
+    }
+    NSString *sep = (_unitsStyle == NSDateComponentsFormatterUnitsStyleAbbreviated || _unitsStyle == NSDateComponentsFormatterUnitsStyleBrief) ? @" " : @", ";
+    NSString *res = [parts componentsJoinedByString:sep];
+    return neg ? [@"-" stringByAppendingString:res] : res;
+}
++ (NSString *)localizedStringFromDateComponents:(NSDateComponents *)c unitsStyle:(NSDateComponentsFormatterUnitsStyle)st {
+    NSDateComponentsFormatter *f = [[[self alloc] init] autorelease];
+    f.unitsStyle = st;
+    return [f stringFromDateComponents:c];
+}
+- (NSString *)stringFromDate:(NSDate *)a toDate:(NSDate *)b {
+    if (!a || !b) return nil;
+    NSCalendar *cal = _calendar ? _calendar : [NSCalendar currentCalendar];
+    NSCalendarUnit u = _allowedUnits ? _allowedUnits : (NSCalendarUnitYear | NSCalendarUnitMonth | NSCalendarUnitDay | NSCalendarUnitHour | NSCalendarUnitMinute | NSCalendarUnitSecond);
+    return [self stringFromDateComponents:[cal components:u fromDate:a toDate:b options:0]];
+}
+- (NSString *)stringFromTimeInterval:(NSTimeInterval)ti {
+    BOOL neg = ti < 0;
+    long long s = (long long)(neg ? -ti : ti);
+    NSCalendarUnit mask = _allowedUnits ? _allowedUnits : (NSCalendarUnitDay | NSCalendarUnitHour | NSCalendarUnitMinute | NSCalendarUnitSecond);
+    NSDateComponents *c = [[[NSDateComponents alloc] init] autorelease];
+    if (mask & NSCalendarUnitWeekOfMonth) { long long v = s / 604800; s %= 604800; [c setWeekOfMonth:(NSInteger)(neg ? -v : v)]; }
+    if (mask & NSCalendarUnitDay) { long long v = s / 86400; s %= 86400; [c setDay:(NSInteger)(neg ? -v : v)]; }
+    if (mask & NSCalendarUnitHour) { long long v = s / 3600; s %= 3600; [c setHour:(NSInteger)(neg ? -v : v)]; }
+    if (mask & NSCalendarUnitMinute) { long long v = s / 60; s %= 60; [c setMinute:(NSInteger)(neg ? -v : v)]; }
+    if (mask & NSCalendarUnitSecond) [c setSecond:(NSInteger)(neg ? -s : s)];
+    return [self stringFromDateComponents:c];
+}
+- (NSString *)stringForObjectValue:(id)o {
+    if ([o isKindOfClass:[NSDateComponents class]]) return [self stringFromDateComponents:o];
+    if ([o isKindOfClass:[NSNumber class]]) return [self stringFromTimeInterval:[o doubleValue]];
+    return nil;
 }
 @end
