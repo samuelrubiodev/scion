@@ -1031,23 +1031,58 @@ NSString *const MTLDeviceWasRemovedNotification = @"MTLDeviceWasRemovedNotificat
  * the first -nextDrawable with drawableSize (or bounds * contentsScale). */
 #import <QuartzCore/CAMetalLayer.h>
 
+const CATransform3D CATransform3DIdentity = {1, 0, 0, 0,  0, 1, 0, 0,  0, 0, 1, 0,  0, 0, 0, 1};
+CATransform3D CATransform3DMakeTranslation(CGFloat tx, CGFloat ty, CGFloat tz) {
+    CATransform3D t = CATransform3DIdentity; t.m41 = tx; t.m42 = ty; t.m43 = tz; return t;
+}
+CATransform3D CATransform3DMakeScale(CGFloat sx, CGFloat sy, CGFloat sz) {
+    CATransform3D t = CATransform3DIdentity; t.m11 = sx; t.m22 = sy; t.m33 = sz; return t;
+}
+CATransform3D CATransform3DConcat(CATransform3D a, CATransform3D b) {
+    const CGFloat *pa = &a.m11, *pb = &b.m11;
+    CATransform3D r;
+    CGFloat *pr = &r.m11;
+    for (int i = 0; i < 4; i++)
+        for (int j = 0; j < 4; j++)
+            pr[i * 4 + j] = pa[i * 4 + 0] * pb[0 * 4 + j] + pa[i * 4 + 1] * pb[1 * 4 + j] +
+                            pa[i * 4 + 2] * pb[2 * 4 + j] + pa[i * 4 + 3] * pb[3 * 4 + j];
+    return r;
+}
+BOOL CATransform3DIsIdentity(CATransform3D t) { return memcmp(&t, &CATransform3DIdentity, sizeof t) == 0; }
+BOOL CATransform3DEqualToTransform(CATransform3D a, CATransform3D b) { return memcmp(&a, &b, sizeof a) == 0; }
+
 /* CALayer keeps the geometry and properties apps set; it composites nothing: a CAMetalLayer presents on its own, other
  * layers are only state (backgrounds, sublayers of overlays). */
 @implementation CALayer { NSMutableArray *_subs; }
 + (instancetype)layer { return [[[self alloc] init] autorelease]; }
-- (instancetype)init { if ((self = [super init])) { _contentsScale = 1; _opacity = 1; _anchorPoint = CGPointMake(0.5, 0.5); } return self; }
+- (instancetype)init {
+    if ((self = [super init])) {
+        _contentsScale = 1; _opacity = 1; _anchorPoint = CGPointMake(0.5, 0.5);
+        _cornerCurve = kCACornerCurveCircular; _transform = CATransform3DIdentity;
+    }
+    return self;
+}
 - (void)dealloc {
     for (CALayer *l in _subs) l->_superlayer = nil;
-    [_subs release]; [_name release]; [_contents release]; [_actions release]; [_contentsGravity release];
+    [_subs release]; [_name release]; [_contents release]; [_actions release]; [_contentsGravity release]; [_cornerCurve release]; [_mask release];
     if (_backgroundColor) CFRelease(_backgroundColor);
     if (_borderColor) CFRelease(_borderColor);
     [super dealloc];
 }
 /* AppKit draws a view's layer (background, corners, border, contents): it hears about changes through the view */
 - (void)_mwChanged { if ([_delegate respondsToSelector:@selector(_mwLayerChanged)]) [_delegate performSelector:@selector(_mwLayerChanged)]; }
+- (void)setMask:(CALayer *)m { if (m == _mask) return; [m retain]; [_mask release]; _mask = m; [self _mwChanged]; }
 - (void)setBackgroundColor:(CGColorRef)c { if (c) CFRetain(c); if (_backgroundColor) CFRelease(_backgroundColor); _backgroundColor = c; [self _mwChanged]; }
 - (void)setBorderColor:(CGColorRef)c { if (c) CFRetain(c); if (_borderColor) CFRelease(_borderColor); _borderColor = c; [self _mwChanged]; }
 - (void)setCornerRadius:(CGFloat)r { _cornerRadius = r; [self _mwChanged]; }
+/* ponytail: AppKit renders rounded corners as circular arcs; cornerCurve is stored and notifies the view */
+- (void)setCornerCurve:(CALayerCornerCurve)c {
+    CALayerCornerCurve v = c ? [c copy] : [kCACornerCurveCircular copy];
+    [_cornerCurve release];
+    _cornerCurve = v;
+    [self _mwChanged];
+}
+- (void)setTransform:(CATransform3D)t { _transform = t; [self _mwChanged]; }
 - (void)setBorderWidth:(CGFloat)w { _borderWidth = w; [self _mwChanged]; }
 - (void)setOpacity:(float)o { _opacity = o; [self _mwChanged]; }
 - (void)setHidden:(BOOL)h { _hidden = h; [self _mwChanged]; }
@@ -1086,6 +1121,32 @@ NSString *const MTLDeviceWasRemovedNotification = @"MTLDeviceWasRemovedNotificat
 + (void)setDisableActions:(BOOL)b { } + (void)setAnimationDuration:(CFTimeInterval)d { }
 @end
 NSString *const kCAGravityResize = @"resize", *const kCAGravityResizeAspect = @"resizeAspect", *const kCAGravityResizeAspectFill = @"resizeAspectFill", *const kCAGravityCenter = @"center";
+CALayerCornerCurve const kCACornerCurveCircular = @"circular", kCACornerCurveContinuous = @"continuous";
+CAShapeLayerFillRule const kCAFillRuleNonZero = @"non-zero", kCAFillRuleEvenOdd = @"even-odd";
+CAShapeLayerLineCap const kCALineCapButt = @"butt", kCALineCapRound = @"round", kCALineCapSquare = @"square";
+CAShapeLayerLineJoin const kCALineJoinMiter = @"miter", kCALineJoinRound = @"round", kCALineJoinBevel = @"bevel";
+
+/* ponytail: CAShapeLayer stores shape properties and notifies the view; AppKit does not composite vector layers yet */
+@implementation CAShapeLayer
+- (instancetype)init {
+    if ((self = [super init])) {
+        _lineWidth = 1; _miterLimit = 10; _strokeEnd = 1;
+        _fillRule = kCAFillRuleNonZero; _lineCap = kCALineCapButt; _lineJoin = kCALineJoinMiter;
+    }
+    return self;
+}
+- (void)dealloc {
+    if (_path) CFRelease(_path);
+    if (_fillColor) CFRelease(_fillColor);
+    if (_strokeColor) CFRelease(_strokeColor);
+    [_fillRule release]; [_lineCap release]; [_lineJoin release]; [_lineDashPattern release];
+    [super dealloc];
+}
+- (void)setPath:(CGPathRef)p { if (p) CFRetain(p); if (_path) CFRelease(_path); _path = p; [self _mwChanged]; }
+- (void)setFillColor:(CGColorRef)c { if (c) CFRetain(c); if (_fillColor) CFRelease(_fillColor); _fillColor = c; [self _mwChanged]; }
+- (void)setStrokeColor:(CGColorRef)c { if (c) CFRetain(c); if (_strokeColor) CFRelease(_strokeColor); _strokeColor = c; [self _mwChanged]; }
+- (void)setLineWidth:(CGFloat)w { _lineWidth = w; [self _mwChanged]; }
+@end
 uint64_t mach_absolute_time(void);
 CFTimeInterval CACurrentMediaTime(void) { return mach_absolute_time() * 1e-9; } /* scion's mach time is in ns */
 
