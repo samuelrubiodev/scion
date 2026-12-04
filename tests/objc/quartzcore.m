@@ -16,8 +16,14 @@ static int fails;
 - (void)_mwLayerChanged { self.changes++; }
 @end
 
-@interface NSWindow (TestViewsNeedDisplay)
+@interface NSWindow (TestWindowExtras)
 - (BOOL)viewsNeedDisplay;
+- (void)layoutIfNeeded;
+@end
+@interface NSViewController (TestChildControllers)
+- (void)setChildViewControllers:(NSArray<NSViewController *> *)childViewControllers;
+- (void)insertChildViewController:(NSViewController *)c atIndex:(NSInteger)i;
+- (void)removeChildViewControllerAtIndex:(NSInteger)i;
 @end
 @interface NSView (TestDisplayLink)
 - (CADisplayLink *)displayLinkWithTarget:(id)target selector:(SEL)selector;
@@ -27,6 +33,16 @@ static int fails;
 @end
 @interface NSMenuItem (TestImageVisibility)
 @property NSInteger preferredImageVisibility;
+@end
+
+@interface ContainerTestVC : NSViewController
+@property int setCalls;
+@end
+@implementation ContainerTestVC
+- (void)setChildViewControllers:(NSArray<NSViewController *> *)childViewControllers {
+    self.setCalls++;
+    [super setChildViewControllers:childViewControllers];
+}
 @end
 
 @interface UpdateLayerTestView : NSView
@@ -163,6 +179,22 @@ int main(void) {
         CHECK(NSViewNoIntrinsicMetric == -1.0);
         CHECK([NSAccessibilityCheckBoxRole isEqualToString:@"AXCheckBox"] && [NSAccessibilityGroupRole isEqualToString:@"AXGroup"]);
         CHECK([[NSAccessibilityUnignoredChildren(@[@"x"]) firstObject] isEqualToString:@"x"]);
+
+        /* NSViewController child hierarchy + NSWindow layoutIfNeeded */
+        ContainerTestVC *parentVC = [ContainerTestVC new];
+        NSViewController *c1 = [NSViewController new];
+        NSViewController *c2 = [NSViewController new];
+        NSViewController *c3 = [NSViewController new];
+        [parentVC setChildViewControllers:@[c1, c2]];
+        CHECK(parentVC.setCalls == 1 && parentVC.childViewControllers.count == 2);
+        CHECK(c1.parentViewController == parentVC && c2.parentViewController == parentVC);
+        [parentVC insertChildViewController:c3 atIndex:1];
+        CHECK(parentVC.childViewControllers.count == 3 && parentVC.childViewControllers[1] == c3 && c3.parentViewController == parentVC);
+        [c2 removeFromParentViewController];
+        CHECK(parentVC.childViewControllers.count == 2 && c2.parentViewController == nil);
+        [parentVC removeChildViewControllerAtIndex:0];
+        CHECK(parentVC.childViewControllers.count == 1 && c1.parentViewController == nil && parentVC.childViewControllers[0] == c3);
+        [win layoutIfNeeded];
 
         /* NSMenuItem.preferredImageVisibility */
         NSMenuItem *mi = [[NSMenuItem alloc] initWithTitle:@"Item" action:NULL keyEquivalent:@""];
