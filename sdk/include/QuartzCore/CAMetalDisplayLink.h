@@ -27,3 +27,14 @@ extern const CAFrameRateRange CAFrameRateRangeDefault;
 - (void)removeFromRunLoop:(NSRunLoop *)runloop forMode:(NSRunLoopMode)mode;
 - (void)invalidate;
 @end
+
+@interface CADisplayLink : NSObject
++ (CADisplayLink *)displayLinkWithTarget:(id)target selector:(SEL)sel;
+@property(readonly, nonatomic) CFTimeInterval timestamp, duration, targetTimestamp;
+@property(getter=isPaused, nonatomic) BOOL paused;
+@property(nonatomic) NSInteger preferredFramesPerSecond;
+@property(nonatomic) CAFrameRateRange preferredFrameRateRange;
+- (void)addToRunLoop:(NSRunLoop *)runloop forMode:(NSRunLoopMode)mode;
+- (void)removeFromRunLoop:(NSRunLoop *)runloop forMode:(NSRunLoopMode)mode;
+- (void)invalidate;
+@end

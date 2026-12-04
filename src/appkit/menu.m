@@ -13,7 +13,7 @@ static NSMutableArray *g_flat;   /* items sent to the host; id = index + 1 */
 void mw_menu_mark_dirty(void) { g_dirty = YES; }
 
 /* ======================================================================= NSMenuItem */
-@interface NSMenuItem () { @public NSMenu *_owner; BOOL _sep; } @end
+@interface NSMenuItem () { @public NSMenu *_owner; BOOL _sep; NSInteger _preferredImageVisibility; } @end
 @interface NSMenu () - (void)_mwSetSuper:(NSMenu *)m; @end
 @implementation NSMenuItem
 + (NSMenuItem *)separatorItem { NSMenuItem *i = [[[self alloc] initWithTitle:@"" action:NULL keyEquivalent:@""] autorelease]; i->_sep = YES; i.enabled = NO; return i; }
@@ -34,7 +34,7 @@ void mw_menu_mark_dirty(void) { g_dirty = YES; }
 - (id)copyWithZone:(NSZone *)z {
     NSMenuItem *c = [[NSMenuItem alloc] initWithTitle:_title action:_action keyEquivalent:_keyEquivalent];
     c.target = _target; c.tag = _tag; c.state = _state; c.enabled = _enabled; c.keyEquivalentModifierMask = _keyEquivalentModifierMask;
-    c.representedObject = _representedObject; c->_sep = _sep;
+    c.representedObject = _representedObject; c->_sep = _sep; c->_preferredImageVisibility = _preferredImageVisibility;
     return c;
 }
 - (void)_changed { [_owner _mwChanged]; }
@@ -58,6 +58,8 @@ void mw_menu_mark_dirty(void) { g_dirty = YES; }
 - (BOOL)isHiddenOrHasHiddenAncestor { return _hidden; }
 - (NSMenu *)menu { return _owner; }
 - (NSMenuItem *)parentItem { return nil; }
+- (NSInteger)preferredImageVisibility { return _preferredImageVisibility; }
+- (void)setPreferredImageVisibility:(NSInteger)v { _preferredImageVisibility = v; }
 - (NSString *)description { return [NSString stringWithFormat:@"<NSMenuItem %@>", _title]; }
 @end
 

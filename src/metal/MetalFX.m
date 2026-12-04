@@ -1,3 +1,4 @@
+#import <QuartzCore/CAMetalDisplayLink.h>
 /* MetalFX.m — MetalFX on scion (linked into Metal.dylib; dyld maps MetalFX.framework to it).
  * Both scalers draw the input's content region onto the output with a bilinear filter plus a light sharpening pass
  * (a shader compiled from MSL at first use). The temporal scaler has no history: it ignores depth/motion and only undoes
@@ -171,4 +172,40 @@ static id<MTLRenderPipelineState> fx_pipeline(id<MTLDevice> dev, MTLPixelFormat 
     return c;
 }
 - (id<MTLFXTemporalScaler>)newTemporalScalerWithDevice:(id<MTLDevice>)device { return [[_MWFXScaler alloc] initWithDevice:device spatial:nil temporal:self]; }
+@end
+
+/* ====================================================================== CADisplayLink (QuartzCore, macOS 14) */
+@implementation CADisplayLink { id _target; SEL _sel; NSTimer *_timer; CFTimeInterval _ts, _dur; }
+@synthesize paused = _paused, preferredFramesPerSecond = _fps, preferredFrameRateRange = _range;
++ (CADisplayLink *)displayLinkWithTarget:(id)target selector:(SEL)sel {
+    CADisplayLink *l = [[self alloc] init];
+    l->_target = [target retain]; l->_sel = sel; l->_dur = 1.0 / 60.0;
+    return [l autorelease];
+}
+- (void)dealloc { [_timer invalidate]; [_timer release]; [_target release]; [super dealloc]; }
+- (CFTimeInterval)timestamp { return _ts; }
+- (CFTimeInterval)duration { return _dur; }
+- (CFTimeInterval)targetTimestamp { return _ts + _dur; }
+- (double)_mwRate {
+    if (_range.preferred > 0) return _range.preferred;
+    if (_fps > 0) return (double)_fps;
+    if (_range.maximum > 0) return _range.maximum;
+    return 60.0;
+}
+- (void)_mwTick:(NSTimer *)t {
+    if (_paused || !_target || !_sel) return;
+    _ts = CACurrentMediaTime();
+    _dur = 1.0 / [self _mwRate];
+    [[self retain] autorelease];
+    [_target performSelector:_sel withObject:self];
+}
+- (void)addToRunLoop:(NSRunLoop *)rl forMode:(NSRunLoopMode)mode {
+    if (_timer) return;
+    double rate = [self _mwRate];
+    _dur = 1.0 / rate;
+    _timer = [[NSTimer timerWithTimeInterval:_dur target:self selector:@selector(_mwTick:) userInfo:nil repeats:YES] retain];
+    [rl addTimer:_timer forMode:mode];
+}
+- (void)removeFromRunLoop:(NSRunLoop *)rl forMode:(NSRunLoopMode)mode { [self invalidate]; }
+- (void)invalidate { [_timer invalidate]; [_timer release]; _timer = nil; [_target release]; _target = nil; }
 @end

@@ -40,6 +40,7 @@ own (`HOME` points to your user profile).
 
 | Variable | Effect |
 |---|---|
+| `SCION_UI_PROF=1` | AppKit/UI profiler: counts window renders (avg/max/total ms), view/layer invalidations, `updateLayer` calls, and mouse/event coalescing; prints a summary every 5 s and at exit. |
 | `SCION_PROF=1` | Host profiler: every millisecond, samples where busy guest threads are (translated code, Scion's libraries, the host, Windows DLLs) and prints a breakdown every 60 s and at exit. |
 | `SCION_SAMPLE=<ms>[,<s>]` | arm64 guests: a histogram of guest program counters, sampled every `<ms>` ms (and printed every `<s>` s). |
 | `SCION_THREAD_DUMP=<s>` | Every `<s>` seconds, where each guest thread is (pc, return address, frame chain by image and offset), with slow memory accesses and newly translated instructions per second. |

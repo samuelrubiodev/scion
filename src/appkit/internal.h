@@ -1,6 +1,7 @@
 /* AppKit.dylib internals shared by its source files (guest, Objective-C MRC). */
 #pragma once
 #import <AppKit/AppKit.h>
+#import <QuartzCore/CAMetalDisplayLink.h>
 #import <CoreVideo/CoreVideo.h>
 #import <CoreText/CoreText.h>
 #include "../uibridge.h"
@@ -46,6 +47,12 @@ void mw_get_last_mouse_delta(int32_t *dx, int32_t *dy);
 CGContextRef mw_cg(void);                                /* the current NSGraphicsContext's CGContext */
 void _mwCGContextSetCTM(CGContextRef c, CGAffineTransform t);
 void _mwCGContextClipToRectAligned(CGContextRef c, CGRect r); /* clip box rounded to device pixels (cheap) */
+void _mwCGContextClipToAlphaMask(CGContextRef c, const uint8_t *alpha, size_t w, size_t h);
+/* opt-in UI/render profiling (SCION_UI_PROF=1; zero overhead when off) */
+int mw_ui_prof_enabled(void);
+void mw_ui_prof_render(double ms, uint64_t pixels);
+void mw_ui_prof_inval(int kind); /* 0=display 1=layer 2=layout 3=suppressed 4=updateLayer */
+void mw_ui_prof_event(int kind); /* 0=move 1=coalesced 2=enter 3=exit 4=click */
 NSSize mw_text_size(NSString *s, NSFont *f);             /* points; one line per '\n' */
 NSSize mw_text_size_wrapped(NSString *s, NSFont *f, CGFloat maxWidth);
 void mw_font_metrics(NSFont *f, CGFloat *ascent, CGFloat *descent);
@@ -90,6 +97,8 @@ NSMenuItem *mw_popup_choose(NSMenu *m, NSWindow *w, NSPoint p); /* menu.m: the c
 - (void)_mwHandleMouse:(NSEvent *)e;
 - (NSMutableSet *)_mwInside;
 - (void)_mwSetNeedsRender;
+- (BOOL)_mwIsRendering;
+- (CADisplayLink *)displayLinkWithTarget:(id)target selector:(SEL)selector;
 @end
 @interface NSLayoutConstraint (MWInternal) - (void)_mwSetActiveFlag:(BOOL)a; @end
 @interface NSTextField (MWInternal) - (void)_mwSetWraps:(BOOL)w; @end
@@ -98,6 +107,16 @@ NSMenuItem *mw_popup_choose(NSMenu *m, NSWindow *w, NSPoint p); /* menu.m: the c
 - (void)_mwBackingChanged;
 - (void)_mwDetachLayers;
 - (void)_mwClearNeedsDisplay;
+- (CADisplayLink *)displayLinkWithTarget:(id)target selector:(SEL)selector;
+@end
+@interface NSScreen (MWDisplayLink)
+- (CADisplayLink *)displayLinkWithTarget:(id)target selector:(SEL)selector;
+@end
+@interface NSBezierPath (MWRelativeCurve)
+- (void)relativeCurveToPoint:(NSPoint)p controlPoint1:(NSPoint)a controlPoint2:(NSPoint)b;
+@end
+@interface NSMenuItem (MWImageVisibility)
+@property NSInteger preferredImageVisibility;
 @end
 @interface NSMenu (MWInternal)
 - (void)_mwChanged;
