@@ -362,6 +362,7 @@ static void defaults_changed(NSString *k, BOOL did) {   /* observers of values.<
 - (void)setContentBorderThickness:(CGFloat)t forEdge:(NSRectEdge)e {} - (CGFloat)contentBorderThicknessForEdge:(NSRectEdge)e { return 0; }
 - (void)setAutorecalculatesContentBorderThickness:(BOOL)f forEdge:(NSRectEdge)e {}
 - (NSArray *)tabbedWindows { return nil; }
+- (void)layoutIfNeeded { [[self _mwRootView] layoutSubtreeIfNeeded]; }
 @end
 @implementation NSView (MWMenuItem) - (NSMenuItem *)enclosingMenuItem { return nil; } @end
 @implementation NSScrollView (MWSizes)
@@ -679,6 +680,66 @@ static CGAffineTransform affine(NSAffineTransform *t) { MWAffine a = [t transfor
 @implementation NSViewController (MWIdentifier)
 - (NSString *)identifier { return objc_getAssociatedObject(self, @selector(identifier)); }
 - (void)setIdentifier:(NSString *)i { objc_setAssociatedObject(self, @selector(identifier), i, OBJC_ASSOCIATION_COPY_NONATOMIC); }
+@end
+
+/* Child view controller hierarchy (AppKit container view controllers) */
+@implementation NSViewController (MWChildControllers)
+- (NSMutableArray *)_mwChildren:(BOOL)create {
+    NSMutableArray *a = objc_getAssociatedObject(self, "mw_children");
+    if (!a && create) {
+        a = [NSMutableArray array];
+        objc_setAssociatedObject(self, "mw_children", a, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    return a;
+}
+- (NSArray *)childViewControllers {
+    NSMutableArray *a = [self _mwChildren:NO];
+    return a ? [[a copy] autorelease] : @[];
+}
+- (void)setChildViewControllers:(NSArray *)children {
+    NSMutableArray *a = [self _mwChildren:NO];
+    while ([a count]) [self removeChildViewControllerAtIndex:(NSInteger)[a count] - 1];
+    for (NSViewController *c in children) [self addChildViewController:c];
+}
+- (NSViewController *)parentViewController {
+    return objc_getAssociatedObject(self, "mw_parent");
+}
+- (void)insertChildViewController:(NSViewController *)c atIndex:(NSInteger)i {
+    if (!c || c == self) return;
+    if ([c parentViewController]) [c removeFromParentViewController];
+    NSMutableArray *a = [self _mwChildren:YES];
+    NSUInteger idx = i < 0 ? 0 : (NSUInteger)i > [a count] ? [a count] : (NSUInteger)i;
+    [a insertObject:c atIndex:idx];
+    objc_setAssociatedObject(c, "mw_parent", self, OBJC_ASSOCIATION_ASSIGN);
+}
+- (void)addChildViewController:(NSViewController *)c {
+    NSMutableArray *a = [self _mwChildren:YES];
+    [self insertChildViewController:c atIndex:(NSInteger)[a count]];
+}
+- (void)removeChildViewControllerAtIndex:(NSInteger)i {
+    NSMutableArray *a = [self _mwChildren:NO];
+    if (!a || i < 0 || (NSUInteger)i >= [a count]) return;
+    NSViewController *c = [a objectAtIndex:(NSUInteger)i];
+    objc_setAssociatedObject(c, "mw_parent", nil, OBJC_ASSOCIATION_ASSIGN);
+    [a removeObjectAtIndex:(NSUInteger)i];
+}
+- (void)removeFromParentViewController {
+    NSViewController *p = [self parentViewController];
+    if (!p) return;
+    NSMutableArray *a = [p _mwChildren:NO];
+    NSUInteger idx = [a indexOfObjectIdenticalTo:self];
+    if (idx != NSNotFound) [p removeChildViewControllerAtIndex:(NSInteger)idx];
+    else objc_setAssociatedObject(self, "mw_parent", nil, OBJC_ASSOCIATION_ASSIGN);
+}
+- (void)transitionFromViewController:(NSViewController *)fromVC toViewController:(NSViewController *)toVC options:(NSUInteger)opts completionHandler:(void (^)(void))h {
+    if (fromVC && toVC && fromVC != toVC) {
+        NSView *container = fromVC.view.superview ?: self.view;
+        toVC.view.frame = fromVC.view.frame;
+        if (fromVC.view.superview) [container replaceSubview:fromVC.view with:toVC.view];
+        else [container addSubview:toVC.view];
+    }
+    if (h) h();
+}
 @end
 @implementation NSLayoutConstraint (MWAnimator) - (instancetype)animator { return self; } @end
 /* -[NSImage setName:]: registers the image for +imageNamed: (ponytail: kept here, +imageNamed: does not consult it yet) */
