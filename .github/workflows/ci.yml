@@ -1,9 +1,13 @@
 name: CI
 on:
   push:
-    branches: [main]
+    branches: [main, development]
   pull_request:
   workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 # One job builds everything; the test jobs (Wine, the native Linux host, Windows) and the fuzzers then run side by side
 # on its artifacts.
@@ -20,7 +24,7 @@ jobs:
       - name: Install packages
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang-18 lld-18 llvm-18 clang-20 mingw-w64 cmake ninja-build libboost-dev python3 golang \
+          sudo apt-get install -y clang-18 lld-18 llvm-18 clang-20 mingw-w64 cmake ninja-build libboost-dev python3 golang zip \
             libsdl2-dev libfreetype-dev libfontconfig-dev libpng-dev libjpeg-turbo8-dev libcurl4-openssl-dev llvm-20-dev libvulkan-dev libzstd-dev
           sudo update-alternatives --install /usr/bin/clang clang /usr/bin/clang-18 100
           sudo update-alternatives --install /usr/bin/clang++ clang++ /usr/bin/clang++-18 100
@@ -65,12 +69,29 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if gh release download --repo "$GITHUB_REPOSITORY" --pattern '*windows-x64.zip' --dir /tmp/release 2>/dev/null; then
+          if ! gh release download --repo "$GITHUB_REPOSITORY" --pattern '*windows-x64.zip' --dir /tmp/release 2>/dev/null; then
+            gh release download --repo "inigo99/scion" --pattern '*windows-x64.zip' --dir /tmp/release 2>/dev/null || true
+          fi
+          if ls /tmp/release/*.zip >/dev/null 2>&1; then
             unzip -q /tmp/release/*.zip -d /tmp/release/x
             cp --update=none /tmp/release/x/*/scion-metal.dll /tmp/release/x/*/scion-msl.dll bin/ || true
             cp --update=none /tmp/release/x/*/lib/*.dylib bin/lib/ || true
           fi
           [ -f bin/scion-metal.dll ] || echo "skip=Metal|MSL|AppKit|2D drawing" >> "$GITHUB_OUTPUT"
+
+      - name: Package Windows x64 experimental build
+        id: pkg
+        run: |
+          short_sha=${GITHUB_SHA::7}
+          pkg_path=$(scripts/package.sh "$short_sha" --allow-partial)
+          echo "pkg_path=$pkg_path" >> "$GITHUB_OUTPUT"
+          echo "pkg_name=$(basename "$pkg_path" .zip)" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.pkg.outputs.pkg_name }}
+          path: ${{ steps.pkg.outputs.pkg_path }}
+          retention-days: 14
 
       - name: Build the tests
         run: tests/build.sh
@@ -83,7 +104,7 @@ jobs:
         with:
           name: scion-build
           path: build.tar
-          retention-days: 7
+          retention-days: 1
 
   test:
     needs: build
