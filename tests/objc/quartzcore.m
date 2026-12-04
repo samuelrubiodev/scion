@@ -16,6 +16,44 @@ static int fails;
 - (void)_mwLayerChanged { self.changes++; }
 @end
 
+@interface NSView (TestDisplayLink)
+- (CADisplayLink *)displayLinkWithTarget:(id)target selector:(SEL)selector;
+@end
+@interface NSBezierPath (TestRelativeCurve)
+- (void)relativeCurveToPoint:(NSPoint)p controlPoint1:(NSPoint)a controlPoint2:(NSPoint)b;
+@end
+@interface NSMenuItem (TestImageVisibility)
+@property NSInteger preferredImageVisibility;
+@end
+
+@interface UpdateLayerTestView : NSView
+@property int updateCalls;
+@end
+@implementation UpdateLayerTestView
+- (instancetype)initWithFrame:(NSRect)r {
+    if ((self = [super initWithFrame:r])) {
+        self.wantsLayer = YES;
+    }
+    return self;
+}
+- (BOOL)wantsUpdateLayer { return YES; }
+- (void)updateLayer {
+    self.updateCalls++;
+    /* Must not re-dirty the window during a display pass */
+    self.layer.backgroundColor = [NSColor colorWithRed:0.2 green:0.4 blue:0.8 alpha:1.0].CGColor;
+}
+@end
+
+@interface DisplayLinkCounter : NSObject
+@property int ticks;
+@end
+@implementation DisplayLinkCounter
+- (void)step:(CADisplayLink *)link {
+    self.ticks++;
+    if (self.ticks >= 2) [link invalidate];
+}
+@end
+
 int main(void) {
     @autoreleasepool {
         /* CALayer.cornerCurve */
@@ -122,6 +160,67 @@ int main(void) {
         CHECK(NSViewNoIntrinsicMetric == -1.0);
         CHECK([NSAccessibilityCheckBoxRole isEqualToString:@"AXCheckBox"] && [NSAccessibilityGroupRole isEqualToString:@"AXGroup"]);
         CHECK([[NSAccessibilityUnignoredChildren(@[@"x"]) firstObject] isEqualToString:@"x"]);
+
+        /* NSMenuItem.preferredImageVisibility */
+        NSMenuItem *mi = [[NSMenuItem alloc] initWithTitle:@"Item" action:NULL keyEquivalent:@""];
+        CHECK(mi.preferredImageVisibility == 0);
+        mi.preferredImageVisibility = 2;
+        CHECK(mi.preferredImageVisibility == 2);
+        NSMenuItem *miCopy = [mi copy];
+        CHECK(miCopy.preferredImageVisibility == 2);
+
+        /* wantsUpdateLayer + updateLayer must not re-dirty window during display */
+        UpdateLayerTestView *ulv = [[UpdateLayerTestView alloc] initWithFrame:NSMakeRect(0, 0, 100, 100)];
+        win.backgroundColor = NSColor.clearColor;
+        win.opaque = NO;
+        win.contentView = ulv;
+        [win orderFront:nil];
+        [win display];
+        CHECK(ulv.updateCalls >= 1);
+        CHECK(!win.viewsNeedDisplay);
+
+        /* CALayer.mask (rounded body + CAShapeLayer arrow using relativeCurveToPoint:) */
+        CALayer *bodyMask = [CALayer layer];
+        bodyMask.frame = NSMakeRect(0, 0, 100, 90);
+        bodyMask.backgroundColor = NSColor.blackColor.CGColor;
+        bodyMask.cornerRadius = 16;
+        bodyMask.cornerCurve = kCACornerCurveContinuous;
+        CAShapeLayer *arrowMask = [CAShapeLayer layer];
+        arrowMask.fillColor = NSColor.blackColor.CGColor;
+        NSBezierPath *ap = [NSBezierPath bezierPath];
+        [ap moveToPoint:NSMakePoint(40, 90)];
+        [ap relativeCurveToPoint:NSMakePoint(10, 10) controlPoint1:NSMakePoint(4, 0) controlPoint2:NSMakePoint(8, 10)];
+        [ap relativeCurveToPoint:NSMakePoint(10, -10) controlPoint1:NSMakePoint(2, 0) controlPoint2:NSMakePoint(6, -10)];
+        [ap relativeLineToPoint:NSMakePoint(0, -1)];
+        [ap lineToPoint:NSMakePoint(40, 89)];
+        [ap closePath];
+        arrowMask.path = ap.CGPath;
+        [bodyMask addSublayer:arrowMask];
+        ulv.layer.mask = bodyMask;
+        NSBitmapImageRep *rep = [ulv bitmapImageRepForCachingDisplayInRect:ulv.bounds];
+        [ulv cacheDisplayInRect:ulv.bounds toBitmapImageRep:rep];
+        NSColor *cornerPx = [rep colorAtX:1 y:98]; /* bottom-left corner: outside 16pt radius */
+        NSColor *topLeftPx = [rep colorAtX:1 y:1]; /* top-left arrow strip: outside arrow */
+        NSColor *centerPx = [rep colorAtX:50 y:50]; /* body center: inside mask */
+        NSColor *arrowPx = [rep colorAtX:50 y:5];   /* arrow interior near top: inside CAShapeLayer */
+        CHECK(cornerPx.alphaComponent < 0.05);
+        CHECK(topLeftPx.alphaComponent < 0.05);
+        CHECK(centerPx.alphaComponent > 0.95);
+        CHECK(arrowPx.alphaComponent > 0.5);
+
+        /* Synthetic masked-layer render timing (20 frames) */
+        CFTimeInterval benchStart = CACurrentMediaTime();
+        for (int i = 0; i < 20; i++) [ulv cacheDisplayInRect:ulv.bounds toBitmapImageRep:rep];
+        double benchMs = (CACurrentMediaTime() - benchStart) * 1000.0;
+        printf("bench masked_layer_20x100x100: %.2f ms (%.2f ms/frame)\n", benchMs, benchMs / 20.0);
+
+        /* CADisplayLink via NSView */
+        DisplayLinkCounter *dlc = [DisplayLinkCounter new];
+        CADisplayLink *dl = [ulv displayLinkWithTarget:dlc selector:@selector(step:)];
+        CHECK(dl != nil);
+        [dl addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
+        [[NSRunLoop mainRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.15]];
+        CHECK(dlc.ticks == 2);
 
         printf(fails ? "QUARTZCORE FAIL (%d)\n" : "QUARTZCORE OK\n", fails);
     }
