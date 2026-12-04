@@ -27,6 +27,8 @@ URLSession, HTTP {arch}            | URLSESSION OK        | - | urlsession_{arch
 NSTask {arch}                      | TASK OK              | - | task_{arch}
 NSRegularExpression {arch}         | REGEX OK             | - | regex_{arch}
 NSInvocation, NSUndoManager {arch} | INVOCATIONS OK       | - | invocations_{arch}
+QuartzCore, CountedSet, DateComponents {arch} | QUARTZCORE OK | - | quartzcore_{arch}
+Events and localization {arch}     | EVENTS LOCALE OK     | - | events_locale_{arch}
 class-dump (arm64)                 | - (void)throwAt:(int)arg1; | - | class-dump_arm64 exceptions_arm64
 # Metal (on Vulkan)
 Metal compute {arch}               | METAL COMPUTE OK     | - | compute_{arch}
