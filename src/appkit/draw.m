@@ -102,6 +102,10 @@ static void count_el(void *info, const CGPathElement *e) { (*(NSInteger *)info)+
 - (void)curveToPoint:(NSPoint)p controlPoint1:(NSPoint)a controlPoint2:(NSPoint)b { CGPathAddCurveToPoint(_p, NULL, a.x, a.y, b.x, b.y, p.x, p.y); }
 - (void)relativeMoveToPoint:(NSPoint)p { NSPoint c = self.currentPoint; [self moveToPoint:NSMakePoint(c.x + p.x, c.y + p.y)]; }
 - (void)relativeLineToPoint:(NSPoint)p { NSPoint c = self.currentPoint; [self lineToPoint:NSMakePoint(c.x + p.x, c.y + p.y)]; }
+- (void)relativeCurveToPoint:(NSPoint)p controlPoint1:(NSPoint)a controlPoint2:(NSPoint)b {
+    NSPoint c = self.currentPoint;
+    [self curveToPoint:NSMakePoint(c.x + p.x, c.y + p.y) controlPoint1:NSMakePoint(c.x + a.x, c.y + a.y) controlPoint2:NSMakePoint(c.x + b.x, c.y + b.y)];
+}
 - (void)closePath { CGPathCloseSubpath(_p); }
 - (void)removeAllPoints { CGPathRelease(_p); _p = CGPathCreateMutable(); }
 - (void)appendBezierPath:(NSBezierPath *)o { CGPathAddPath(_p, NULL, o->_p); }
@@ -866,6 +870,96 @@ static BOOL mw_cell_is_custom(NSCell *cell, NSView *v) {
     return class_getMethodImplementation(vc, @selector(drawRect:)) == class_getMethodImplementation([NSControl class], @selector(drawRect:))
         || !strcmp(class_getImageName(vc) ?: "", appkit);
 }
+static void apply_layer_transform(CALayer *L, CGRect b, CGContextRef c) {
+    if (!L || CATransform3DIsIdentity(L.transform)) return;
+    CATransform3D t = L.transform;
+    CGPoint ap = L.anchorPoint;
+    CGFloat ax = b.origin.x + b.size.width * ap.x, ay = b.origin.y + b.size.height * ap.y;
+    CGAffineTransform a = CGAffineTransformMake(t.m11, t.m12, t.m21, t.m22, t.m41, t.m42);
+    CGContextTranslateCTM(c, ax, ay);
+    CGContextConcatCTM(c, a);
+    CGContextTranslateCTM(c, -ax, -ay);
+}
+static void render_calayer_tree(CALayer *L, CGContextRef c, CGFloat alpha) {
+    if (!L || L.isHidden || L.opacity <= 0) return;
+    CGContextSaveGState(c);
+    alpha *= L.opacity;
+    CGContextSetAlpha(c, alpha);
+    CGRect f = L.frame, b = L.bounds;
+    CGContextTranslateCTM(c, f.origin.x, f.origin.y);
+    apply_layer_transform(L, b, c);
+    CGContextTranslateCTM(c, -b.origin.x, -b.origin.y);
+    CGFloat radius = (b.size.width > 0 && b.size.height > 0) ? fmin(L.cornerRadius, fmin(b.size.width, b.size.height) / 2) : 0;
+    if (L.masksToBounds && b.size.width > 0 && b.size.height > 0) {
+        if (radius > 0) {
+            CGPathRef p = CGPathCreateWithRoundedRect(b, radius, radius, NULL);
+            CGContextBeginPath(c); CGContextAddPath(c, p); CGContextClip(c); CGPathRelease(p);
+        } else _mwCGContextClipToRectAligned(c, b);
+    }
+    if (L.backgroundColor && b.size.width > 0 && b.size.height > 0) {
+        CGContextSaveGState(c);
+        CGContextSetFillColorWithColor(c, L.backgroundColor);
+        if (radius > 0) {
+            CGPathRef p = CGPathCreateWithRoundedRect(b, radius, radius, NULL);
+            CGContextBeginPath(c); CGContextAddPath(c, p); CGContextFillPath(c); CGPathRelease(p);
+        } else CGContextFillRect(c, b);
+        CGContextRestoreGState(c);
+    }
+    if ([L isKindOfClass:[CAShapeLayer class]]) {
+        CAShapeLayer *sh = (CAShapeLayer *)L;
+        if (sh.path) {
+            if (sh.fillColor) {
+                CGContextSaveGState(c);
+                CGContextSetFillColorWithColor(c, sh.fillColor);
+                CGContextBeginPath(c); CGContextAddPath(c, sh.path);
+                if ([sh.fillRule isEqualToString:kCAFillRuleEvenOdd]) CGContextEOFillPath(c);
+                else CGContextFillPath(c);
+                CGContextRestoreGState(c);
+            }
+            if (sh.strokeColor && sh.lineWidth > 0) {
+                CGContextSaveGState(c);
+                CGContextSetStrokeColorWithColor(c, sh.strokeColor);
+                CGContextSetLineWidth(c, sh.lineWidth);
+                CGContextSetMiterLimit(c, sh.miterLimit);
+                CGContextBeginPath(c); CGContextAddPath(c, sh.path); CGContextStrokePath(c);
+                CGContextRestoreGState(c);
+            }
+        }
+    }
+    if (L.borderWidth > 0 && L.borderColor && b.size.width > 0 && b.size.height > 0) {
+        CGContextSaveGState(c);
+        CGContextSetStrokeColorWithColor(c, L.borderColor);
+        CGContextSetLineWidth(c, L.borderWidth);
+        CGRect ir = CGRectInset(b, L.borderWidth / 2, L.borderWidth / 2);
+        if (radius > 0) {
+            CGFloat rr = fmax(0, radius - L.borderWidth / 2);
+            CGPathRef p = CGPathCreateWithRoundedRect(ir, rr, rr, NULL);
+            CGContextBeginPath(c); CGContextAddPath(c, p); CGContextStrokePath(c); CGPathRelease(p);
+        } else CGContextStrokeRect(c, ir);
+        CGContextRestoreGState(c);
+    }
+    for (CALayer *sub in L.sublayers) render_calayer_tree(sub, c, alpha);
+    CGContextRestoreGState(c);
+}
+static void apply_layer_mask(CALayer *mask, CGContextRef c) {
+    size_t pw = CGBitmapContextGetWidth(c), ph = CGBitmapContextGetHeight(c);
+    if (!pw || !ph) return;
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    CGContextRef mc = CGBitmapContextCreate(NULL, pw, ph, 8, pw * 4, cs, kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little);
+    CGColorSpaceRelease(cs);
+    if (!mc) return;
+    _mwCGContextSetCTM(mc, CGContextGetCTM(c));
+    render_calayer_tree(mask, mc, 1.0);
+    const uint8_t *px = CGBitmapContextGetData(mc);
+    size_t n = pw * ph;
+    uint8_t *a = malloc(n);
+    if (a && px) {
+        for (size_t i = 0; i < n; i++) a[i] = px[i * 4 + 3];
+        _mwCGContextClipToAlphaMask(c, a, pw, ph);
+    }
+    free(a);
+    CGContextRelease(mc);
+}
 static void render_view(NSView *v, CGContextRef c, CGFloat alpha, CAMetalLayer **metal) {
     if (v.isHidden || v.alphaValue <= 0) return;
     CALayer *L = v.layer;
@@ -877,6 +971,7 @@ static void render_view(NSView *v, CGContextRef c, CGFloat alpha, CAMetalLayer *
     if (v.isFlipped) { CGContextTranslateCTM(c, 0, f.size.height); CGContextScaleCTM(c, 1, -1); }
     if (b.size.width > 0 && b.size.height > 0 && (b.size.width != f.size.width || b.size.height != f.size.height))
         CGContextScaleCTM(c, f.size.width / b.size.width, f.size.height / b.size.height);
+    apply_layer_transform(L, b, c);
     CGContextTranslateCTM(c, -b.origin.x, -b.origin.y);
     render_body(v, c, alpha, metal);
     CGContextRestoreGState(c);
@@ -893,11 +988,12 @@ static void render_body(NSView *v, CGContextRef c, CGFloat alpha, CAMetalLayer *
         CGPathRef p = CGPathCreateWithRoundedRect(b, radius, radius, NULL);
         CGContextBeginPath(c); CGContextAddPath(c, p); CGContextClip(c); CGPathRelease(p);
     } else _mwCGContextClipToRectAligned(c, b);
+    if (L && L.mask) apply_layer_mask(L.mask, c);
     NSGraphicsContext *g = [NSGraphicsContext graphicsContextWithCGContext:c flipped:v.isFlipped];
     [NSGraphicsContext setCurrentContext:g];
     if ([L isKindOfClass:[CAMetalLayer class]]) { if (!*metal) *metal = (CAMetalLayer *)L; }
     else {
-        if (L && v.wantsUpdateLayer) [v updateLayer];
+        if (L && v.wantsUpdateLayer) { if (mw_ui_prof_enabled()) mw_ui_prof_inval(4); [v updateLayer]; }
         if (L.backgroundColor) mw_fill_round(b, radius, [NSColor colorWithCGColor:L.backgroundColor]);
         id contents = L.contents;
         if ([contents isKindOfClass:[NSImage class]]) mw_draw_image(contents, b, nil, 1);
@@ -920,6 +1016,7 @@ static void render_body(NSView *v, CGContextRef c, CGFloat alpha, CAMetalLayer *
             [NSGraphicsContext setCurrentContext:g];
         }
         if (L.borderWidth > 0 && L.borderColor) mw_stroke_round(b, radius, L.borderWidth, [NSColor colorWithCGColor:L.borderColor]);
+        if (L) for (CALayer *sub in L.sublayers) if (![sub.delegate isKindOfClass:[NSView class]]) render_calayer_tree(sub, c, alpha);
     }
     for (NSView *s in v.subviews) render_view(s, c, alpha, metal);
     CGContextRestoreGState(c);
@@ -956,6 +1053,8 @@ static CAMetalLayer *find_metal(NSView *v) {
 void mw_render_window(NSWindow *w) {
     NSView *root = [w _mwRootView];
     if (!root || !w.isVisible) return;
+    int prof = mw_ui_prof_enabled();
+    double t0 = prof ? CACurrentMediaTime() : 0;
     CGFloat s = w.backingScaleFactor;
     NSSize sz = root.frame.size;
     size_t pw = (size_t)lround(sz.width * s), ph = (size_t)lround(sz.height * s);
@@ -988,6 +1087,7 @@ void mw_render_window(NSWindow *w) {
         ui(UI_PRESENT, [w _mwId], U(&img), 0, 0, 0);
     }
     CGContextRelease(c);
+    if (prof) mw_ui_prof_render((CACurrentMediaTime() - t0) * 1000.0, (uint64_t)pw * ph);
 }
 NSString *const NSImageCompressionFactor = @"NSImageCompressionFactor";
 
@@ -1002,8 +1102,8 @@ static NSDictionary *mw_ut_ext(void) {
 @implementation UTType { NSString *_id; }
 + (void)load {
     UTTypePNG = [[UTType typeWithIdentifier:@"public.png"] retain]; UTTypeJPEG = [[UTType typeWithIdentifier:@"public.jpeg"] retain];
-    UTTypeTIFF = [[UTType typeWithIdentifier:@"public.tiff"] retain]; UTTypeGIF = [[UTType typeWithIdentifier:@"com.compuserve.gif"] retain];
-    UTTypeBMP = [[UTType typeWithIdentifier:@"com.microsoft.bmp"] retain]; UTTypeImage = [[UTType typeWithIdentifier:@"public.image"] retain];
+    UTTypeTIFF = [[UTType typeWithIdentifier:@"public.tiff"] retain]; UTTypeGIF = [[UTType typeWithIdentifier:@"public.gif"] retain];
+    UTTypeBMP = [[UTType typeWithIdentifier:@"public.bmp"] retain]; UTTypeImage = [[UTType typeWithIdentifier:@"public.image"] retain];
     UTTypeData = [[UTType typeWithIdentifier:@"public.data"] retain];
 }
 + (instancetype)typeWithIdentifier:(NSString *)i { UTType *t = [[self new] autorelease]; t->_id = [i copy]; return t; }
