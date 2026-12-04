@@ -841,6 +841,33 @@ static void clip_path(_MWCGContext *x, _MWCGPath *path, BOOL eo) {
     if (g->cy1 < g->cy0) g->cy1 = g->cy0;
     free(E.e);
 }
+void _mwCGContextClipToAlphaMask(CGContextRef c, const uint8_t *alpha, size_t w, size_t h) {
+    if (!c || !alpha) return;
+    _MWCGContext *x = C(c);
+    if (w != x->_w || h != x->_h) return;
+    GState *g = x->_gs;
+    size_t n = w * h;
+    uint8_t *m = malloc(n);
+    if (!m) return;
+    if (g->mask) for (size_t i = 0; i < n; i++) m[i] = (uint8_t)((alpha[i] * g->mask[i] + 127) / 255);
+    else memcpy(m, alpha, n);
+    int minx = (int)w, miny = (int)h, maxx = 0, maxy = 0;
+    for (int y = g->cy0; y < g->cy1; y++) {
+        const uint8_t *row = m + (size_t)y * w;
+        for (int px = g->cx0; px < g->cx1; px++) {
+            if (row[px]) {
+                if (px < minx) minx = px;
+                if (px + 1 > maxx) maxx = px + 1;
+                if (y < miny) miny = y;
+                if (y + 1 > maxy) maxy = y + 1;
+            }
+        }
+    }
+    free(g->mask);
+    g->mask = m;
+    if (minx < maxx && miny < maxy) { g->cx0 = minx; g->cy0 = miny; g->cx1 = maxx; g->cy1 = maxy; }
+    else { g->cx1 = g->cx0; g->cy1 = g->cy0; }
+}
 void CGContextClip(CGContextRef c) { if (c) { clip_path(C(c), C(c)->_path, NO); C(c)->_path->_n = 0; } }
 void CGContextEOClip(CGContextRef c) { if (c) { clip_path(C(c), C(c)->_path, YES); C(c)->_path->_n = 0; } }
 void CGContextClipToRect(CGContextRef c, CGRect r) {
