@@ -18,7 +18,7 @@ static NSRect px2pt(int x, int y, int w, int h, CGFloat sc) {
 /* ======================================================================= NSWindow */
 @interface NSWindow () {
     uint32_t _wid; uint64_t _hwnd; MwWindowInfo _info; NSRect _frameRect, _contentRect; CGFloat _scale;
-    BOOL _isKey, _isVisible, _isMini, _isFS, _closed, _needsRender, _accessibilityElement, _ignoresMouseEvents; NSString *_frameAutosaveName; NSResponder *_first; NSView *_mouseDownView; NSMutableSet *_inside; NSRect _unzoomed;
+    BOOL _isKey, _isVisible, _isMini, _isFS, _closed, _needsRender, _rendering, _accessibilityElement, _ignoresMouseEvents; NSString *_frameAutosaveName; NSResponder *_first; NSView *_mouseDownView; NSMutableSet *_inside; NSRect _unzoomed;
 }
 @end
 
@@ -442,11 +442,14 @@ static void set_size_limit(NSWindow *w, uint32_t wid, int what, NSSize s, CGFloa
     }
 }
 - (void)_mwHandleMouse:(NSEvent *)e { [self sendEvent:e]; }
-- (void)_mwSetNeedsRender { _needsRender = YES; g_needs_update = YES; }
+- (BOOL)_mwIsRendering { return _rendering; }
+- (void)_mwSetNeedsRender { if (_rendering) { if (mw_ui_prof_enabled()) mw_ui_prof_inval(3); return; } _needsRender = YES; g_needs_update = YES; }
 - (void)_mwRenderNow {
     if (!_isVisible || _closed) return;
     _needsRender = NO;
+    _rendering = YES;
     mw_render_window(self);
+    _rendering = NO;
     [_contentView _mwClearNeedsDisplay];
 }
 - (NSMutableSet *)_mwInside { return _inside; }
@@ -460,6 +463,7 @@ static void set_size_limit(NSWindow *w, uint32_t wid, int what, NSSize s, CGFloa
 - (void)update { }
 - (void)disableScreenUpdatesUntilFlush { }
 - (void)invalidateShadow { }
+- (CADisplayLink *)displayLinkWithTarget:(id)target selector:(SEL)selector { return [CADisplayLink displayLinkWithTarget:target selector:selector]; }
 - (void)invalidateCursorRectsForView:(NSView *)v { }
 - (void)disableCursorRects { }
 - (void)enableCursorRects { }
@@ -816,12 +820,12 @@ static void spread(CGFloat delta, CGFloat *a, BOOL fa, CGFloat *b, BOOL fb, CGFl
 
 /* ---------------------------------------------------------------- display and layout */
 /* a Metal view's own content is not in the window bitmap: it redraws through Metal */
-- (void)setNeedsDisplay:(BOOL)f { _needsDisplay = f; if (f && _win && ![_layer isKindOfClass:NSClassFromString(@"CAMetalLayer")]) [_win _mwSetNeedsRender]; }
+- (void)setNeedsDisplay:(BOOL)f { _needsDisplay = f; if (f && _win && ![_layer isKindOfClass:NSClassFromString(@"CAMetalLayer")]) { if (mw_ui_prof_enabled()) mw_ui_prof_inval(0); [_win _mwSetNeedsRender]; } }
 - (void)setNeedsDisplayInRect:(NSRect)r { [self setNeedsDisplay:YES]; }
 - (void)_mwClearNeedsDisplay { _needsDisplay = NO; for (NSView *v in _subs) [v _mwClearNeedsDisplay]; }
-- (void)_mwLayerChanged { [_win _mwSetNeedsRender]; } /* our layer's background, corners, border or opacity changed */
+- (void)_mwLayerChanged { if (mw_ui_prof_enabled()) mw_ui_prof_inval(1); [_win _mwSetNeedsRender]; } /* our layer's background, corners, border or opacity changed */
 - (void)setAlphaValue:(CGFloat)a { if (a == _alphaValue) return; _alphaValue = a; [_win _mwSetNeedsRender]; }
-- (void)setNeedsLayout:(BOOL)f { _needsLayout = f; if (f) g_needs_update = YES; }
+- (void)setNeedsLayout:(BOOL)f { _needsLayout = f; if (f) { if (mw_ui_prof_enabled()) mw_ui_prof_inval(2); g_needs_update = YES; } }
 - (void)drawRect:(NSRect)r { }
 - (void)updateLayer { }
 - (void)display { [_win display]; }
@@ -861,6 +865,7 @@ static void spread(CGFloat delta, CGFloat *a, BOOL fa, CGFloat *b, BOOL fb, CGFl
     _prio[[NSString stringWithFormat:@"c%ld", (long)o]] = @(p);
 }
 - (void)invalidateIntrinsicContentSize { if (_super) _super.needsLayout = YES; }
+- (CADisplayLink *)displayLinkWithTarget:(id)target selector:(SEL)selector { return [CADisplayLink displayLinkWithTarget:target selector:selector]; }
 
 /* ---------------------------------------------------------------- coordinates */
 /* a point in this view -> its superview (or the window when there is none) */
