@@ -7,9 +7,13 @@ on:
   pull_request:
     paths: ['src/swift/**', 'tests/swift/**', 'src/build_swift*.sh', 'patches/swift-*', '.github/workflows/swift.yml']
   push:
-    branches: [main]
+    branches: [main, development]
     paths: ['src/swift/**', 'tests/swift/**', 'src/build_swift*.sh', 'patches/swift-*', '.github/workflows/swift.yml']
   workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   swift:
