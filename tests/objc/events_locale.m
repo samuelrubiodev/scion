@@ -31,7 +31,7 @@ static NSEvent *make_mouse(NSEventType type, NSPoint pt, NSInteger winNum) {
 
 static NSString *create_test_bundle(NSString *name) {
     NSFileManager *fm = [NSFileManager defaultManager];
-    NSString *root = [NSString stringWithFormat:@"/tmp/scion_loc_%@_%d.bundle", name, getpid()];
+    NSString *root = [NSTemporaryDirectory() stringByAppendingPathComponent:[NSString stringWithFormat:@"scion_loc_%@_%d.bundle", name, getpid()]];
     [fm removeItemAtPath:root error:nil];
     NSString *contents = [root stringByAppendingPathComponent:@"Contents"];
     NSString *res = [contents stringByAppendingPathComponent:@"Resources"];
