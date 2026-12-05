@@ -359,6 +359,11 @@ static const char kSegMenusKey = 0;
 
     if (mode != NSSegmentSwitchTrackingMomentary && self.selectedSegment != before) {
         mw_ctrl_prof_tick(2);
+        if (mw_ui_diag_enabled()) {
+            fprintf(stderr, "[ui-diag] SegmentedControl click: seg=%ld (%ld->%ld) mode=%ld\n",
+                    (long)s, (long)before, (long)self.selectedSegment, (long)mode);
+            fflush(stderr);
+        }
         mw_binding_push(self, @"selectedIndex", @(self.selectedSegment));
         if (self.selectedSegment >= 0) mw_binding_push(self, @"selectedTag", @(self.selectedTag));
     }
@@ -457,6 +462,15 @@ static const char kCellTrackKey = 0;
     BOOL applying;
 }
 @end
+
+static void (*g_prev_defaults_values_set)(id, SEL, id, NSString *);
+static void mw_ctrl_defaults_values_set(id self, SEL _cmd, id v, NSString *k) {
+    if (k) {
+        id cur = [[NSUserDefaults standardUserDefaults] objectForKey:k];
+        if (cur == v || (cur && v && [cur isEqual:v])) return;
+    }
+    if (g_prev_defaults_values_set) g_prev_defaults_values_set(self, _cmd, v, k);
+}
 
 static void (*g_prev_ctrl_binding_apply)(id, SEL);
 static void mw_ctrl_binding_apply(id self, SEL _cmd) {
@@ -595,6 +609,15 @@ static void mw_ctrl_host_sync(id self, SEL _cmd, NSWindow *w) {
     mw_ctrl_swizzle([NSSegmentedControl class], @selector(mouseDragged:), @selector(_mwCtrlSegMouseDragged:));
     mw_ctrl_swizzle([NSSegmentedControl class], @selector(mouseUp:), @selector(_mwCtrlSegMouseUp:));
     mw_ctrl_swizzle([NSSegmentedControl class], @selector(drawRect:), @selector(_mwCtrlSegDrawRect:));
+
+    Class dvCls = NSClassFromString(@"_MWDefaultsValues");
+    if (dvCls) {
+        Method dvm = class_getInstanceMethod(dvCls, @selector(setValue:forKey:));
+        if (dvm) {
+            g_prev_defaults_values_set = (void (*)(id, SEL, id, NSString *))method_getImplementation(dvm);
+            method_setImplementation(dvm, (IMP)mw_ctrl_defaults_values_set);
+        }
+    }
 
     Class bindCls = NSClassFromString(@"_MWBinding");
     if (bindCls) {
