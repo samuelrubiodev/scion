@@ -53,6 +53,8 @@ int mw_ui_prof_enabled(void);
 void mw_ui_prof_render(double ms, uint64_t pixels);
 void mw_ui_prof_inval(int kind); /* 0=display 1=layer 2=layout 3=suppressed 4=updateLayer */
 void mw_ui_prof_event(int kind); /* 0=move 1=coalesced 2=enter 3=exit 4=click */
+/* opt-in UI lifecycle/layout diagnostics (SCION_UI_DIAG=1; zero overhead when off) */
+int mw_ui_diag_enabled(void);
 NSSize mw_text_size(NSString *s, NSFont *f);             /* points; one line per '\n' */
 NSSize mw_text_size_wrapped(NSString *s, NSFont *f, CGFloat maxWidth);
 void mw_font_metrics(NSFont *f, CGFloat *ascent, CGFloat *descent);
@@ -80,9 +82,16 @@ void mw_draw_image(NSImage *i, NSRect r, NSColor *tint, CGFloat alpha); /* uprig
 void mw_render_window(NSWindow *w);                      /* composites the views, presents (or overlays a CAMetalLayer) */
 void mw_fill_round(NSRect r, CGFloat radius, NSColor *c);
 void mw_stroke_round(NSRect r, CGFloat radius, CGFloat width, NSColor *c);
-void mw_solve_layout(NSView *root);                     /* layout.m: Auto Layout for the subtree */
+void mw_solve_layout(NSView *root);                      /* layout.m: Auto Layout for the subtree */
+NSSize mw_fitting_size(NSView *root);                    /* layout.m: non-mutating Auto Layout fitting size */
+void mw_binding_push(id control, NSString *binding, id value); /* prefs_compat.m: push control edits to bound model */
 void mw_cache_display(NSView *v, NSRect r, NSBitmapImageRep *rep);
 NSMenuItem *mw_popup_choose(NSMenu *m, NSWindow *w, NSPoint p); /* menu.m: the chosen item (its action not performed) */
+
+typedef NS_ENUM(NSUInteger, NSTextFieldBezelStyle) {
+    NSTextFieldSquareBezel = 0,
+    NSTextFieldRoundedBezel = 1
+};
 
 @interface NSBitmapImageRep (MWInternal)
 - (instancetype)_mwInitWidth:(size_t)w height:(size_t)h;   /* RGBA premultiplied, zeroed */
@@ -98,16 +107,31 @@ NSMenuItem *mw_popup_choose(NSMenu *m, NSWindow *w, NSPoint p); /* menu.m: the c
 - (NSMutableSet *)_mwInside;
 - (void)_mwSetNeedsRender;
 - (BOOL)_mwIsRendering;
+- (CGFloat)_mwToolbarHeight;
 - (CADisplayLink *)displayLinkWithTarget:(id)target selector:(SEL)selector;
 @end
 @interface NSLayoutConstraint (MWInternal) - (void)_mwSetActiveFlag:(BOOL)a; @end
-@interface NSTextField (MWInternal) - (void)_mwSetWraps:(BOOL)w; @end
+@interface NSTextField (MWInternal)
+- (void)_mwSetWraps:(BOOL)w;
+- (NSTextFieldBezelStyle)bezelStyle;
+- (void)setBezelStyle:(NSTextFieldBezelStyle)s;
+@end
 @interface NSView (MWInternal)
 - (void)_mwSetWindow:(NSWindow *)w;
 - (void)_mwBackingChanged;
 - (void)_mwDetachLayers;
 - (void)_mwClearNeedsDisplay;
 - (CADisplayLink *)displayLinkWithTarget:(id)target selector:(SEL)selector;
+@end
+@interface NSViewController (MWLifecycle)
+- (void)_mwNotifyWillAppear;
+- (void)_mwNotifyDidAppear;
+- (void)_mwNotifyWillDisappear;
+- (void)_mwNotifyDidDisappear;
+@end
+@interface NSGridView (MWMove)
+- (void)moveColumnAtIndex:(NSInteger)fromIndex toIndex:(NSInteger)toIndex;
+- (void)moveRowAtIndex:(NSInteger)fromIndex toIndex:(NSInteger)toIndex;
 @end
 @interface NSScreen (MWDisplayLink)
 - (CADisplayLink *)displayLinkWithTarget:(id)target selector:(SEL)selector;

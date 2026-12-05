@@ -80,6 +80,20 @@ static void attr(Sys *s, Expr *e, id item, NSLayoutAttribute a, double m) {
 static BOOL placed_by_container(NSView *v) {
     return [v.superview isKindOfClass:[NSStackView class]] || [v.superview isKindOfClass:[NSGridView class]];
 }
+/* Wrapper views (such as custom NSControl subclasses hosting a single autoresizing NSGridView or NSStackView)
+ * report no intrinsic size of their own; derive it from the hosted container so Auto Layout does not collapse them. */
+static NSSize effective_intrinsic(NSView *v) {
+    NSSize in = [v intrinsicContentSize];
+    if (in.width < 0 && in.height < 0 && ![v.constraints count] && [v.subviews count] == 1) {
+        NSView *only = v.subviews[0];
+        if (only.translatesAutoresizingMaskIntoConstraints &&
+            ([only isKindOfClass:[NSGridView class]] || [only isKindOfClass:[NSStackView class]])) {
+            NSSize fs = [only fittingSize];
+            if (fs.width > 0 || fs.height > 0) return fs;
+        }
+    }
+    return in;
+}
 static void collect(Sys *s, NSView *v, NSMutableArray *cons, BOOL isRoot) {
     if (!isRoot && !v.translatesAutoresizingMaskIntoConstraints && !placed_by_container(v)) {
         [s->views addObject:v];
@@ -109,9 +123,8 @@ static void gauss(double *A, double *b, double *x, int n) {
     }
 }
 static double eval(const Expr *e, const double *x) { double v = e->k; for (int i = 0; i < e->n; i++) v += e->c[i] * x[e->v[i]]; return v; }
-/* rootSize: the root's size is a variable too (a window's content view): it stays put at priority 500, as a window does
-   (NSLayoutPriorityWindowSizeStayPut), so required and compression-resistance constraints can change it; out: the size */
-static BOOL solve_once(NSView *root, BOOL *any, NSSize *rootSize) {
+/* rootSize: the root's size is a variable too (window sizing holds at 500; fittingSize compresses toward 0 at 50). */
+static BOOL solve_once_ex(NSView *root, BOOL *any, NSSize *rootSize, BOOL fitting, BOOL applyFrames) {
     Sys s = {root, root.isFlipped, [NSMutableArray array], NULL, 0, 0};
     NSMutableArray *cons = [NSMutableArray array];
     if (rootSize) [s.views addObject:root];
@@ -134,7 +147,7 @@ static BOOL solve_once(NSView *root, BOOL *any, NSSize *rootSize) {
     }
     for (NSUInteger i = 0; i < [s.views count]; i++) {
         NSView *v = s.views[i];
-        NSSize in = [v intrinsicContentSize];
+        NSSize in = effective_intrinsic(v);
         for (int axis = 0; axis < 2; axis++) {
             double size = axis ? in.height : in.width;
             Expr w = {{-1, 1}, {(int)i * 4 + axis * 2, (int)i * 4 + axis * 2 + 1}, 2, 0};
@@ -147,13 +160,19 @@ static BOOL solve_once(NSView *root, BOOL *any, NSSize *rootSize) {
             term(&s, w, NSLayoutRelationGreaterThanOrEqual, NSLayoutPriorityRequired); /* no negative sizes */
         }
     }
-    if (rootSize) {   /* the root's top-left corner is fixed; its size holds at 500 */
+    if (rootSize) {   /* the root's top-left corner is fixed */
         for (int k = 0; k < 4; k++) {
             Expr e = {{1}, {k}, 1, -cur[k]};
             if (k == 0 || k == 2) term(&s, e, NSLayoutRelationEqual, NSLayoutPriorityRequired);
         }
-        Expr w = {{-1, 1}, {0, 1}, 2, -(cur[1] - cur[0])}, h = {{-1, 1}, {2, 3}, 2, -(cur[3] - cur[2])};
-        term(&s, w, NSLayoutRelationEqual, 500); term(&s, h, NSLayoutRelationEqual, 500);
+        if (fitting) {
+            /* NSLayoutPriorityFittingSizeCompression (50): minimize root size while satisfying constraints */
+            Expr w = {{-1, 1}, {0, 1}, 2, 0}, h = {{-1, 1}, {2, 3}, 2, 0};
+            term(&s, w, NSLayoutRelationEqual, 50); term(&s, h, NSLayoutRelationEqual, 50);
+        } else {
+            Expr w = {{-1, 1}, {0, 1}, 2, -(cur[1] - cur[0])}, h = {{-1, 1}, {2, 3}, 2, -(cur[3] - cur[2])};
+            term(&s, w, NSLayoutRelationEqual, 500); term(&s, h, NSLayoutRelationEqual, 500);
+        }
     }
     double *A = malloc((size_t)n * n * sizeof(double)), *b = malloc((size_t)n * sizeof(double));
     for (int round = 0; round < 30; round++) {
@@ -180,26 +199,37 @@ static BOOL solve_once(NSView *root, BOOL *any, NSSize *rootSize) {
         }
         if (!moved) break;
     }
-    /* frames, parents first (the views are in tree order), on whole device pixels */
     BOOL changed = NO;
     if (rootSize) {
         CGFloat sc = root.window ? root.window.backingScaleFactor : mw_scale0();
-        *rootSize = NSMakeSize(round((x[1] - x[0]) * sc) / sc, round((x[3] - x[2]) * sc) / sc);
+        *rootSize = NSMakeSize(fmax(0, round((x[1] - x[0]) * sc) / sc), fmax(0, round((x[3] - x[2]) * sc) / sc));
     }
-    for (NSUInteger i = rootSize ? 1 : 0; i < [s.views count]; i++) {
-        NSView *v = s.views[i];
-        CGFloat sc = v.window ? v.window.backingScaleFactor : mw_scale0();
-        #define PX(q) (round((q) * sc) / sc)
-        double top = s.flipped ? x[i * 4 + 2] : -x[i * 4 + 3], bottom = s.flipped ? x[i * 4 + 3] : -x[i * 4 + 2]; /* back to the root's y */
-        NSRect r = NSMakeRect(PX(x[i * 4]), PX(top), PX(x[i * 4 + 1]) - PX(x[i * 4]), PX(bottom) - PX(top));
-        #undef PX
-        r.size.width = fmax(0, r.size.width); r.size.height = fmax(0, r.size.height);
-        NSRect f = v.superview == root ? r : [v.superview convertRect:r fromView:root];
-        if (fabs(f.origin.x - v.frame.origin.x) > 1e-3 || fabs(f.origin.y - v.frame.origin.y) > 1e-3 ||
-            fabs(f.size.width - v.frame.size.width) > 1e-3 || fabs(f.size.height - v.frame.size.height) > 1e-3) { v.frame = f; changed = YES; }
+    if (applyFrames) {
+        for (NSUInteger i = rootSize ? 1 : 0; i < [s.views count]; i++) {
+            NSView *v = s.views[i];
+            CGFloat sc = v.window ? v.window.backingScaleFactor : mw_scale0();
+            #define PX(q) (round((q) * sc) / sc)
+            double top = s.flipped ? x[i * 4 + 2] : -x[i * 4 + 3], bottom = s.flipped ? x[i * 4 + 3] : -x[i * 4 + 2]; /* back to the root's y */
+            NSRect r = NSMakeRect(PX(x[i * 4]), PX(top), PX(x[i * 4 + 1]) - PX(x[i * 4]), PX(bottom) - PX(top));
+            #undef PX
+            r.size.width = fmax(0, r.size.width); r.size.height = fmax(0, r.size.height);
+            NSRect f = v.superview == root ? r : [v.superview convertRect:r fromView:root];
+            if (fabs(f.origin.x - v.frame.origin.x) > 1e-3 || fabs(f.origin.y - v.frame.origin.y) > 1e-3 ||
+                fabs(f.size.width - v.frame.size.width) > 1e-3 || fabs(f.size.height - v.frame.size.height) > 1e-3) { v.frame = f; changed = YES; }
+        }
     }
     free(A); free(b); free(cur); free(x); free(s.t);
     return changed;
+}
+NSSize mw_fitting_size(NSView *root) {
+    if (!root) return NSZeroSize;
+    BOOL any = NO;
+    NSSize sz = NSZeroSize;
+    solve_once_ex(root, &any, &sz, YES, NO);
+    if (any) return sz;
+    NSSize in = effective_intrinsic(root);
+    if (in.width >= 0 && in.height >= 0) return in;
+    return root.frame.size;
 }
 void mw_solve_layout(NSView *root) {
     BOOL any = NO;
@@ -207,7 +237,7 @@ void mw_solve_layout(NSView *root) {
     BOOL sizesWindow = w && [w _mwRootView] == root && !w.isZoomed && !(w.styleMask & NSWindowStyleMaskFullScreen);
     for (int pass = 0; pass < 3; pass++) {
         NSSize sz = root.frame.size;
-        BOOL changed = solve_once(root, &any, sizesWindow ? &sz : NULL);
+        BOOL changed = solve_once_ex(root, &any, sizesWindow ? &sz : NULL, NO, YES);
         if (!any) break;
         if (sizesWindow && (fabs(sz.width - root.frame.size.width) > 0.5 || fabs(sz.height - root.frame.size.height) > 0.5)) {
             /* the content needs another size: the window follows (top-left corner kept), then lay out again */
