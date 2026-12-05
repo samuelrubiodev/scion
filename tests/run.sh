@@ -11,6 +11,7 @@ case $SCION in *.exe) RUN=wine;; *) RUN=;; esac   # SCION=bin/scion: the native 
 [ -n "$RUN" ] || { XDG_DATA_HOME=$(mktemp -d); export XDG_DATA_HOME; }
 cd out/tests || { echo "out/tests is missing: run tests/build.sh first"; exit 1; }
 export WINEDEBUG=${WINEDEBUG:--all}
+TEST_TIMEOUT=${SCION_TEST_TIMEOUT:-180}
 if [ -z "$DISPLAY" ]; then
   pgrep -f "Xvfb :88" >/dev/null || (Xvfb :88 -screen 0 1280x1024x24 -nolisten tcp >/dev/null 2>&1 &); sleep 2; export DISPLAY=:88
 fi
@@ -32,11 +33,25 @@ run_case() {  # INDEX NAME EXPECTED ENV ARGS -> $RES/INDEX: OK, FAIL (with the e
     *) [ -e "$1" ] || { echo SKIP > "$c_out"; return; };;
   esac
   [ "$c_env" = - ] && c_env=
-  got=$(env $c_env timeout 900 $RUN "$SCION" "$@" </dev/null 2>&1)
-  case "$got" in
-    *"$c_want"*) echo "OK   $c_name" > "$c_out";;
-    *) { echo "FAIL $c_name"; echo "$got" | grep -v "^X connection" | tail -5 | sed 's/^/     /'; } > "$c_out";;
+  t0=$(date +%s)
+  got=$(env $c_env timeout "$TEST_TIMEOUT" $RUN "$SCION" "$@" </dev/null 2>&1)
+  rc=$?
+  t1=$(date +%s)
+  dt=$((t1 - t0))
+  allow_nonzero=0
+  case "$c_name" in
+    "uncaught exception"*|"SwiftFormat finds a dirty file"*) allow_nonzero=1;;
   esac
+  if [ "$rc" -eq 124 ]; then
+    { echo "FAIL $c_name (TIMEOUT after ${dt}s)"; echo "$got" | grep -v "^X connection" | tail -5 | sed 's/^/     /'; } > "$c_out"
+  elif [ "$rc" -ne 0 ] && [ "$allow_nonzero" -eq 0 ]; then
+    { echo "FAIL $c_name (exit $rc, ${dt}s)"; echo "$got" | grep -v "^X connection" | tail -5 | sed 's/^/     /'; } > "$c_out"
+  else
+    case "$got" in
+      *"$c_want"*) echo "OK   $c_name (${dt}s)" > "$c_out";;
+      *) { echo "FAIL $c_name (exit $rc, ${dt}s)"; echo "$got" | grep -v "^X connection" | tail -5 | sed 's/^/     /'; } > "$c_out";;
+    esac
+  fi
 }
 trim() { sed 's/^ *//; s/ *$//'; }
 n=0

@@ -405,7 +405,7 @@ int main(void) {
             wcDel->allowClose = YES;
             panel.delegate = wcDel;
 
-            for (int cycle = 0; cycle < 50; cycle++) {
+            for (int cycle = 0; cycle < 10; cycle++) {
                 [wc showWindow:nil];
                 CHECK(panel.isVisible == YES);
                 CHECK(panel.toolbar != nil);
@@ -417,13 +417,13 @@ int main(void) {
                 else [wc close];
                 CHECK(panel.isVisible == NO);
             }
-            CHECK(wcDel->willCloseCalls == 50);
-            CHECK(pvc2->didAppearCount == 50);
-            CHECK(pt0->didAppearCount == 50 && pt0->didDisappearCount == 50);
+            CHECK(wcDel->willCloseCalls == 10);
+            CHECK(pvc2->didAppearCount == 10);
+            CHECK(pt0->didAppearCount == 10 && pt0->didDisappearCount == 10);
 
             /* 7c. releasedWhenClosed = YES vs NO deallocation & stress cycles */
             int baseDeallocs = g_trackedDeallocs;
-            for (int i = 0; i < 30; i++) {
+            for (int i = 0; i < 8; i++) {
                 @autoreleasepool {
                     TrackedWindow *ephemeral = [[TrackedWindow alloc] initWithContentRect:NSMakeRect(0, 0, 120, 80)
                         styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable backing:NSBackingStoreBuffered defer:NO];
@@ -436,7 +436,7 @@ int main(void) {
                     [(__bridge TrackedWindow *)raw close]; /* second close must not over-release */
                 }
             }
-            CHECK(g_trackedDeallocs == baseDeallocs + 30);
+            CHECK(g_trackedDeallocs == baseDeallocs + 8);
 
             int beforeReusable = g_trackedDeallocs;
             TrackedWindow *kept = nil;

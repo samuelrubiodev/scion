@@ -21,11 +21,17 @@ function Run-Case([string]$name, [string]$want, [string]$envs, [string]$argline)
     }
     $vars = @(); if ($envs -ne '-') { $vars = $envs -split ' ' }
     foreach ($v in $vars) { $k, $x = $v -split '=', 2; [Environment]::SetEnvironmentVariable($k, $x) }
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
     $out = & $scion @argv 2>&1 | Out-String
+    $rc = $LASTEXITCODE
+    $sw.Stop()
+    $dt = [math]::Round($sw.Elapsed.TotalSeconds, 1)
     foreach ($v in $vars) { [Environment]::SetEnvironmentVariable(($v -split '=', 2)[0], $null) }
-    if ($out.Contains($want)) { Write-Host "OK   $name" -ForegroundColor Green; $script:pass++ }
-    else {
-        Write-Host "FAIL $name" -ForegroundColor Red
+    $allowNonZero = ($name -like 'uncaught exception*') -or ($name -like 'SwiftFormat finds a dirty file*')
+    if ($out.Contains($want) -and ($rc -eq 0 -or $allowNonZero)) {
+        Write-Host "OK   $name (${dt}s)" -ForegroundColor Green; $script:pass++
+    } else {
+        Write-Host "FAIL $name (exit $rc, ${dt}s)" -ForegroundColor Red
         ($out.TrimEnd() -split "`n" | Select-Object -Last 5) | ForEach-Object { Write-Host "     $_" }
         $script:fail++
     }
