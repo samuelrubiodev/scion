@@ -72,6 +72,9 @@ case $SCION in *.exe) RUN=wine;; *) RUN=;; esac   # SCION=bin/scion: the native 
 if [ -z "$RUN" ] && [ -z "$SCION_NO_XVFB" ] && [ -z "$1" ] && [ -f "$R/tests/test_runner.sh" ]; then
   sh "$R/tests/test_runner.sh" || exit 1
 fi
+if [ -z "$RUN" ] && [ -z "$SCION_NO_XVFB" ] && [ -z "$1" ] && [ -f "$R/tests/stress_native.sh" ]; then
+  SCION="$SCION" SCION_TESTS_DIR="$TESTS_DIR" sh "$R/tests/stress_native.sh" || exit 1
+fi
 # the native host's `scion install` writes .desktop files: into a scratch folder, not your desktop
 [ -n "$RUN" ] || { XDG_DATA_HOME=$(mktemp -d); export XDG_DATA_HOME; }
 cd "$TESTS_DIR" || { echo "$TESTS_DIR is missing: run tests/build.sh first"; exit 1; }
