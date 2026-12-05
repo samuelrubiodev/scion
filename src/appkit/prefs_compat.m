@@ -843,7 +843,7 @@ static void mw_adjust_event_for_toolbar(NSEvent *e, CGFloat tbh) {
 - (NSMutableDictionary *)_mwBindings;
 @end
 
-@interface _MWBindingCompat : NSObject {
+@interface _MWBinding : NSObject {
 @public
     id target;
     NSString *binding, *keyPath;
@@ -853,7 +853,7 @@ static void mw_adjust_event_for_toolbar(NSEvent *e, CGFloat tbh) {
 }
 @end
 
-static id mw_eval_binding_val(_MWBindingCompat *bi) {
+static id mw_eval_binding_val(_MWBinding *bi) {
     if (!bi || !bi->observed || !bi->keyPath) return nil;
     id v = [bi->observed valueForKeyPath:bi->keyPath];
     NSValueTransformer *t = bi->options[NSValueTransformerBindingOption];
@@ -868,7 +868,7 @@ void mw_binding_push(id control, NSString *binding, id value) {
     if (!control || !binding) return;
     NSMutableDictionary *d = objc_getAssociatedObject(control, "mw_bindings");
     if (!d) return;
-    _MWBindingCompat *bi = d[binding];
+    _MWBinding *bi = d[binding];
     if (!bi || bi->applying || !bi->observed || !bi->keyPath) return;
     bi->applying = YES;
     [[bi retain] autorelease];
@@ -890,7 +890,7 @@ void mw_binding_push(id control, NSString *binding, id value) {
 
 static void (*g_orig_binding_apply)(id, SEL);
 static void mw_binding_apply_override(id self, SEL _cmd) {
-    _MWBindingCompat *bi = (_MWBindingCompat *)self;
+    _MWBinding *bi = (_MWBinding *)self;
     if (bi->applying || !bi->target || !bi->observed) return;
     NSString *b = bi->binding;
     id tgt = bi->target;
@@ -904,7 +904,7 @@ static void mw_binding_apply_override(id self, SEL _cmd) {
             BOOL enabled = YES;
             for (NSString *k in all) {
                 if (![k isEqualToString:NSEnabledBinding] && ![k hasPrefix:@"enabled"]) continue;
-                id val = mw_eval_binding_val((_MWBindingCompat *)all[k]);
+                id val = mw_eval_binding_val((_MWBinding *)all[k]);
                 if (![val boolValue]) { enabled = NO; break; }
             }
             [tgt setValue:@(enabled) forKey:@"enabled"];
