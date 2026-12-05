@@ -168,12 +168,42 @@ static BOOL mw_subtree_needs_layout(NSView *v) {
 }
 @end
 
-/* ======================================================================= NSWindow render & event profiling */
+/* ======================================================================= NSWindow visibility, render & event profiling */
 @interface NSWindow (MWPerfDecl)
 - (void)_mwRenderNow;
+- (void)_mwShow:(int)how;
 @end
 
 @implementation NSWindow (MWPerfCompat)
+- (void)_mwPerfShow:(int)how {
+    BOOL wasVisible = self.isVisible;
+    if (how == 0 && wasVisible) {
+        /* Clear active tracking areas and deliver mouseExited: on hide even
+         * when the window is non-activating or already resigned key. */
+        mw_tracking_update(self, nil, YES);
+    }
+    [self _mwPerfShow:how];
+    BOOL nowVisible = self.isVisible;
+    if (wasVisible != nowVisible) {
+        if (mw_ui_prof_enabled()) {
+            mw_perf_prof_ensure_started();
+            MwWinProf *wp = mw_wprof_get(self);
+            if (wp) {
+                if (nowVisible) wp->shows++;
+                else wp->hides++;
+            }
+            double elapsed = g_perf_prof_t0 > 0 ? (CACurrentMediaTime() - g_perf_prof_t0) : 0.0;
+            fprintf(stderr, "[ui-prof-vis t=%.2fs] wid=%u %s vis=%d->%d title=\"%s\"\n",
+                    elapsed, [self _mwId], nowVisible ? "show" : "hide",
+                    wasVisible ? 1 : 0, nowVisible ? 1 : 0,
+                    self.title.length ? [self.title UTF8String] : "");
+            fflush(stderr);
+        }
+        [[NSNotificationCenter defaultCenter] postNotificationName:NSWindowDidChangeOcclusionStateNotification
+                                                            object:self];
+    }
+}
+
 - (void)_mwPerfSendEvent:(NSEvent *)e {
     int prof = mw_ui_prof_enabled();
     double t0 = 0.0;
@@ -258,6 +288,7 @@ static void mw_perf_dl_inval(id self, SEL _cmd) {
 + (void)load {
     mw_perf_swizzle([NSView class], @selector(layoutSubtreeIfNeeded), @selector(_mwPerfLayoutSubtreeIfNeeded));
     mw_perf_swizzle([NSView class], @selector(setHidden:), @selector(_mwPerfSetHidden:));
+    mw_perf_swizzle([NSWindow class], @selector(_mwShow:), @selector(_mwPerfShow:));
     mw_perf_swizzle([NSWindow class], @selector(sendEvent:), @selector(_mwPerfSendEvent:));
     mw_perf_swizzle([NSWindow class], @selector(_mwRenderNow), @selector(_mwPerfRenderNow));
 
