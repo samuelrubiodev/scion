@@ -11,6 +11,13 @@
 @interface NSSegmentedCell (MWTestDecl)
 @property NSInteger segmentCount, selectedSegment;
 @end
+@interface NSObject (MWTestToolbarDecl)
+- (instancetype)initWithItemIdentifier:(NSString *)i;
+- (instancetype)initWithIdentifier:(NSString *)i;
+@end
+@interface NSWindow (MWTestLayoutDecl)
+- (void)layoutIfNeeded;
+@end
 
 int64_t _scion_ui(int op, uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e);
 enum { UI_TEST = 25 };
@@ -121,7 +128,6 @@ static unsigned long region_luma_sum(NSBitmapImageRep *rep, NSRect r) {
     return sum;
 }
 
-
 @interface DrawCountingView : NSView
 @property NSInteger draws;
 @property BOOL dirtyDuringDraw;
@@ -133,21 +139,22 @@ static unsigned long region_luma_sum(NSBitmapImageRep *rep, NSRect r) {
 }
 @end
 
-@interface TestToolbarDelegate : NSObject <NSToolbarDelegate>
+@interface TestToolbarDelegate : NSObject
 @end
 @implementation TestToolbarDelegate
-- (NSArray<NSToolbarItemIdentifier> *)toolbarDefaultItemIdentifiers:(NSToolbar *)toolbar {
+- (NSArray *)toolbarDefaultItemIdentifiers:(id)toolbar {
     return @[@"General", @"Appearance"];
 }
-- (NSArray<NSToolbarItemIdentifier> *)toolbarAllowedItemIdentifiers:(NSToolbar *)toolbar {
+- (NSArray *)toolbarAllowedItemIdentifiers:(id)toolbar {
     return @[@"General", @"Appearance"];
 }
-- (NSArray<NSToolbarItemIdentifier> *)toolbarSelectableItemIdentifiers:(NSToolbar *)toolbar {
+- (NSArray *)toolbarSelectableItemIdentifiers:(id)toolbar {
     return @[@"General", @"Appearance"];
 }
-- (NSToolbarItem *)toolbar:(NSToolbar *)toolbar itemForItemIdentifier:(NSToolbarItemIdentifier)ident willBeInsertedIntoToolbar:(BOOL)flag {
-    NSToolbarItem *it = [[NSToolbarItem alloc] initWithItemIdentifier:ident];
-    it.label = ident;
+- (id)toolbar:(id)toolbar itemForItemIdentifier:(NSString *)ident willBeInsertedIntoToolbar:(BOOL)flag {
+    Class itemCls = NSClassFromString(@"NSToolbarItem");
+    id it = [[itemCls alloc] initWithItemIdentifier:ident];
+    [it setValue:ident forKey:@"label"];
     return it;
 }
 @end
@@ -426,9 +433,9 @@ int main(void) {
             /* Click segment 2 (Large) */
             click_in(win, NSMakePoint(20 + 1 + 64 + 16, 72));
             CHECK(sizePicker.selectedSegment == 2, "clicking segment 2 updates sizePicker.selectedSegment (%ld)", (long)sizePicker.selectedSegment);
-            CHECK([ud integerForKey:szKey] == 2 && obs.sizePref == 2 && obs.sizeChanges >= 2,
-                  "sizePicker click persists to NSUserDefaults (%ld) and notifies KVO observer (%ld)",
-                  (long)[ud integerForKey:szKey], (long)obs.sizePref);
+            CHECK([ud integerForKey:szKey] == 2 && obs.sizePref == 2 && obs.sizeChanges == 2,
+                  "sizePicker click persists to NSUserDefaults (%ld) and notifies KVO observer once (%ld, changes=%ld)",
+                  (long)[ud integerForKey:szKey], (long)obs.sizePref, (long)obs.sizeChanges);
 
             NSBitmapImageRep *after = [sizePicker bitmapImageRepForCachingDisplayInRect:sizePicker.bounds];
             [sizePicker cacheDisplayInRect:sizePicker.bounds toBitmapImageRep:after];
@@ -448,8 +455,9 @@ int main(void) {
                                                             backing:NSBackingStoreBuffered defer:NO];
             tbWin.releasedWhenClosed = NO;
             TestToolbarDelegate *tbd = [TestToolbarDelegate new];
-            NSToolbar *tb = [[NSToolbar alloc] initWithIdentifier:@"TestPrefsToolbar"];
-            tb.delegate = tbd;
+            Class tbCls = NSClassFromString(@"NSToolbar");
+            id tb = [[tbCls alloc] initWithIdentifier:@"TestPrefsToolbar"];
+            [tb performSelector:@selector(setDelegate:) withObject:tbd];
             tbWin.toolbar = tb;
 
             DrawCountingView *dcv = [[DrawCountingView alloc] initWithFrame:NSMakeRect(0, 0, 360, 220)];
