@@ -405,7 +405,12 @@ int main(void) {
             wcDel->allowClose = YES;
             panel.delegate = wcDel;
 
-            for (int cycle = 0; cycle < 10; cycle++) {
+            const char *stressEnv = getenv("SCION_TEST_STRESS");
+            int stressMode = (stressEnv && stressEnv[0] && strcmp(stressEnv, "0") != 0) ? 1 : 0;
+            int reopenCycles = stressMode ? 50 : 10;
+            int ephemeralCount = stressMode ? 30 : 8;
+
+            for (int cycle = 0; cycle < reopenCycles; cycle++) {
                 [wc showWindow:nil];
                 CHECK(panel.isVisible == YES);
                 CHECK(panel.toolbar != nil);
@@ -417,13 +422,13 @@ int main(void) {
                 else [wc close];
                 CHECK(panel.isVisible == NO);
             }
-            CHECK(wcDel->willCloseCalls == 10);
-            CHECK(pvc2->didAppearCount == 10);
-            CHECK(pt0->didAppearCount == 10 && pt0->didDisappearCount == 10);
+            CHECK(wcDel->willCloseCalls == reopenCycles);
+            CHECK(pvc2->didAppearCount == reopenCycles);
+            CHECK(pt0->didAppearCount == reopenCycles && pt0->didDisappearCount == reopenCycles);
 
             /* 7c. releasedWhenClosed = YES vs NO deallocation & stress cycles */
             int baseDeallocs = g_trackedDeallocs;
-            for (int i = 0; i < 8; i++) {
+            for (int i = 0; i < ephemeralCount; i++) {
                 @autoreleasepool {
                     TrackedWindow *ephemeral = [[TrackedWindow alloc] initWithContentRect:NSMakeRect(0, 0, 120, 80)
                         styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable backing:NSBackingStoreBuffered defer:NO];
@@ -436,7 +441,7 @@ int main(void) {
                     [(__bridge TrackedWindow *)raw close]; /* second close must not over-release */
                 }
             }
-            CHECK(g_trackedDeallocs == baseDeallocs + 8);
+            CHECK(g_trackedDeallocs == baseDeallocs + ephemeralCount);
 
             int beforeReusable = g_trackedDeallocs;
             TrackedWindow *kept = nil;
