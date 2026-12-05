@@ -300,6 +300,13 @@ static void ui_start() {
             SDL_SetHint(SDL_HINT_MOUSE_FOCUS_CLICKTHROUGH, "1");
             SDL_SetHint(SDL_HINT_VIDEO_X11_NET_WM_BYPASS_COMPOSITOR, "0");
             if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMECONTROLLER | SDL_INIT_EVENTS)) fprintf(stderr, "scion: SDL: %s\n", SDL_GetError());
+            /* Async X11 errors (e.g. BadWindow on X_SendEvent during rapid window teardown) must not call Xlib's
+             * default exit(1) handler on the detached UI thread, which would deadlock guest callers waiting in on_ui(). */
+            XSetErrorHandler([](Display *, XErrorEvent *err) -> int {
+                TRACE("X11 error: code=%d req=%d minor=%d res=0x%lx\n",
+                      (int)err->error_code, (int)err->request_code, (int)err->minor_code, (unsigned long)err->resourceid);
+                return 0;
+            });
             g_req_event = SDL_RegisterEvents(1);
             g_ui_thread = std::this_thread::get_id();
             { std::lock_guard<std::mutex> l(m); ready = true; cv.notify_all(); }
@@ -417,7 +424,11 @@ static A ui_thread_op(Req *q) {
             SDL_Window *sw = nullptr;
             { std::lock_guard<std::mutex> l(g_wmu); sw = w->sw; w->sw = nullptr; }
             { std::lock_guard<std::mutex> l(w->pmu); w->px.clear(); w->px.shrink_to_fit(); w->pw = w->ph = 0; }
-            if (sw) SDL_DestroyWindow(sw);
+            if (sw) {
+                SDL_SysWMinfo i; SDL_VERSION(&i.version);
+                if (SDL_GetWindowWMInfo(sw, &i) && i.subsystem == SDL_SYSWM_X11) XSync(i.info.x11.display, False);
+                SDL_DestroyWindow(sw);
+            }
             return 0;
         }
         case UI_W_MINIMIZE: if (q->c) SDL_MinimizeWindow(w->sw); else SDL_RestoreWindow(w->sw); return 0;
