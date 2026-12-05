@@ -513,8 +513,8 @@ static void mw_ctrl_binding_apply(id self, SEL _cmd) {
 
 @interface NSView (MWCtrlToolbarViewAccess)
 - (NSView *)toolbarView;
-- (NSToolbar *)toolbar;
-- (void)setToolbar:(NSToolbar *)tb;
+- (id)toolbar;
+- (void)setToolbar:(id)tb;
 @end
 
 static void mw_ctrl_host_sync(id self, SEL _cmd, NSWindow *w) {
