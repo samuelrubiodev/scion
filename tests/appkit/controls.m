@@ -16,6 +16,7 @@
 - (instancetype)initWithIdentifier:(NSString *)i;
 @end
 @interface NSWindow (MWTestLayoutDecl)
+@property BOOL viewsNeedDisplay;
 - (void)layoutIfNeeded;
 @end
 
