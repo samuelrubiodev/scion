@@ -2,8 +2,38 @@
  * NSMenu target resolution, and NSSegmentedControl / NSSegmentedCell.
  * Guest Objective-C MRC (-fno-objc-arc). Clean-room implementation. */
 #import "internal.h"
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+static uint64_t g_ctrl_prof_dh_raster, g_ctrl_prof_dh_hit, g_ctrl_prof_bind_push;
+static int g_ctrl_prof_atexit;
+static double g_ctrl_prof_last_dump;
+static void mw_ctrl_prof_dump(const char *tag) {
+    if (!g_ctrl_prof_dh_raster && !g_ctrl_prof_dh_hit && !g_ctrl_prof_bind_push) return;
+    fprintf(stderr, "[ui-prof-ctrl %s] dh_raster=%llu dh_hit=%llu seg_bind_push=%llu\n",
+            tag, (unsigned long long)g_ctrl_prof_dh_raster,
+            (unsigned long long)g_ctrl_prof_dh_hit,
+            (unsigned long long)g_ctrl_prof_bind_push);
+    fflush(stderr);
+}
+static void mw_ctrl_prof_exit(void) { mw_ctrl_prof_dump("exit"); }
+static void mw_ctrl_prof_tick(int kind) {
+    if (!mw_ui_prof_enabled()) return;
+    if (!g_ctrl_prof_atexit) {
+        g_ctrl_prof_atexit = 1;
+        g_ctrl_prof_last_dump = CACurrentMediaTime();
+        atexit(mw_ctrl_prof_exit);
+    }
+    if (kind == 0) g_ctrl_prof_dh_raster++;
+    else if (kind == 1) g_ctrl_prof_dh_hit++;
+    else if (kind == 2) g_ctrl_prof_bind_push++;
+    double now = CACurrentMediaTime();
+    if (now - g_ctrl_prof_last_dump >= 5.0) {
+        g_ctrl_prof_last_dump = now;
+        mw_ctrl_prof_dump("5s");
+    }
+}
 
 extern NSString *const NSNoSelectionPlaceholderBindingOption;
 
@@ -170,6 +200,10 @@ static NSRect mw_seg_center(NSRect b, CGFloat w, CGFloat h) {
     return NSMakeRect(b.origin.x + (b.size.width - w) / 2.0, b.origin.y + (b.size.height - h) / 2.0, w, h);
 }
 
+static const char kSegRasterImgKey = 0;
+static const char kSegRasterScaleKey = 0;
+static const char kSegRasterSizeKey = 0;
+
 static void mw_draw_seg_image(NSImage *img, NSRect dst, NSColor *tint) {
     if (!img || dst.size.width <= 0 || dst.size.height <= 0) return;
     BOOL isHandlerTemplate = img.isTemplate && ![img _mwSymbol]
@@ -178,6 +212,16 @@ static void mw_draw_seg_image(NSImage *img, NSRect dst, NSColor *tint) {
         && img.size.width > 0 && img.size.height > 0;
     if (isHandlerTemplate) {
         CGFloat sc = mw_scale0();
+        NSImage *cached = objc_getAssociatedObject(img, &kSegRasterImgKey);
+        NSNumber *cachedScale = objc_getAssociatedObject(img, &kSegRasterScaleKey);
+        NSValue *cachedSize = objc_getAssociatedObject(img, &kSegRasterSizeKey);
+        if (cached && cachedScale && fabs([cachedScale doubleValue] - sc) < 1e-3 &&
+            cachedSize && NSEqualSizes([cachedSize sizeValue], img.size)) {
+            mw_ctrl_prof_tick(1);
+            mw_draw_image(cached, dst, tint, 1.0);
+            return;
+        }
+        mw_ctrl_prof_tick(0);
         size_t pw = (size_t)fmax(1.0, ceil(img.size.width * sc));
         size_t ph = (size_t)fmax(1.0, ceil(img.size.height * sc));
         NSBitmapImageRep *bm = [[[NSBitmapImageRep alloc] _mwInitWidth:pw height:ph] autorelease];
@@ -190,6 +234,9 @@ static void mw_draw_seg_image(NSImage *img, NSRect dst, NSColor *tint) {
         NSImage *tmp = [[[NSImage alloc] initWithSize:img.size] autorelease];
         [tmp addRepresentation:bm];
         tmp.template = YES;
+        objc_setAssociatedObject(img, &kSegRasterImgKey, tmp, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        objc_setAssociatedObject(img, &kSegRasterScaleKey, @(sc), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        objc_setAssociatedObject(img, &kSegRasterSizeKey, [NSValue valueWithSize:img.size], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         mw_draw_image(tmp, dst, tint, 1.0);
         return;
     }
@@ -226,6 +273,7 @@ static const char kSegMenusKey = 0;
 @implementation NSSegmentedControl (MWControlsCompat)
 - (void)_mwCtrlSegSetSelectedSegment:(NSInteger)s {
     if (s < 0 || s >= self.segmentCount) s = -1;
+    if (s == self.selectedSegment && (s < 0 || [self isSelectedForSegment:s])) return;
     [self _mwCtrlSegSetSelectedSegment:s];
 }
 - (NSInteger)selectedTag {
@@ -310,6 +358,7 @@ static const char kSegMenusKey = 0;
     }
 
     if (mode != NSSegmentSwitchTrackingMomentary && self.selectedSegment != before) {
+        mw_ctrl_prof_tick(2);
         mw_binding_push(self, @"selectedIndex", @(self.selectedSegment));
         if (self.selectedSegment >= 0) mw_binding_push(self, @"selectedTag", @(self.selectedTag));
     }
@@ -442,10 +491,84 @@ static void mw_ctrl_binding_apply(id self, SEL _cmd) {
     if (g_prev_ctrl_binding_apply) g_prev_ctrl_binding_apply(self, _cmd);
 }
 
+/* ======================================================================= Toolbar host idle redraw fix */
+@interface NSWindow (MWCtrlToolbarPerf)
+- (CGFloat)_mwToolbarHeight;
+- (void)_mwRenderNow;
+@end
+
+@interface NSView (MWCtrlToolbarViewAccess)
+- (NSView *)toolbarView;
+- (NSToolbar *)toolbar;
+- (void)setToolbar:(NSToolbar *)tb;
+@end
+
+static void mw_ctrl_host_sync(id self, SEL _cmd, NSWindow *w) {
+    NSView *host = (NSView *)self;
+    CGFloat tbh = [w _mwToolbarHeight];
+    NSRect content = [w contentRectForFrameRect:w.frame];
+    CGFloat W = fmax(1.0, content.size.width);
+    CGFloat H = fmax(1.0, content.size.height);
+    NSRect hostFrame = NSMakeRect(0, 0, W, H + tbh);
+    if (!NSEqualRects(host.frame, hostFrame)) [host setFrame:hostFrame];
+
+    NSView *tbv = [host respondsToSelector:@selector(toolbarView)] ? [host toolbarView] : nil;
+    BOOL tbChanged = NO;
+    if (tbv) {
+        if ([tbv toolbar] != w.toolbar) {
+            [tbv setToolbar:w.toolbar];
+            tbChanged = YES;
+        }
+        BOOL hideBar = (tbh <= 0);
+        if (tbv.isHidden != hideBar) {
+            tbv.hidden = hideBar;
+            tbChanged = YES;
+        }
+        NSRect tbFrame = NSMakeRect(0, H, W, tbh);
+        if (!NSEqualRects(tbv.frame, tbFrame)) {
+            [tbv setFrame:tbFrame];
+            tbChanged = YES;
+        }
+    }
+
+    static Ivar hostedIvar;
+    if (!hostedIvar) hostedIvar = class_getInstanceVariable(object_getClass(self), "_hostedContent");
+    NSView *cv = w.contentView;
+    if (cv && cv != host) {
+        if (cv.superview != host) {
+            NSView *prev = hostedIvar ? *(NSView **)((uint8_t *)self + ivar_getOffset(hostedIvar)) : nil;
+            if (prev && prev != cv && prev.superview == host) {
+                [prev removeFromSuperview];
+            }
+            [host addSubview:cv];
+        }
+        if (hostedIvar) *(NSView **)((uint8_t *)self + ivar_getOffset(hostedIvar)) = cv;
+        NSRect cvFrame = NSMakeRect(0, 0, W, H);
+        if (!NSEqualRects(cv.frame, cvFrame)) [cv setFrame:cvFrame];
+    }
+
+    if (host.window != w) [host _mwSetWindow:w];
+    if (tbv && tbChanged) tbv.needsDisplay = YES;
+}
+
+@implementation NSWindow (MWCtrlRenderPerf)
+- (void)_mwCtrlRenderNow {
+    [self _mwCtrlRenderNow];
+    NSView *root = [self _mwRootView];
+    if (root && root != self.contentView) [root _mwClearNeedsDisplay];
+}
+@end
+
 /* ======================================================================= Bootstrap (+load) */
 @interface _MWControlsCompatBootstrap : NSObject @end
 @implementation _MWControlsCompatBootstrap
 + (void)load {
+    Class hostCls = NSClassFromString(@"_MWWindowHostView");
+    if (hostCls) {
+        Method sm = class_getInstanceMethod(hostCls, @selector(syncWithWindow:));
+        if (sm) method_setImplementation(sm, (IMP)mw_ctrl_host_sync);
+    }
+    mw_ctrl_swizzle([NSWindow class], @selector(_mwRenderNow), @selector(_mwCtrlRenderNow));
     mw_ctrl_swizzle([NSApplication class], @selector(targetForAction:to:from:), @selector(_mwCtrlTargetForAction:to:from:));
 
     mw_ctrl_swizzle([NSPopUpButton class], @selector(initWithFrame:pullsDown:), @selector(_mwCtrlPopUpInitWithFrame:pullsDown:));
