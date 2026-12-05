@@ -8,6 +8,58 @@
 @interface NSObject (TestToolbarDecl) - (instancetype)initWithItemIdentifier:(NSString *)i; - (instancetype)initWithIdentifier:(NSString *)i; @end
 @interface NSGridView (TestMoveDecl) - (void)moveColumnAtIndex:(NSInteger)a toIndex:(NSInteger)b; @end
 @interface NSTextField (TestBezelDecl) - (NSUInteger)bezelStyle; - (void)setBezelStyle:(NSUInteger)s; @end
+typedef NS_ENUM(NSUInteger, NSSliderType) {
+    NSSliderTypeLinear = 0,
+    NSSliderTypeCircular = 1
+};
+typedef NS_ENUM(NSUInteger, NSTickMarkPosition) {
+    NSTickMarkPositionBelow = 0,
+    NSTickMarkPositionAbove = 1,
+    NSTickMarkPositionLeading = NSTickMarkPositionAbove,
+    NSTickMarkPositionTrailing = NSTickMarkPositionBelow
+};
+@interface NSSliderCell (MWSliderTest)
+@property NSSliderType sliderType;
+@property double minValue, maxValue, altIncrementValue;
+@property NSInteger numberOfTickMarks;
+@property BOOL allowsTickMarkValuesOnly;
+@property NSTickMarkPosition tickMarkPosition;
+@property(getter=isVertical) BOOL vertical;
+@property(readonly) CGFloat knobThickness;
+- (double)closestTickMarkValueToValue:(double)value;
+- (double)tickMarkValueAtIndex:(NSInteger)index;
+- (NSRect)rectOfTickMarkAtIndex:(NSInteger)index;
+- (NSInteger)indexOfTickMarkAtPoint:(NSPoint)point;
+@end
+@interface NSSlider (MWSliderTest)
+@property NSSliderType sliderType;
+@property NSTickMarkPosition tickMarkPosition;
+- (double)closestTickMarkValueToValue:(double)value;
+- (double)tickMarkValueAtIndex:(NSInteger)index;
+- (NSRect)rectOfTickMarkAtIndex:(NSInteger)index;
+- (NSInteger)indexOfTickMarkAtPoint:(NSPoint)point;
+@end
+@interface SliderActionTarget : NSObject { @public int hits; double lastValue; }
+- (void)sliderChanged:(NSSlider *)sender;
+@end
+@implementation SliderActionTarget
+- (void)sliderChanged:(NSSlider *)sender { hits++; lastValue = sender.doubleValue; }
+@end
+@interface SliderMockEvent : NSEvent {
+@public
+    NSEventType evType;
+    NSPoint loc;
+    unsigned short kc;
+    NSString *chars;
+}
+@end
+@implementation SliderMockEvent
+- (NSEventType)type { return evType; }
+- (NSPoint)locationInWindow { return loc; }
+- (unsigned short)keyCode { return kc; }
+- (NSString *)characters { return chars ?: @""; }
+- (NSString *)charactersIgnoringModifiers { return chars ?: @""; }
+@end
 static int fails;
 #define CHECK(c) do { if (!(c)) { printf("FAIL %s (line %d)\n", #c, __LINE__); fails++; } } while (0)
 @interface Grid : NSView @end @implementation Grid - (NSSize)intrinsicContentSize { return NSMakeSize(173, 150); } @end
@@ -403,6 +455,160 @@ int main(void) {
                 kept = nil;
             }
             CHECK(g_trackedDeallocs == beforeReusable + 1); /* freed when last owner releases it */
+        }
+
+        /* 8. NSSlider & NSSliderCell: sliderType, ticks, clamping, sync, mouse/keyboard, bindings, rendering */
+        {
+            CHECK([NSSlider cellClass] == [NSSliderCell class]);
+            SliderActionTarget *tgt = [[SliderActionTarget alloc] init];
+            NSSlider *s = [NSSlider sliderWithValue:0 minValue:12 maxValue:16 target:tgt action:@selector(sliderChanged:)];
+            CHECK(s.sliderType == NSSliderTypeLinear);
+            CHECK([s.cell isKindOfClass:[NSSliderCell class]]);
+            NSSliderCell *cell = (NSSliderCell *)s.cell;
+            CHECK(cell.sliderType == NSSliderTypeLinear);
+            CHECK(fabs(s.doubleValue - 12.0) < 1e-6); /* clamped to minValue=12 */
+
+            /* Replicate Itsycal PrefsAppearanceVC configuration sequence */
+            s.sliderType = NSSliderTypeLinear;
+            s.numberOfTickMarks = 3;
+            s.allowsTickMarkValuesOnly = YES;
+            s.minValue = 0;
+            s.maxValue = 2;
+            CHECK(cell.numberOfTickMarks == 3);
+            CHECK(cell.allowsTickMarkValuesOnly == YES);
+            CHECK(fabs(cell.minValue - 0.0) < 1e-6 && fabs(cell.maxValue - 2.0) < 1e-6);
+            CHECK(fabs(s.doubleValue - 2.0) < 1e-6); /* clamped from 12 to maxValue=2 */
+            CHECK(fabs([s tickMarkValueAtIndex:0] - 0.0) < 1e-6);
+            CHECK(fabs([s tickMarkValueAtIndex:1] - 1.0) < 1e-6);
+            CHECK(fabs([s tickMarkValueAtIndex:2] - 2.0) < 1e-6);
+            CHECK(fabs([s closestTickMarkValueToValue:0.4] - 0.0) < 1e-6);
+            CHECK(fabs([s closestTickMarkValueToValue:0.6] - 1.0) < 1e-6);
+            CHECK(fabs([s closestTickMarkValueToValue:1.9] - 2.0) < 1e-6);
+
+            /* Value clamping and tick snapping via doubleValue & cell sync */
+            s.doubleValue = 0.7;
+            CHECK(fabs(s.doubleValue - 1.0) < 1e-6);
+            CHECK(fabs(cell.doubleValue - 1.0) < 1e-6);
+            cell.doubleValue = 0.1;
+            CHECK(fabs(s.doubleValue - 0.0) < 1e-6);
+            s.doubleValue = 99.0;
+            CHECK(fabs(s.doubleValue - 2.0) < 1e-6);
+            s.doubleValue = -5.0;
+            CHECK(fabs(s.doubleValue - 0.0) < 1e-6);
+
+            /* Tick mark geometry & hit testing */
+            s.frame = NSMakeRect(0, 0, 90, 25);
+            NSRect tr1 = [s rectOfTickMarkAtIndex:1];
+            CHECK(tr1.size.width > 0 && tr1.size.height > 0);
+            CHECK([s indexOfTickMarkAtPoint:NSMakePoint(NSMidX(tr1), NSMidY(tr1))] == 1);
+            CHECK([s indexOfTickMarkAtPoint:NSMakePoint(-50, -50)] == NSNotFound);
+
+            /* Binding + keyboard interaction (arrow keys, Home, End) */
+            NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+            [ud setInteger:0 forKey:@"MWTestSliderSize"];
+            [s bind:NSValueBinding toObject:[NSUserDefaultsController sharedUserDefaultsController]
+                withKeyPath:@"values.MWTestSliderSize"
+                options:@{NSContinuouslyUpdatesValueBindingOption: @YES}];
+            CHECK(fabs(s.doubleValue - 0.0) < 1e-6);
+            CHECK(s.acceptsFirstResponder == YES);
+
+            SliderMockEvent *rightKey = [[SliderMockEvent alloc] init];
+            rightKey->evType = NSEventTypeKeyDown; rightKey->kc = 124; rightKey->chars = [NSString stringWithFormat:@"%C", (unichar)0xF703];
+            [s keyDown:rightKey];
+            CHECK(fabs(s.doubleValue - 1.0) < 1e-6);
+            CHECK(tgt->hits == 1 && fabs(tgt->lastValue - 1.0) < 1e-6);
+            CHECK([[ud objectForKey:@"MWTestSliderSize"] integerValue] == 1);
+
+            SliderMockEvent *endKey = [[SliderMockEvent alloc] init];
+            endKey->evType = NSEventTypeKeyDown; endKey->kc = 119; endKey->chars = [NSString stringWithFormat:@"%C", (unichar)0xF72B];
+            [s keyDown:endKey];
+            CHECK(fabs(s.doubleValue - 2.0) < 1e-6);
+            CHECK([[ud objectForKey:@"MWTestSliderSize"] integerValue] == 2);
+
+            SliderMockEvent *homeKey = [[SliderMockEvent alloc] init];
+            homeKey->evType = NSEventTypeKeyDown; homeKey->kc = 115; homeKey->chars = [NSString stringWithFormat:@"%C", (unichar)0xF729];
+            [s keyDown:homeKey];
+            CHECK(fabs(s.doubleValue - 0.0) < 1e-6);
+
+            /* Linear mouse tracking inside a window */
+            NSWindow *sw = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 160, 120)
+                styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable backing:NSBackingStoreBuffered defer:NO];
+            sw.releasedWhenClosed = NO;
+            s.frame = NSMakeRect(20, 40, 90, 25);
+            [sw.contentView addSubview:s];
+            SliderMockEvent *md = [[SliderMockEvent alloc] init];
+            md->evType = NSEventTypeLeftMouseDown; md->loc = NSMakePoint(65, 52);
+            [s mouseDown:md];
+            SliderMockEvent *mu = [[SliderMockEvent alloc] init];
+            mu->evType = NSEventTypeLeftMouseUp; mu->loc = NSMakePoint(108, 52);
+            [s mouseDragged:mu];
+            [s mouseUp:mu];
+            CHECK(fabs(s.doubleValue - 2.0) < 1e-6);
+            CHECK([[ud objectForKey:@"MWTestSliderSize"] integerValue] == 2);
+
+            /* Circular slider style: property propagation, intrinsicContentSize, polar tracking, invalidation */
+            s.needsDisplay = NO;
+            s.sliderType = NSSliderTypeCircular;
+            CHECK(s.sliderType == NSSliderTypeCircular && cell.sliderType == NSSliderTypeCircular);
+            CHECK(s.needsDisplay == YES);
+            NSSize circSize = s.intrinsicContentSize;
+            CHECK(fabs(circSize.width - circSize.height) < 0.5 && circSize.width >= 20);
+            s.allowsTickMarkValuesOnly = NO;
+            s.minValue = 0.0; s.maxValue = 100.0;
+            s.frame = NSMakeRect(20, 20, 40, 40);
+            /* Click at 3 o'clock (right of center (40,40)) -> ~25% */
+            SliderMockEvent *cClick = [[SliderMockEvent alloc] init];
+            cClick->evType = NSEventTypeLeftMouseDown; cClick->loc = NSMakePoint(55, 40);
+            [s mouseDown:cClick];
+            [s mouseUp:cClick];
+            CHECK(fabs(s.doubleValue - 25.0) < 2.0);
+            /* Click at 6 o'clock (bottom of center (40,40)) -> ~50% */
+            cClick->loc = NSMakePoint(40, 25);
+            [s mouseDown:cClick];
+            [s mouseUp:cClick];
+            CHECK(fabs(s.doubleValue - 50.0) < 2.0);
+
+            /* Offscreen rendering verification for both circular and linear styles with tick marks */
+            NSBitmapImageRep *rep = [[NSBitmapImageRep alloc] initWithBitmapDataPlanes:NULL
+                pixelsWide:120 pixelsHigh:40 bitsPerSample:8 samplesPerPixel:4 hasAlpha:YES isPlanar:NO
+                colorSpaceName:NSCalibratedRGBColorSpace bytesPerRow:120 * 4 bitsPerPixel:32];
+            NSGraphicsContext *gc = [NSGraphicsContext graphicsContextWithBitmapImageRep:rep];
+            [NSGraphicsContext saveGraphicsState];
+            [NSGraphicsContext setCurrentContext:gc];
+            s.frame = NSMakeRect(0, 0, 36, 36);
+            [s drawRect:s.bounds];
+            s.sliderType = NSSliderTypeLinear;
+            s.frame = NSMakeRect(0, 0, 100, 28);
+            s.numberOfTickMarks = 5;
+            [s drawRect:s.bounds];
+            [NSGraphicsContext restoreGraphicsState];
+            unsigned char *px = rep.bitmapData;
+            int nonZero = 0;
+            for (int i = 0; i < 120 * 40 * 4; i += 4) if (px[i + 3] > 0) nonZero++;
+            CHECK(nonZero > 50);
+
+            /* Phase 1 window reopen preservation with NSSlider inside NSWindowController */
+            NSWindowController *wc = [[NSWindowController alloc] initWithWindow:sw];
+            [wc showWindow:nil];
+            CHECK(sw.isVisible == YES);
+            [sw close];
+            CHECK(sw.isVisible == NO);
+            [wc showWindow:nil];
+            CHECK(sw.isVisible == YES);
+            CHECK(fabs(s.doubleValue - 50.0) < 2.0);
+            [sw close];
+
+            /* Repeated NSSlider + NSSliderCell allocation/deallocation stress (memory safety) */
+            for (int i = 0; i < 20; i++) {
+                @autoreleasepool {
+                    NSSlider *tmp = [NSSlider sliderWithValue:1 minValue:0 maxValue:2 target:nil action:NULL];
+                    tmp.sliderType = (i & 1) ? NSSliderTypeCircular : NSSliderTypeLinear;
+                    tmp.numberOfTickMarks = 3;
+                    tmp.allowsTickMarkValuesOnly = YES;
+                    CHECK([tmp.cell isKindOfClass:[NSSliderCell class]]);
+                }
+            }
+            [s unbind:NSValueBinding];
         }
 
         printf(fails ? "AUTOLAYOUT FAIL\n" : "AUTOLAYOUT OK\n");

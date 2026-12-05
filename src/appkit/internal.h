@@ -92,6 +92,16 @@ typedef NS_ENUM(NSUInteger, NSTextFieldBezelStyle) {
     NSTextFieldSquareBezel = 0,
     NSTextFieldRoundedBezel = 1
 };
+typedef NS_ENUM(NSUInteger, NSSliderType) {
+    NSSliderTypeLinear = 0,
+    NSSliderTypeCircular = 1
+};
+typedef NS_ENUM(NSUInteger, NSTickMarkPosition) {
+    NSTickMarkPositionBelow = 0,
+    NSTickMarkPositionAbove = 1,
+    NSTickMarkPositionLeading = NSTickMarkPositionAbove,
+    NSTickMarkPositionTrailing = NSTickMarkPositionBelow
+};
 
 @interface NSBitmapImageRep (MWInternal)
 - (instancetype)_mwInitWidth:(size_t)w height:(size_t)h;   /* RGBA premultiplied, zeroed */
@@ -115,6 +125,27 @@ typedef NS_ENUM(NSUInteger, NSTextFieldBezelStyle) {
 - (void)_mwSetWraps:(BOOL)w;
 - (NSTextFieldBezelStyle)bezelStyle;
 - (void)setBezelStyle:(NSTextFieldBezelStyle)s;
+@end
+@interface NSSliderCell (MWSliderCompat)
+@property NSSliderType sliderType;
+@property double minValue, maxValue, altIncrementValue;
+@property NSInteger numberOfTickMarks;
+@property BOOL allowsTickMarkValuesOnly;
+@property NSTickMarkPosition tickMarkPosition;
+@property(getter=isVertical) BOOL vertical;
+@property(readonly) CGFloat knobThickness;
+- (double)closestTickMarkValueToValue:(double)value;
+- (double)tickMarkValueAtIndex:(NSInteger)index;
+- (NSRect)rectOfTickMarkAtIndex:(NSInteger)index;
+- (NSInteger)indexOfTickMarkAtPoint:(NSPoint)point;
+@end
+@interface NSSlider (MWSliderCompat)
+@property NSSliderType sliderType;
+@property NSTickMarkPosition tickMarkPosition;
+- (double)closestTickMarkValueToValue:(double)value;
+- (double)tickMarkValueAtIndex:(NSInteger)index;
+- (NSRect)rectOfTickMarkAtIndex:(NSInteger)index;
+- (NSInteger)indexOfTickMarkAtPoint:(NSPoint)point;
 @end
 @interface NSView (MWInternal)
 - (void)_mwSetWindow:(NSWindow *)w;
