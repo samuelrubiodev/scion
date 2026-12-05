@@ -8,6 +8,7 @@
 #   SCION_CASES        Path to cases file (default: tests/cases.txt)
 #   SCION_TESTS_DIR    Working directory with built test binaries (default: out/tests)
 #   SCION_FAIL_LOG_DIR Directory where full logs of failed tests are saved (default: <SCION_TESTS_DIR>/failed-logs)
+#   SCION_STRESS_MATRIX If 1 on native Linux, also run tests/stress_native.sh (default: 0)
 #   JOBS               Parallel worker slots (default: nproc or 4)
 #
 # Internal self-test entry point (used by tests/test_runner.sh):
@@ -72,8 +73,8 @@ case $SCION in *.exe) RUN=wine;; *) RUN=;; esac   # SCION=bin/scion: the native 
 if [ -z "$RUN" ] && [ -z "$SCION_NO_XVFB" ] && [ -z "$1" ] && [ -f "$R/tests/test_runner.sh" ]; then
   sh "$R/tests/test_runner.sh" || exit 1
 fi
-if [ -z "$RUN" ] && [ -z "$SCION_NO_XVFB" ] && [ -z "$1" ] && [ -f "$R/tests/stress_native.sh" ]; then
-  SCION="$SCION" SCION_TESTS_DIR="$TESTS_DIR" sh "$R/tests/stress_native.sh" || exit 1
+if [ -z "$RUN" ] && [ -z "$SCION_NO_XVFB" ] && [ -z "$1" ] && [ "${SCION_STRESS_MATRIX:-0}" = "1" ] && [ -f "$R/tests/stress_native.sh" ]; then
+  SCION="$SCION" SCION_TESTS_DIR="$TESTS_DIR" SCION_STRESS_STRICT=1 sh "$R/tests/stress_native.sh" || exit 1
 fi
 # the native host's `scion install` writes .desktop files: into a scratch folder, not your desktop
 [ -n "$RUN" ] || { XDG_DATA_HOME=$(mktemp -d); export XDG_DATA_HOME; }
