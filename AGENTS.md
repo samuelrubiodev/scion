@@ -57,7 +57,9 @@ Follow [CONTRIBUTING.md](CONTRIBUTING.md) strictly:
 - `swift.yml`: triggers on Swift paths for `main`/`development` and `workflow_dispatch`; caches toolchain and Swift runtime/overlays.
 - `heavy.yml`: `workflow_dispatch` only for rebuilding Metal DLLs or Swift libraries.
 - `release.yml`: `v*` tags only (kept separate from `development`).
-- **GitHub MCP note:** OAuth tokens without the `workflow` scope cannot edit `.github/workflows/*.yml` remotely (`403 Forbidden`); workflow changes must be pushed from a local environment with `workflow` scope (e.g., Antigravity/WSL2). Gemini App can read code, commit to `development`, trigger `workflow_dispatch`, monitor runs, and inspect logs via GitHub Actions MCP tools.
+- **GitHub MCP note:**
+  - OAuth tokens without the `workflow` scope cannot edit `.github/workflows/*.yml` remotely (`403 Forbidden`); workflow changes must be pushed from a local environment with `workflow` scope (e.g., Antigravity/WSL2). Gemini App can read code, commit to `development`, trigger `workflow_dispatch`, monitor runs, and inspect logs via GitHub Actions MCP tools.
+  - Modifying scripts via GitHub MCP `push_files` strips the Git executable bit (`100755` -> `100644`). Always invoke build/test scripts via `bash <script>` (or `sh <script>`) in workflows and inter-script calls, and restore `100755` locally if a remote MCP edit clears it.
 
 ## 6. Testing Strategy & Architecture Differences
 

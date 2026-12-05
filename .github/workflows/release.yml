@@ -31,10 +31,10 @@ jobs:
           path: deps
           key: deps-${{ hashFiles('scripts/fetch-deps.sh', 'scripts/build-dynarmic.sh', 'patches/**') }}
       - run: |
-          scripts/fetch-deps.sh
-          [ -f deps/dynarmic/build-win/src/dynarmic/libdynarmic.a ] || scripts/build-dynarmic.sh
-          [ -f deps/dynarmic/build-linux/src/dynarmic/libdynarmic.a ] || scripts/build-dynarmic.sh --linux
-      - run: src/build.sh
+          bash scripts/fetch-deps.sh
+          [ -f deps/dynarmic/build-win/src/dynarmic/libdynarmic.a ] || bash scripts/build-dynarmic.sh
+          [ -f deps/dynarmic/build-linux/src/dynarmic/libdynarmic.a ] || bash scripts/build-dynarmic.sh --linux
+      - run: bash src/build.sh
       - name: Cache the patched Clang for Linux
         uses: actions/cache@v6
         with:
@@ -45,8 +45,8 @@ jobs:
           key: clang-linux-${{ hashFiles('patches/clang-msl.patch', 'scripts/build-clang-linux.sh') }}
       - name: Linux Metal libraries
         run: |
-          if [ ! -f deps/llvm20/build-linux/lib/libclangCodeGen.a ]; then scripts/fetch-deps.sh --metal; scripts/build-clang-linux.sh; fi
-          src/build_metal.sh --linux
+          if [ ! -f deps/llvm20/build-linux/lib/libclangCodeGen.a ]; then bash scripts/fetch-deps.sh --metal; bash scripts/build-clang-linux.sh; fi
+          bash src/build_metal.sh --linux
       - name: Metal and Swift libraries
         run: |
           run=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow heavy.yml --status success --limit 1 --json databaseId -q '.[0].databaseId')
@@ -64,8 +64,8 @@ jobs:
       - name: Package and publish
         run: |
           v=${GITHUB_REF_NAME#v}
-          scripts/package.sh "$v"
-          scripts/package.sh "$v" --linux
+          bash scripts/package.sh "$v"
+          bash scripts/package.sh "$v" --linux
           notes=$(awk -v v="$v" '/^## /{p = index($0 " ", "## " v " ") == 1; next} p' CHANGELOG.md)
           gh release create "$GITHUB_REF_NAME" "out/scion-$v-windows-x64.zip" "out/scion-$v-linux-x86_64.tar.xz" \
             --title "Scion $v" --notes "${notes:-See CHANGELOG.md.}"

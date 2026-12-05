@@ -37,12 +37,12 @@ jobs:
 
       - name: Fetch and build dependencies
         run: |
-          scripts/fetch-deps.sh
-          [ -f deps/dynarmic/build-win/src/dynarmic/libdynarmic.a ] || scripts/build-dynarmic.sh
-          [ -f deps/dynarmic/build-linux/src/dynarmic/libdynarmic.a ] || scripts/build-dynarmic.sh --linux
+          bash scripts/fetch-deps.sh
+          [ -f deps/dynarmic/build-win/src/dynarmic/libdynarmic.a ] || bash scripts/build-dynarmic.sh
+          [ -f deps/dynarmic/build-linux/src/dynarmic/libdynarmic.a ] || bash scripts/build-dynarmic.sh --linux
 
       - name: Build Scion (core)
-        run: src/build.sh
+        run: bash src/build.sh
 
       # The MSL compiler of the native host links a patched Clang (20 minutes or so, cached)
       - name: Cache the patched Clang for Linux
@@ -57,10 +57,10 @@ jobs:
       - name: Build scion-metal.so and scion-msl.so (native Linux host)
         run: |
           if [ ! -f deps/llvm20/build-linux/lib/libclangCodeGen.a ]; then
-            scripts/fetch-deps.sh --metal
-            scripts/build-clang-linux.sh
+            bash scripts/fetch-deps.sh --metal
+            bash scripts/build-clang-linux.sh
           fi
-          src/build_metal.sh --linux
+          bash src/build_metal.sh --linux
 
       # The Metal host DLLs and the Swift libraries take hours to build; CI reuses them from the latest release when
       # there is one, and otherwise skips the tests that need them.
@@ -83,7 +83,7 @@ jobs:
         id: pkg
         run: |
           short_sha=${GITHUB_SHA::7}
-          pkg_path=$(scripts/package.sh "$short_sha" --allow-partial)
+          pkg_path=$(bash scripts/package.sh "$short_sha" --allow-partial)
           echo "pkg_path=$pkg_path" >> "$GITHUB_OUTPUT"
           echo "pkg_name=$(basename "$pkg_path" .zip)" >> "$GITHUB_OUTPUT"
 
@@ -94,7 +94,7 @@ jobs:
           retention-days: 14
 
       - name: Build the tests
-        run: tests/build.sh
+        run: bash tests/build.sh
 
       # artifacts do not keep file modes: the archive does
       - name: Pack the build and the tests
@@ -135,7 +135,7 @@ jobs:
           else
             export SCION="$PWD/bin/scion"
           fi
-          tests/run.sh
+          bash tests/run.sh
 
   # The same tests on real Windows. GitHub's runners have no Vulkan driver, so the tests that need Metal are skipped
   # (the AppKit and drawing tests include an MTKView). Experimental until it has been green for a while.
@@ -172,7 +172,7 @@ jobs:
           name: scion-build
       - run: tar xf build.tar
       - name: Fuzz (1 minute per reader)
-        run: tests/fuzz/run.sh 60
+        run: bash tests/fuzz/run.sh 60
       - name: Keep the findings
         if: failure()
         uses: actions/upload-artifact@v7

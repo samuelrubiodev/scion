@@ -28,10 +28,10 @@ jobs:
         with:
           path: deps/llvm20
           key: llvm20-${{ hashFiles('scripts/fetch-deps.sh', 'scripts/build-llvm-mingw.sh', 'patches/clang-msl.patch', 'patches/mingw.cmake') }}
-      - run: scripts/fetch-deps.sh --metal
+      - run: bash scripts/fetch-deps.sh --metal
       - name: Build LLVM 20 for MinGW (hours, once)
-        run: '[ -d deps/llvm20/build-win/lib ] && ls deps/llvm20/build-win/lib/libclang*.a >/dev/null 2>&1 || scripts/build-llvm-mingw.sh'
-      - run: src/build_metal.sh
+        run: '[ -d deps/llvm20/build-win/lib ] && ls deps/llvm20/build-win/lib/libclang*.a >/dev/null 2>&1 || bash scripts/build-llvm-mingw.sh'
+      - run: bash src/build_metal.sh
       - uses: actions/upload-artifact@v7
         with:
           name: scion-metal
@@ -56,17 +56,17 @@ jobs:
           mkdir -p "$RUNNER_TEMP/tc/libexec" && ln -s "$RUNNER_TEMP/swift-6.1.3-RELEASE-ubuntu24.04/usr" "$RUNNER_TEMP/tc/libexec/swift"
           echo "SWIFT_TC=$RUNNER_TEMP/tc" >> "$GITHUB_ENV"
       - run: |
-          scripts/fetch-deps.sh --swift
-          scripts/build-dynarmic.sh
+          bash scripts/fetch-deps.sh --swift
+          bash scripts/build-dynarmic.sh
       - name: Build Scion (core, which the Swift libraries link against)
-        run: src/build.sh
+        run: bash src/build.sh
       - name: Build the Swift libraries
         run: |
           ls bin/lib > /tmp/core.txt
-          src/build_swift.sh
-          src/build_swift_overlays.sh
-          src/build_swift_concurrency.sh
-          src/build_swiftui.sh
+          bash src/build_swift.sh
+          bash src/build_swift_overlays.sh
+          bash src/build_swift_concurrency.sh
+          bash src/build_swiftui.sh
           mkdir -p swift-lib && ls bin/lib | grep -vxFf /tmp/core.txt | sed 's|^|bin/lib/|' | xargs cp -t swift-lib
       - uses: actions/upload-artifact@v7
         with:
