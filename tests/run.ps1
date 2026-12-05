@@ -27,8 +27,10 @@ function Run-Case([string]$name, [string]$want, [string]$envs, [string]$argline)
     $sw.Stop()
     $dt = [math]::Round($sw.Elapsed.TotalSeconds, 1)
     foreach ($v in $vars) { [Environment]::SetEnvironmentVariable(($v -split '=', 2)[0], $null) }
-    $allowNonZero = ($name -like 'uncaught exception*') -or ($name -like 'SwiftFormat finds a dirty file*')
-    if ($out.Contains($want) -and ($rc -eq 0 -or $allowNonZero)) {
+    $exitOk = if (($name -like 'hello *') -or ($name -like 'dylib via @rpath*') -or ($name -like 'app bundle *')) { $rc -eq 42 }
+              elseif (($name -like 'uncaught exception*') -or ($name -like 'SwiftFormat finds a dirty file*')) { $true }
+              else { $rc -eq 0 }
+    if ($out.Contains($want) -and $exitOk) {
         Write-Host "OK   $name (${dt}s)" -ForegroundColor Green; $script:pass++
     } else {
         Write-Host "FAIL $name (exit $rc, ${dt}s)" -ForegroundColor Red

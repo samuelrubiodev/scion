@@ -38,13 +38,15 @@ run_case() {  # INDEX NAME EXPECTED ENV ARGS -> $RES/INDEX: OK, FAIL (with the e
   rc=$?
   t1=$(date +%s)
   dt=$((t1 - t0))
-  allow_nonzero=0
+  exit_ok=0
   case "$c_name" in
-    "uncaught exception"*|"SwiftFormat finds a dirty file"*) allow_nonzero=1;;
+    "hello "*|"dylib via @rpath"*|"app bundle "*) [ "$rc" -eq 42 ] && exit_ok=1;;
+    "uncaught exception"*|"SwiftFormat finds a dirty file"*) [ "$rc" -ne 124 ] && exit_ok=1;;
+    *) [ "$rc" -eq 0 ] && exit_ok=1;;
   esac
   if [ "$rc" -eq 124 ]; then
     { echo "FAIL $c_name (TIMEOUT after ${dt}s)"; echo "$got" | grep -v "^X connection" | tail -5 | sed 's/^/     /'; } > "$c_out"
-  elif [ "$rc" -ne 0 ] && [ "$allow_nonzero" -eq 0 ]; then
+  elif [ "$exit_ok" -eq 0 ]; then
     { echo "FAIL $c_name (exit $rc, ${dt}s)"; echo "$got" | grep -v "^X connection" | tail -5 | sed 's/^/     /'; } > "$c_out"
   else
     case "$got" in
