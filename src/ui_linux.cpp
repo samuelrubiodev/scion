@@ -169,10 +169,11 @@ static void key(Win *w, uint8_t mac, uint32_t base, bool down, bool repeat) {
     push(e);
 }
 static void redraw(Win *w) {   /* UI thread: the presented pixels into the window */
+    if (!w || !w->sw) return;
+    std::lock_guard<std::mutex> l(w->pmu);
+    if (!w->pw || !w->ph || w->px.empty()) return;
     SDL_Surface *s = SDL_GetWindowSurface(w->sw);
     if (!s) return;
-    std::lock_guard<std::mutex> l(w->pmu);
-    if (!w->pw) return;
     SDL_Surface *src = SDL_CreateRGBSurfaceWithFormatFrom(w->px.data(), w->pw, w->ph, 32, w->pw * 4, SDL_PIXELFORMAT_ARGB8888);
     if (src) { SDL_SetSurfaceBlendMode(src, SDL_BLENDMODE_NONE); SDL_BlitSurface(src, nullptr, s, nullptr); SDL_FreeSurface(src); }
     SDL_UpdateWindowSurface(w->sw);
@@ -205,17 +206,29 @@ static std::vector<MwMenuItem> g_menu; static std::vector<std::string> g_menu_st
 
 /* ======================================================================= UI thread */
 struct Req { int op; A a, b, c, d, e; A r; bool done; };
-static Uint32 g_req_event;
+static Uint32 g_req_event = (Uint32)-1;
 static std::thread::id g_ui_thread;
 static std::mutex g_reqmu;
 static std::condition_variable g_reqcv;
+static std::deque<Req *> g_reqs;
 static A ui_thread_op(Req *q);
-static void handle(const SDL_Event &e) {
-    if (e.type == g_req_event) {
-        Req *q = (Req *)e.user.data1;
+static void drain_reqs() {
+    for (;;) {
+        Req *q = nullptr;
+        {
+            std::lock_guard<std::mutex> l(g_reqmu);
+            if (g_reqs.empty()) return;
+            q = g_reqs.front();
+            g_reqs.pop_front();
+        }
         q->r = ui_thread_op(q);
         { std::lock_guard<std::mutex> l(g_reqmu); q->done = true; }
         g_reqcv.notify_all();
+    }
+}
+static void handle(const SDL_Event &e) {
+    if (g_req_event != (Uint32)-1 && e.type == g_req_event) {
+        drain_reqs();
         return;
     }
     switch (e.type) {
@@ -291,7 +304,13 @@ static void ui_start() {
             g_ui_thread = std::this_thread::get_id();
             { std::lock_guard<std::mutex> l(m); ready = true; cv.notify_all(); }
             SDL_Event e;
-            for (;;) if (SDL_WaitEvent(&e)) handle(e);
+            for (;;) {
+                drain_reqs();
+                if (SDL_WaitEventTimeout(&e, 10)) {
+                    handle(e);
+                    while (SDL_PollEvent(&e)) handle(e);
+                }
+            }
         }).detach();
         std::unique_lock<std::mutex> l(m); cv.wait(l, [&] { return ready; });
     });
@@ -300,8 +319,14 @@ static A on_ui(int op, A a = 0, A b = 0, A c = 0, A d = 0, A e = 0) {
     ui_start();
     Req q{op, a, b, c, d, e, 0, false};
     if (std::this_thread::get_id() == g_ui_thread) return ui_thread_op(&q);
-    SDL_Event ev{}; ev.type = g_req_event; ev.user.data1 = &q;
-    SDL_PushEvent(&ev);
+    {
+        std::lock_guard<std::mutex> l(g_reqmu);
+        g_reqs.push_back(&q);
+    }
+    if (g_req_event != (Uint32)-1) {
+        SDL_Event ev{}; ev.type = g_req_event;
+        SDL_PushEvent(&ev);
+    }
     std::unique_lock<std::mutex> l(g_reqmu);
     g_reqcv.wait(l, [&] { return q.done; });
     return q.r;
@@ -386,10 +411,15 @@ static A ui_thread_op(Req *q) {
         case UI_W_FRAME: SDL_SetWindowPosition(w->sw, (int)q->c, (int)q->d); SDL_SetWindowSize(w->sw, (int)(q->e & 0xFFFFFFFF), (int)(q->e >> 32)); return 0;
         case UI_W_SHOW:
             if (!q->c) SDL_HideWindow(w->sw);
-            else { SDL_ShowWindow(w->sw); if (q->c == 2) SDL_RaiseWindow(w->sw); }
-            redraw(w);
+            else { SDL_ShowWindow(w->sw); if (q->c == 2) SDL_RaiseWindow(w->sw); redraw(w); }
             return 0;
-        case UI_W_CLOSE: SDL_DestroyWindow(w->sw); w->sw = nullptr; return 0;
+        case UI_W_CLOSE: {
+            SDL_Window *sw = nullptr;
+            { std::lock_guard<std::mutex> l(g_wmu); sw = w->sw; w->sw = nullptr; }
+            { std::lock_guard<std::mutex> l(w->pmu); w->px.clear(); w->px.shrink_to_fit(); w->pw = w->ph = 0; }
+            if (sw) SDL_DestroyWindow(sw);
+            return 0;
+        }
         case UI_W_MINIMIZE: if (q->c) SDL_MinimizeWindow(w->sw); else SDL_RestoreWindow(w->sw); return 0;
         case UI_W_FULLSCREEN:
             if ((q->c != 0) != w->fullscreen) {
@@ -766,7 +796,7 @@ HCABI A hc_ui(A op, A a, A b, A c, A d, A e) {
     case UI_WINDOW_CREATE: case UI_WINDOW_SET: case UI_WINDOW_INFO: case UI_SCREEN: case UI_MENU: case UI_CURSOR: case UI_MOUSE_POS:
     case UI_INJECT: case UI_FILE_DIALOG: case UI_POPUP_MENU: case UI_STATUS_ITEM: case UI_CLIPBOARD:
         return on_ui((int)op, a, b, c, d, e);
-    case UI_WINDOW_HWND: { Win *w = win_by_id((uint32_t)a); return w ? (A)w->sw : 0; }   /* the SDL_Window, for a Linux Metal host */
+    case UI_WINDOW_HWND: { std::lock_guard<std::mutex> l(g_wmu); Win *w = a && (size_t)a <= g_wins.size() ? g_wins[(size_t)a - 1] : nullptr; return w ? (A)w->sw : 0; }   /* the SDL_Window, for a Linux Metal host */
     case UI_MENU_STATE: return 0;
     case UI_PAD:
         if (a < 0 || a > 3) return 0;
