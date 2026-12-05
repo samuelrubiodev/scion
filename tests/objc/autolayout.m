@@ -396,10 +396,12 @@ int main(void) {
                 [kept close];
             }
             CHECK(g_trackedDeallocs == beforeReusable); /* still alive because releasedWhenClosed == NO */
-            [kept makeKeyAndOrderFront:nil];
-            CHECK(kept.isVisible == YES);
-            [kept close];
-            @autoreleasepool { kept = nil; }
+            @autoreleasepool {
+                [kept makeKeyAndOrderFront:nil];
+                CHECK(kept.isVisible == YES);
+                [kept close];
+                kept = nil;
+            }
             CHECK(g_trackedDeallocs == beforeReusable + 1); /* freed when last owner releases it */
         }
 
