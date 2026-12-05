@@ -18,11 +18,6 @@ static void mw_ctrl_swizzle(Class cls, SEL orig, SEL repl) {
     }
 }
 
-static void mw_ctrl_swizzle_class(Class cls, SEL orig, SEL repl) {
-    Class meta = object_getClass(cls);
-    mw_ctrl_swizzle(meta, orig, repl);
-}
-
 /* ======================================================================= NSApplication targetForAction:to:from: */
 static id mw_target_in_window(NSWindow *w, SEL a) {
     if (!w) return nil;
@@ -53,14 +48,18 @@ static id mw_target_in_window(NSWindow *w, SEL a) {
 }
 @end
 
-/* ======================================================================= NSControl cellClass */
-@implementation NSControl (MWControlsCellCompat)
-+ (Class)_mwCtrlCellClass {
+/* ======================================================================= Subclass +cellClass overrides */
+@implementation NSPopUpButton (MWControlsCellClass)
++ (Class)cellClass {
     Class custom = objc_getAssociatedObject(self, "mw_cell_class");
-    if (custom) return custom;
-    if ([self isSubclassOfClass:[NSPopUpButton class]]) return [NSPopUpButtonCell class];
-    if ([self isSubclassOfClass:[NSSegmentedControl class]]) return [NSSegmentedCell class];
-    return [self _mwCtrlCellClass];
+    return custom ? custom : [NSPopUpButtonCell class];
+}
+@end
+
+@implementation NSSegmentedControl (MWControlsCellClass)
++ (Class)cellClass {
+    Class custom = objc_getAssociatedObject(self, "mw_cell_class");
+    return custom ? custom : [NSSegmentedCell class];
 }
 @end
 
@@ -448,7 +447,6 @@ static void mw_ctrl_binding_apply(id self, SEL _cmd) {
 @implementation _MWControlsCompatBootstrap
 + (void)load {
     mw_ctrl_swizzle([NSApplication class], @selector(targetForAction:to:from:), @selector(_mwCtrlTargetForAction:to:from:));
-    mw_ctrl_swizzle_class([NSControl class], @selector(cellClass), @selector(_mwCtrlCellClass));
 
     mw_ctrl_swizzle([NSPopUpButton class], @selector(initWithFrame:pullsDown:), @selector(_mwCtrlPopUpInitWithFrame:pullsDown:));
     mw_ctrl_swizzle([NSPopUpButton class], @selector(dealloc), @selector(_mwCtrlPopUpDealloc));
