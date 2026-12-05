@@ -9,7 +9,7 @@
 #   SCION                  Path to native scion binary (default: bin/scion)
 #   SCION_TESTS_DIR        Directory with built tests (default: out/tests)
 #   SCION_STRESS_TIMEOUT   Per-process timeout in seconds (default: 35)
-#   SCION_STRESS_ROUNDS    Iterations per cell (default: 2)
+#   SCION_STRESS_ROUNDS    Iterations per cell (default: 3)
 #   SCION_STRESS_STRICT    If 1, exit non-zero when any cell fails/hangs (default: 0)
 
 cd "$(dirname "$0")/.." || exit 1
@@ -17,7 +17,7 @@ R=$(pwd)
 SCION=${SCION:-$R/bin/scion}
 TESTS_DIR=${SCION_TESTS_DIR:-$R/out/tests}
 T_LIMIT=${SCION_STRESS_TIMEOUT:-35}
-ROUNDS=${SCION_STRESS_ROUNDS:-2}
+ROUNDS=${SCION_STRESS_ROUNDS:-3}
 STRICT=${SCION_STRESS_STRICT:-0}
 
 [ -x "$SCION" ] || { echo "[stress] missing native scion binary: $SCION"; exit 1; }
@@ -101,14 +101,14 @@ FAILS=0
 # Cell 1: Sequential x86_64 on shared Xvfb :88
 r=1
 while [ "$r" -le "$ROUNDS" ]; do
-  run_one "seq-x86_64-shared-r$r" 88 "autolayout-x86_64" "$TMP/seq-x64-$r.log" 1 || FAILS=$((FAILS + 1))
+  run_one "seq-x86_64-shared-r$r" 88 "autolayout2_x86_64" "$TMP/seq-x64-$r.log" 1 || FAILS=$((FAILS + 1))
   r=$((r + 1))
 done
 
 # Cell 2: Sequential arm64 on shared Xvfb :88
 r=1
 while [ "$r" -le "$ROUNDS" ]; do
-  run_one "seq-arm64-shared-r$r" 88 "autolayout-arm64" "$TMP/seq-a64-$r.log" 1 || FAILS=$((FAILS + 1))
+  run_one "seq-arm64-shared-r$r" 88 "autolayout2_arm64" "$TMP/seq-a64-$r.log" 1 || FAILS=$((FAILS + 1))
   r=$((r + 1))
 done
 
@@ -118,7 +118,7 @@ while [ "$r" -le "$ROUNDS" ]; do
   c3_t0=$(date +%s)
   pids=""
   for idx in 1 2 3 4; do
-    if [ $((idx % 2)) -eq 1 ]; then bin="autolayout-x86_64"; arch="x86_64"; else bin="autolayout-arm64"; arch="arm64"; fi
+    if [ $((idx % 2)) -eq 1 ]; then bin="autolayout2_x86_64"; arch="x86_64"; else bin="autolayout2_arm64"; arch="arm64"; fi
     (run_one "par4-shared-r${r}-w${idx}-${arch}" 88 "$bin" "$TMP/par4-shared-${r}-${idx}.log" 1) &
     pids="$pids $!"
   done
@@ -138,7 +138,7 @@ while [ "$r" -le "$ROUNDS" ]; do
   pids=""
   for idx in 1 2 3 4; do
     disp=$((90 + idx))
-    if [ $((idx % 2)) -eq 1 ]; then bin="autolayout-x86_64"; arch="x86_64"; else bin="autolayout-arm64"; arch="arm64"; fi
+    if [ $((idx % 2)) -eq 1 ]; then bin="autolayout2_x86_64"; arch="x86_64"; else bin="autolayout2_arm64"; arch="arm64"; fi
     (run_one "par4-isolated-r${r}-w${idx}-${arch}" "$disp" "$bin" "$TMP/par4-iso-${r}-${idx}.log" 1) &
     pids="$pids $!"
   done
