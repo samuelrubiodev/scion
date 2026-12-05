@@ -5,6 +5,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+extern NSString *const NSNoSelectionPlaceholderBindingOption;
+
 static void mw_ctrl_swizzle(Class cls, SEL orig, SEL repl) {
     Method ma = class_getInstanceMethod(cls, orig);
     Method mb = class_getInstanceMethod(cls, repl);
