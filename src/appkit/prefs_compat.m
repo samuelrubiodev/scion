@@ -414,7 +414,7 @@ static NSView *vc_raw_view(NSViewController *vc) {
 /* ======================================================================= NSToolbar + _MWToolbarView + _MWWindowHostView */
 static const CGFloat kMWToolbarHeight = 52.0;
 
-@interface NSToolbarItem (MWCompatDecl)
+@interface NSToolbarItem : NSObject
 @property(readonly, copy) NSString *itemIdentifier;
 @property(copy) NSString *label, *paletteLabel, *toolTip;
 @property(retain) NSImage *image;
@@ -425,7 +425,7 @@ static const CGFloat kMWToolbarHeight = 52.0;
 @property(getter=isEnabled) BOOL enabled;
 @end
 
-@interface NSToolbar (MWCompatDecl)
+@interface NSToolbar : NSObject
 @property(readonly, copy) NSString *identifier;
 @property(assign) id delegate;
 @property(getter=isVisible) BOOL visible;
