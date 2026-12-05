@@ -400,7 +400,7 @@ static const char kCellTrackKey = 0;
 @end
 
 /* ======================================================================= _MWBinding segmented selectedIndex/selectedTag */
-@interface _MWCtrlBindingLayout : NSObject {
+@interface _MWBinding : NSObject {
 @public
     id target;
     NSString *binding, *keyPath;
@@ -412,7 +412,7 @@ static const char kCellTrackKey = 0;
 
 static void (*g_prev_ctrl_binding_apply)(id, SEL);
 static void mw_ctrl_binding_apply(id self, SEL _cmd) {
-    _MWCtrlBindingLayout *bi = (_MWCtrlBindingLayout *)self;
+    _MWBinding *bi = (_MWBinding *)self;
     if (bi->applying || !bi->target || !bi->observed) return;
     if ([bi->target isKindOfClass:[NSSegmentedControl class]] &&
         ([bi->binding isEqualToString:@"selectedIndex"] || [bi->binding isEqualToString:@"selectedTag"])) {
