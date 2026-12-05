@@ -20,6 +20,27 @@
 @end
 static int fails;
 #define CHECK(c) do { if (!(c)) { printf("FAIL %s (line %d)\n", #c, __LINE__); fails++; } } while (0)
+@interface TestScrollEvent : NSEvent { @public NSPoint loc; CGFloat dx, dy; BOOL precise; } @end
+@implementation TestScrollEvent
+- (NSEventType)type { return NSEventTypeScrollWheel; }
+- (NSPoint)locationInWindow { return loc; }
+- (BOOL)hasPreciseScrollingDeltas { return precise; }
+- (CGFloat)scrollingDeltaX { return dx; }
+- (CGFloat)scrollingDeltaY { return dy; }
+@end
+@interface CountingScrollView : NSScrollView { @public int scrollCalls; } @end
+@implementation CountingScrollView
+- (void)scrollWheel:(NSEvent *)e { scrollCalls++; [super scrollWheel:e]; }
+@end
+@interface CountingHostView : NSView { @public int scrollCalls; } @end
+@implementation CountingHostView
+- (void)scrollWheel:(NSEvent *)e { scrollCalls++; [super scrollWheel:e]; }
+@end
+static TestScrollEvent *make_scroll_event(NSPoint loc, CGFloat dx, CGFloat dy, BOOL precise) {
+    TestScrollEvent *e = [[[TestScrollEvent alloc] init] autorelease];
+    e->loc = loc; e->dx = dx; e->dy = dy; e->precise = precise;
+    return e;
+}
 @interface Row : NSTableRowView @end
 @implementation Row @end
 @interface Dat : NSObject <NSTableViewDataSource, NSTableViewDelegate> { @public NSArray *items; int made, rows; } @end
@@ -167,6 +188,120 @@ int main(void) {
         [customV release];
         [doc release];
         [psv release];
+
+        /* scrollWheel: propagation, empty table, non-overflowing content, nested scroll views, no recursion */
+        {
+            NSWindow *sw = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 260, 220) styleMask:NSWindowStyleMaskTitled backing:NSBackingStoreBuffered defer:NO];
+            CountingHostView *host = [[CountingHostView alloc] initWithFrame:NSMakeRect(0, 0, 260, 220)];
+            [sw.contentView addSubview:host];
+
+            /* 1. Empty NSTableView inside NSScrollView must not recurse or crash */
+            CountingScrollView *emptySV = [[CountingScrollView alloc] initWithFrame:NSMakeRect(10, 10, 200, 120)];
+            emptySV.hasVerticalScroller = YES;
+            NSTableView *emptyTV = [[NSTableView alloc] initWithFrame:NSMakeRect(0, 0, 200, 120)];
+            NSTableColumn *ec = [[NSTableColumn alloc] initWithIdentifier:@"ec"];
+            [emptyTV addTableColumn:ec];
+            emptySV.documentView = emptyTV;
+            [host addSubview:emptySV];
+            [emptyTV reloadData];
+
+            TestScrollEvent *wheelDown = make_scroll_event(NSMakePoint(50, 50), 0, -3, NO);
+            [emptyTV scrollWheel:wheelDown];
+            CHECK(emptySV->scrollCalls == 1);
+            CHECK(host->scrollCalls == 1);
+            CHECK(emptySV.contentView.bounds.origin.y == 0);
+
+            /* Dispatch via NSWindow sendEvent (hitTest -> NSTableView -> NSClipView -> NSScrollView -> host) */
+            [sw sendEvent:wheelDown];
+            CHECK(emptySV->scrollCalls == 2);
+            CHECK(host->scrollCalls == 2);
+
+            /* 2. Content smaller than viewport (no overflow) propagates once without recursion */
+            NSView *smallDoc = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 100, 60)];
+            emptySV.documentView = smallDoc;
+            [smallDoc scrollWheel:wheelDown];
+            CHECK(emptySV->scrollCalls == 3);
+            CHECK(host->scrollCalls == 3);
+            CHECK(emptySV.contentView.bounds.origin.y == 0);
+
+            /* nil documentView also terminates cleanly */
+            emptySV.documentView = nil;
+            [emptySV.contentView scrollWheel:wheelDown];
+            CHECK(emptySV->scrollCalls == 4);
+            CHECK(host->scrollCalls == 4);
+
+            /* 3. Scrollable NSTableView consumes scrollWheel: and updates bounds + scroller */
+            CountingScrollView *fullSV = [[CountingScrollView alloc] initWithFrame:NSMakeRect(0, 0, 200, 100)];
+            fullSV.hasVerticalScroller = YES;
+            NSTableView *fullTV = [[NSTableView alloc] initWithFrame:NSMakeRect(0, 0, 200, 100)];
+            NSTableColumn *fc = [[NSTableColumn alloc] initWithIdentifier:@"fc"]; fc.width = 180;
+            [fullTV addTableColumn:fc];
+            Dat *fd = [[Dat alloc] init];
+            fd->items = @[@"R0", @"R1", @"R2", @"R3", @"R4", @"R5", @"R6", @"R7", @"R8", @"R9"];
+            fullTV.dataSource = fd; fullTV.delegate = fd;
+            fullSV.documentView = fullTV;
+            [host addSubview:fullSV];
+            [fullTV reloadData];
+            int hostBefore = host->scrollCalls;
+            TestScrollEvent *preciseDown = make_scroll_event(NSMakePoint(40, 40), 0, -40, YES);
+            [fullTV scrollWheel:preciseDown];
+            CHECK(fullSV->scrollCalls == 1);
+            CHECK(host->scrollCalls == hostBefore);
+            CHECK(fullSV.contentView.bounds.origin.y > 0);
+            CHECK(fullSV.verticalScroller.doubleValue > 0);
+
+            /* 4. Standalone NSClipView (without NSScrollView) scrolls its overflowing document */
+            NSClipView *soloClip = [[NSClipView alloc] initWithFrame:NSMakeRect(0, 0, 100, 100)];
+            NSView *soloDoc = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 100, 300)];
+            soloClip.documentView = soloDoc;
+            [soloClip scrollWheel:make_scroll_event(NSZeroPoint, 0, -30, YES)];
+            CHECK(fabs(soloClip.bounds.origin.y - 30) < 0.5);
+
+            /* 5. Nested NSScrollViews: non-overflowing inner forwards to overflowing outer without recursion */
+            CountingScrollView *outerSV = [[CountingScrollView alloc] initWithFrame:NSMakeRect(0, 0, 220, 120)];
+            outerSV.hasVerticalScroller = YES;
+            NSView *outerDoc = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 220, 400)];
+            outerSV.documentView = outerDoc;
+            CountingScrollView *innerSV = [[CountingScrollView alloc] initWithFrame:NSMakeRect(10, 10, 180, 80)];
+            NSView *innerDoc = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 180, 40)];
+            innerSV.documentView = innerDoc;
+            [outerDoc addSubview:innerSV];
+            [host addSubview:outerSV];
+
+            int hostNestedBefore = host->scrollCalls;
+            [innerDoc scrollWheel:make_scroll_event(NSZeroPoint, 0, -50, YES)];
+            CHECK(innerSV->scrollCalls == 1);
+            CHECK(outerSV->scrollCalls == 1);
+            CHECK(host->scrollCalls == hostNestedBefore);
+            CHECK(fabs(outerSV.contentView.bounds.origin.y - 50) < 0.5);
+            CHECK(innerSV.contentView.bounds.origin.y == 0);
+
+            /* Overflowing inner consumes the scroll without scrolling outer */
+            innerDoc.frame = NSMakeRect(0, 0, 180, 240);
+            CGFloat outerYBefore = outerSV.contentView.bounds.origin.y;
+            [innerDoc scrollWheel:make_scroll_event(NSZeroPoint, 0, -25, YES)];
+            CHECK(innerSV->scrollCalls == 2);
+            CHECK(outerSV->scrollCalls == 1);
+            CHECK(fabs(innerSV.contentView.bounds.origin.y - 25) < 0.5);
+            CHECK(fabs(outerSV.contentView.bounds.origin.y - outerYBefore) < 0.5);
+
+            [innerDoc release];
+            [innerSV release];
+            [outerDoc release];
+            [outerSV release];
+            [soloDoc release];
+            [soloClip release];
+            [fd release];
+            [fc release];
+            [fullTV release];
+            [fullSV release];
+            [smallDoc release];
+            [ec release];
+            [emptyTV release];
+            [emptySV release];
+            [host release];
+            [sw release];
+        }
 
         printf(fails ? "TABLES FAIL\n" : "TABLES OK\n");
     }

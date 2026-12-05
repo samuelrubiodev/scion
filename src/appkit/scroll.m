@@ -4,6 +4,7 @@
 #include <math.h>
 
 @interface NSView (MWNibDecode) - (void)_mwDecodeNib:(NSCoder *)c; @end
+@interface NSClipView (MWScrollingInternal) - (BOOL)_mwScrollWithEvent:(NSEvent *)e; @end
 @interface NSScrollView (MWScrollerStyleDecl)
 @property NSScrollerStyle scrollerStyle;
 @property NSScrollerKnobStyle scrollerKnobStyle;
@@ -65,12 +66,29 @@ static _MWClipObserver *mw_clip_observer(NSClipView *c) {
     NSScrollView *s = (NSScrollView *)self.superview;
     if ([s isKindOfClass:[NSScrollView class]]) [s reflectScrolledClipView:self];
 }
-- (void)scrollWheel:(NSEvent *)e {
+- (BOOL)_mwScrollWithEvent:(NSEvent *)e {
+    if (!e) return NO;
+    NSView *doc = self.documentView;
+    if (!doc) return NO;
     CGFloat dx = e.hasPreciseScrollingDeltas ? e.scrollingDeltaX : e.scrollingDeltaX * 16;
     CGFloat dy = e.hasPreciseScrollingDeltas ? e.scrollingDeltaY : e.scrollingDeltaY * 16;
-    NSRect d = self.documentView.frame, b = self.bounds;
-    if (d.size.height <= b.size.height && d.size.width <= b.size.width) { [super scrollWheel:e]; return; }
+    NSRect d = doc.frame, b = self.bounds;
+    BOOL canV = d.size.height > b.size.height + 0.5;
+    BOOL canH = d.size.width > b.size.width + 0.5;
+    if (!canV && !canH) return NO;
+    if ((fabs(dy) > 0 && !canV) && (fabs(dx) == 0 || !canH)) return NO;
+    if ((fabs(dx) > 0 && !canH) && (fabs(dy) == 0 || !canV)) return NO;
+    if (dx == 0 && dy == 0) return YES;
     [self scrollToPoint:NSMakePoint(b.origin.x - dx, b.origin.y - dy)];
+    return YES;
+}
+- (void)scrollWheel:(NSEvent *)e {
+    NSView *sv = self.superview;
+    if ([sv isKindOfClass:[NSScrollView class]] && ((NSScrollView *)sv).contentView == self) {
+        [super scrollWheel:e];
+        return;
+    }
+    if (![self _mwScrollWithEvent:e]) [super scrollWheel:e];
 }
 - (void)viewFrameChanged:(NSNotification *)n {
     [self scrollToPoint:self.bounds.origin];
@@ -332,7 +350,11 @@ static _MWScrollState *mw_scroll_state(NSScrollView *sv) {
     }
 }
 - (NSRect)documentVisibleRect { return [self.contentView documentVisibleRect]; }
-- (void)scrollWheel:(NSEvent *)e { [self.contentView scrollWheel:e]; }
+- (void)scrollWheel:(NSEvent *)e {
+    NSClipView *c = self.contentView;
+    if (c && [c _mwScrollWithEvent:e]) return;
+    [super scrollWheel:e];
+}
 - (void)flashScrollers { self.verticalScroller.needsDisplay = YES; self.horizontalScroller.needsDisplay = YES; }
 + (NSSize)frameSizeForContentSize:(NSSize)s horizontalScrollerClass:(Class)hc verticalScrollerClass:(Class)vc borderType:(NSBorderType)b controlSize:(NSControlSize)cs scrollerStyle:(NSScrollerStyle)st {
     CGFloat e = b == NSNoBorder ? 0 : 2;
