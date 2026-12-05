@@ -33,7 +33,7 @@ QUIET="-Wno-objc-protocol-method-implementation -Wno-nonnull -Wno-missing-noesca
 OBJC="-fobjc-runtime=macosx-11 -fno-objc-arc -fobjc-exceptions -funwind-tables -fconstant-cfstrings"
 KIT="-isysroot ../sdk/darwin -isystem ../sdk/include $W $QUIET -Wno-objc-property-no-attribute -Wno-objc-protocol-property-synthesis -Wno-protocol"
 FOUNDATION="NSString collections system regex json runloop extra swift calendar url plist coder cf more kvo eventkit xpc constlit"
-APPKIT="app window menu widgets cg cgdraw draw coretext layout nib document table misc statusbar lzfse assets"
+APPKIT="app window menu widgets cg cgdraw draw coretext layout nib document scroll table misc statusbar lzfse assets"
 
 # ---- 1. objects
 for a in x86_64 arm64; do
@@ -90,7 +90,7 @@ for a in x86_64 arm64; do
   # GameController (CoreHaptics aliases onto it): controllers from UI_PAD, haptics -> UI_RUMBLE
   dylib $a $F/GameController.framework/Versions/A/GameController $T/gc_$a.dylib $T/gc_$a.o $T/fnd_$a.dylib $T/objc_$a.dylib $T/ls_$a.dylib
   # AudioToolbox (AudioUnit and CoreAudio alias onto it): sound through UI_AUDIO_*
-  dylib $a $F/AudioToolbox.framework/Versions/A/AudioToolbox $T/at_$a.dylib $T/at_$a.o $T/fnd_$a.dylib $T/ls_$a.dylib
+  dylib $a $F/AudioToolbox.framework/Versions/A/AudioToolbox $T/at_$a.dylib $T/at_$a.o $T/fnd_$a.dylib $T/objc_$a.dylib $T/ls_$a.dylib
 done
 for l in ls:libSystem.B cxx:libc++.1 objc:libobjc.A fnd:Foundation mtl:Metal ak:AppKit gc:GameController at:AudioToolbox; do
   llvm-lipo-18 -create $T/${l%%:*}_x86_64.dylib $T/${l%%:*}_arm64.dylib -output $OUT/lib/${l#*:}.dylib

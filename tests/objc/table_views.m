@@ -1,5 +1,23 @@
 /* table_views.m: view-based NSTableView (cell views from the delegate, row views, group rows, reuse, selection) */
 #import <AppKit/AppKit.h>
+#include <math.h>
+@interface NSScrollView (MWScrollerStyleTest)
+@property NSScrollerStyle scrollerStyle;
+@property NSScrollerKnobStyle scrollerKnobStyle;
++ (NSSize)frameSizeForContentSize:(NSSize)s horizontalScrollerClass:(Class)hc verticalScrollerClass:(Class)vc borderType:(NSBorderType)b controlSize:(NSControlSize)cs scrollerStyle:(NSScrollerStyle)st;
++ (NSSize)contentSizeForFrameSize:(NSSize)s horizontalScrollerClass:(Class)hc verticalScrollerClass:(Class)vc borderType:(NSBorderType)b controlSize:(NSControlSize)cs scrollerStyle:(NSScrollerStyle)st;
+@end
+@interface NSView (MWAccessibilityTest)
+@property(copy) NSString *accessibilityRole;
+@property(assign) id accessibilityTitleUIElement;
+- (BOOL)isAccessibilitySelectorAllowed:(SEL)selector;
+@end
+@interface NSCell (MWAccessibilityTest)
+@property(copy) NSString *accessibilityLabel;
+@property(assign) id accessibilityTitleUIElement;
+@property(getter=isAccessibilityElement) BOOL accessibilityElement;
+- (BOOL)isAccessibilitySelectorAllowed:(SEL)selector;
+@end
 static int fails;
 #define CHECK(c) do { if (!(c)) { printf("FAIL %s (line %d)\n", #c, __LINE__); fails++; } } while (0)
 @interface Row : NSTableRowView @end
@@ -57,6 +75,99 @@ int main(void) {
         CHECK([[[t viewAtColumn:0 row:1 makeIfNecessary:NO] textField].stringValue isEqualToString:@"Two"]);
         __block int n = 0; [t enumerateAvailableRowViewsUsingBlock:^(id rv, NSInteger r) { n++; }];
         CHECK(n == 2 && [t rowViewAtRow:2 makeIfNecessary:NO] == nil);
+
+        /* NSScrollView / NSScroller style, propagation, tiling, knobStyle, and reflection */
+        CHECK([NSScroller preferredScrollerStyle] == NSScrollerStyleLegacy);
+        NSScrollView *psv = [[NSScrollView alloc] initWithFrame:NSMakeRect(0, 0, 200, 170)];
+        CHECK(psv.scrollerStyle == NSScrollerStyleLegacy);
+        CHECK(psv.scrollerKnobStyle == NSScrollerKnobStyleDefault);
+        psv.borderType = NSLineBorder;
+        psv.hasVerticalScroller = YES;
+        psv.hasHorizontalScroller = YES;
+        CHECK(psv.verticalScroller != nil && psv.horizontalScroller != nil);
+        CHECK(psv.verticalScroller.scrollerStyle == NSScrollerStyleLegacy);
+        CHECK(psv.horizontalScroller.scrollerStyle == NSScrollerStyleLegacy);
+        CHECK(psv.verticalScroller.knobStyle == NSScrollerKnobStyleDefault);
+        /* Legacy style reserves 15pt for each scroller inside the 1pt border */
+        CHECK(fabs(psv.contentSize.width - (200 - 2 - 15)) < 0.5);
+        CHECK(fabs(psv.contentSize.height - (170 - 2 - 15)) < 0.5);
+        CHECK(fabs(psv.verticalScroller.frame.size.width - 15) < 0.5);
+        CHECK(fabs(psv.horizontalScroller.frame.size.height - 15) < 0.5);
+
+        /* Switching to overlay propagates to scrollers, expands contentSize, and invalidates display */
+        psv.needsDisplay = NO;
+        psv.verticalScroller.needsDisplay = NO;
+        psv.scrollerStyle = NSScrollerStyleOverlay;
+        CHECK(psv.scrollerStyle == NSScrollerStyleOverlay);
+        CHECK(psv.verticalScroller.scrollerStyle == NSScrollerStyleOverlay);
+        CHECK(psv.horizontalScroller.scrollerStyle == NSScrollerStyleOverlay);
+        CHECK(fabs(psv.contentSize.width - (200 - 2)) < 0.5);
+        CHECK(fabs(psv.contentSize.height - (170 - 2)) < 0.5);
+        CHECK(fabs(psv.verticalScroller.frame.size.width - 11) < 0.5);
+        CHECK(fabs(psv.horizontalScroller.frame.size.height - 11) < 0.5);
+        CHECK(psv.needsDisplay && psv.verticalScroller.needsDisplay);
+
+        /* Re-setting the same style must not trigger redundant invalidation */
+        psv.needsDisplay = NO;
+        psv.verticalScroller.needsDisplay = NO;
+        psv.scrollerStyle = NSScrollerStyleOverlay;
+        CHECK(!psv.needsDisplay && !psv.verticalScroller.needsDisplay);
+
+        /* Knob style propagates and invalidates scrollers */
+        psv.scrollerKnobStyle = NSScrollerKnobStyleDark;
+        CHECK(psv.scrollerKnobStyle == NSScrollerKnobStyleDark);
+        CHECK(psv.verticalScroller.knobStyle == NSScrollerKnobStyleDark);
+        CHECK(psv.horizontalScroller.knobStyle == NSScrollerKnobStyleDark);
+        CHECK(psv.verticalScroller.needsDisplay);
+
+        /* Replacing a scroller propagates existing scroll view styles */
+        NSScroller *customV = [[NSScroller alloc] initWithFrame:NSZeroRect];
+        psv.verticalScroller = customV;
+        CHECK(customV.scrollerStyle == NSScrollerStyleOverlay);
+        CHECK(customV.knobStyle == NSScrollerKnobStyleDark);
+
+        /* Switching back to legacy restores reserved scroller gutters */
+        psv.scrollerStyle = NSScrollerStyleLegacy;
+        CHECK(customV.scrollerStyle == NSScrollerStyleLegacy);
+        CHECK(psv.horizontalScroller.scrollerStyle == NSScrollerStyleLegacy);
+        CHECK(fabs(psv.contentSize.width - (200 - 2 - 15)) < 0.5);
+
+        /* Document scrolling updates knobProportion, usableParts, doubleValue, and autohidesScrollers */
+        NSView *doc = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 100, 600)];
+        psv.documentView = doc;
+        CHECK(psv.verticalScroller.isEnabled && psv.verticalScroller.usableParts == NSAllScrollerParts);
+        CHECK(psv.verticalScroller.knobProportion > 0.2 && psv.verticalScroller.knobProportion < 0.35);
+        CHECK(!psv.horizontalScroller.isEnabled && psv.horizontalScroller.usableParts == NSNoScrollerParts);
+        psv.autohidesScrollers = YES;
+        CHECK(!psv.verticalScroller.isHidden && psv.horizontalScroller.isHidden);
+        [psv.contentView scrollToPoint:NSMakePoint(0, 200)];
+        CHECK(psv.verticalScroller.doubleValue > 0.4 && psv.verticalScroller.doubleValue < 0.55);
+
+        /* Style-aware size helpers */
+        NSSize legF = [NSScrollView frameSizeForContentSize:NSMakeSize(100, 100) horizontalScrollerClass:[NSScroller class] verticalScrollerClass:[NSScroller class] borderType:NSLineBorder controlSize:NSControlSizeRegular scrollerStyle:NSScrollerStyleLegacy];
+        NSSize ovlF = [NSScrollView frameSizeForContentSize:NSMakeSize(100, 100) horizontalScrollerClass:[NSScroller class] verticalScrollerClass:[NSScroller class] borderType:NSLineBorder controlSize:NSControlSizeRegular scrollerStyle:NSScrollerStyleOverlay];
+        CHECK(fabs(legF.width - 117) < 0.5 && fabs(legF.height - 117) < 0.5);
+        CHECK(fabs(ovlF.width - 102) < 0.5 && fabs(ovlF.height - 102) < 0.5);
+
+        /* Accessibility properties on NSView and NSCell used by preference controls */
+        NSView *axView = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 40, 20)];
+        NSCell *axCell = [[NSCell alloc] initTextCell:@"Label"];
+        axView.accessibilityElement = YES;
+        axView.accessibilityRole = NSAccessibilityGroupRole;
+        axView.accessibilityTitleUIElement = axCell;
+        axCell.accessibilityLabel = @"Title";
+        axCell.accessibilityTitleUIElement = axView;
+        axCell.accessibilityElement = NO;
+        CHECK(axView.isAccessibilityElement && [axView.accessibilityRole isEqualToString:NSAccessibilityGroupRole]);
+        CHECK(axView.accessibilityTitleUIElement == axCell);
+        CHECK([axCell.accessibilityLabel isEqualToString:@"Title"] && !axCell.isAccessibilityElement);
+        CHECK([axView isAccessibilitySelectorAllowed:@selector(accessibilityRole)] && [axCell isAccessibilitySelectorAllowed:@selector(accessibilityLabel)]);
+        [axView release];
+        [axCell release];
+        [customV release];
+        [doc release];
+        [psv release];
+
         printf(fails ? "TABLES FAIL\n" : "TABLES OK\n");
     }
     return fails;
