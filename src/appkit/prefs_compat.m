@@ -773,8 +773,54 @@ static NSMutableArray *tb_items(NSToolbar *tb) {
         }
     }
 }
+static Ivar g_winWidIvar, g_winClosedIvar, g_winVisIvar, g_winKeyIvar, g_winMiniIvar, g_winMouseDownIvar;
+static void win_init_ivars(void) {
+    if (!g_winWidIvar) {
+        Class cls = [NSWindow class];
+        g_winWidIvar = class_getInstanceVariable(cls, "_wid");
+        g_winClosedIvar = class_getInstanceVariable(cls, "_closed");
+        g_winVisIvar = class_getInstanceVariable(cls, "_isVisible");
+        g_winKeyIvar = class_getInstanceVariable(cls, "_isKey");
+        g_winMiniIvar = class_getInstanceVariable(cls, "_isMini");
+        g_winMouseDownIvar = class_getInstanceVariable(cls, "_mouseDownView");
+    }
+}
+- (instancetype)_mwCompatInitWithContentRect:(NSRect)r styleMask:(NSWindowStyleMask)s backing:(NSBackingStoreType)b defer:(BOOL)d screen:(NSScreen *)sc {
+    self = [self _mwCompatInitWithContentRect:r styleMask:s backing:b defer:d screen:sc];
+    if (self) {
+        win_init_ivars();
+        uint32_t wid = g_winWidIvar ? *(uint32_t *)((uint8_t *)self + ivar_getOffset(g_winWidIvar)) : 0;
+        UI_DIAG("Window create: wid=%u rect=%.0fx%.0f releasedWhenClosed=%d", wid, r.size.width, r.size.height, (int)self.isReleasedWhenClosed);
+    }
+    return self;
+}
 - (void)_mwCompatShow:(int)how {
+    win_init_ivars();
+    uint32_t *pWid = g_winWidIvar ? (uint32_t *)((uint8_t *)self + ivar_getOffset(g_winWidIvar)) : NULL;
+    BOOL *pClosed = g_winClosedIvar ? (BOOL *)((uint8_t *)self + ivar_getOffset(g_winClosedIvar)) : NULL;
+    BOOL *pKey = g_winKeyIvar ? (BOOL *)((uint8_t *)self + ivar_getOffset(g_winKeyIvar)) : NULL;
+    BOOL *pMini = g_winMiniIvar ? (BOOL *)((uint8_t *)self + ivar_getOffset(g_winMiniIvar)) : NULL;
+    uint32_t wid = pWid ? *pWid : 0;
     BOOL was = self.isVisible;
+    BOOL reused = NO;
+    if (how != 0 && pClosed && *pClosed) {
+        /* Reusable NSWindow reopened after -close: restore active state and re-register in window list */
+        *pClosed = NO;
+        if (pMini) *pMini = NO;
+        if (![g_windows_list() containsObject:self]) [g_windows_list() addObject:self];
+        reused = YES;
+        UI_DIAG("Window reuse(show=%d): wid=%u title=%s", how, wid, self.title ? [self.title UTF8String] : "");
+    }
+    if (how == 0 && pKey && *pKey) {
+        *pKey = NO;
+        [self resignKeyWindow];
+        [self resignMainWindow];
+        mw_tracking_update(self, nil, YES);
+    }
+    if (how == 2 && pMini && *pMini && wid) {
+        ui(UI_WINDOW_SET, wid, UI_W_MINIMIZE, 0, 0, 0);
+        *pMini = NO;
+    }
     NSViewController *vc = self.contentViewController;
     if (how != 0 && !was && vc) [vc _mwNotifyWillAppear];
     else if (how == 0 && was && vc) [vc _mwNotifyWillDisappear];
@@ -783,20 +829,83 @@ static NSMutableArray *tb_items(NSToolbar *tb) {
         if (vc) [vc _mwNotifyDidAppear];
         if ([self _mwToolbarHeight] > 0) [self _mwSyncToolbarHost];
         [[self _mwRootView] layoutSubtreeIfNeeded];
+        [[self _mwRootView] setNeedsDisplay:YES];
         [self _mwSetNeedsRender];
-        NSRect c = [self contentRectForFrameRect:self.frame];
-        UI_DIAG("Window show(%d): title=%s content=%.0fx%.0f tbh=%.0f",
-                how, self.title ? [self.title UTF8String] : "", c.size.width, c.size.height, [self _mwToolbarHeight]);
     } else if (how == 0 && was && vc) {
         [vc _mwNotifyDidDisappear];
     }
+    NSRect c = [self contentRectForFrameRect:self.frame];
+    UI_DIAG("Window show(%d): wid=%u reused=%d visible=%d->%d key=%d content=%.0fx%.0f tbh=%.0f title=%s",
+            how, wid, (int)reused, (int)was, (int)self.isVisible, (int)self.isKeyWindow,
+            c.size.width, c.size.height, [self _mwToolbarHeight], self.title ? [self.title UTF8String] : "");
+}
+- (void)_mwCompatPerformClose:(id)sender {
+    win_init_ivars();
+    uint32_t wid = g_winWidIvar ? *(uint32_t *)((uint8_t *)self + ivar_getOffset(g_winWidIvar)) : 0;
+    UI_DIAG("Window performClose: wid=%u visible=%d title=%s", wid, (int)self.isVisible, self.title ? [self.title UTF8String] : "");
+    [self _mwCompatPerformClose:sender];
 }
 - (void)_mwCompatClose {
+    win_init_ivars();
+    uint32_t *pWid = g_winWidIvar ? (uint32_t *)((uint8_t *)self + ivar_getOffset(g_winWidIvar)) : NULL;
+    BOOL *pClosed = g_winClosedIvar ? (BOOL *)((uint8_t *)self + ivar_getOffset(g_winClosedIvar)) : NULL;
+    BOOL *pVis = g_winVisIvar ? (BOOL *)((uint8_t *)self + ivar_getOffset(g_winVisIvar)) : NULL;
+    BOOL *pKey = g_winKeyIvar ? (BOOL *)((uint8_t *)self + ivar_getOffset(g_winKeyIvar)) : NULL;
+    BOOL *pMini = g_winMiniIvar ? (BOOL *)((uint8_t *)self + ivar_getOffset(g_winMiniIvar)) : NULL;
+    NSView **pMouseDown = g_winMouseDownIvar ? (NSView **)((uint8_t *)self + ivar_getOffset(g_winMouseDownIvar)) : NULL;
+    uint32_t wid = pWid ? *pWid : 0;
+    if (pClosed && *pClosed) {
+        UI_DIAG("Window close(noop, already closed): wid=%u", wid);
+        return;
+    }
+    [self retain];
     if (self.isVisible && self.contentViewController) {
         [self.contentViewController _mwNotifyWillDisappear];
         [self.contentViewController _mwNotifyDidDisappear];
     }
-    [self _mwCompatClose];
+    [[NSNotificationCenter defaultCenter] postNotificationName:NSWindowWillCloseNotification object:self];
+    if (pMouseDown && *pMouseDown) { [*pMouseDown release]; *pMouseDown = nil; }
+    if (pKey && *pKey) {
+        *pKey = NO;
+        [self resignKeyWindow];
+        [self resignMainWindow];
+        mw_tracking_update(self, nil, YES);
+    }
+    if (pClosed) *pClosed = YES;
+    if (pVis) *pVis = NO;
+    if (pMini) *pMini = NO;
+    /* Hide the native host window instead of destroying it so reusable windows can be shown again;
+     * real native destruction (UI_W_CLOSE) happens in -dealloc. */
+    if (wid) ui(UI_WINDOW_SET, wid, UI_W_SHOW, 0, 0, 0);
+    [g_windows_list() removeObjectIdenticalTo:self];
+    BOOL didRel = [objc_getAssociatedObject(self, "mw_did_rel_close") boolValue];
+    BOOL willAutoRel = self.isReleasedWhenClosed && !didRel;
+    if (willAutoRel) {
+        objc_setAssociatedObject(self, "mw_did_rel_close", @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        [self autorelease];
+    }
+    UI_DIAG("Window close: wid=%u releasedWhenClosed=%d autoreleased=%d title=%s",
+            wid, (int)self.isReleasedWhenClosed, (int)willAutoRel, self.title ? [self.title UTF8String] : "");
+    [self release];
+    BOOL any = NO;
+    for (NSWindow *w in g_windows_list()) if (w.isVisible) { any = YES; break; }
+    id d = [NSApp delegate];
+    if (!any && [d respondsToSelector:@selector(applicationShouldTerminateAfterLastWindowClosed:)] && [d applicationShouldTerminateAfterLastWindowClosed:NSApp])
+        [NSApp performSelector:@selector(terminate:) withObject:nil afterDelay:0];
+}
+- (void)_mwCompatWindowDealloc {
+    win_init_ivars();
+    uint32_t *pWid = g_winWidIvar ? (uint32_t *)((uint8_t *)self + ivar_getOffset(g_winWidIvar)) : NULL;
+    BOOL *pClosed = g_winClosedIvar ? (BOOL *)((uint8_t *)self + ivar_getOffset(g_winClosedIvar)) : NULL;
+    uint32_t wid = pWid ? *pWid : 0;
+    UI_DIAG("Window dealloc: wid=%u closed=%d", wid, pClosed ? (int)*pClosed : 0);
+    [self.contentView _mwDetachLayers];
+    if (pWid && *pWid) {
+        ui(UI_WINDOW_SET, *pWid, UI_W_CLOSE, 0, 0, 0);
+        *pWid = 0;
+    }
+    [g_windows_list() removeObjectIdenticalTo:self];
+    [self _mwCompatWindowDealloc];
 }
 static void mw_adjust_event_for_toolbar(NSEvent *e, CGFloat tbh) {
     if (!e || tbh <= 0 || objc_getAssociatedObject(e, "mw_tb_adj")) return;
@@ -1014,8 +1123,11 @@ static void mw_binding_apply_override(id self, SEL _cmd) {
     mw_swizzle([NSWindow class], @selector(setContentView:), @selector(_mwCompatSetContentView:));
     mw_swizzle([NSWindow class], @selector(setToolbar:), @selector(_mwCompatSetToolbar:));
     mw_swizzle([NSWindow class], @selector(setContentViewController:), @selector(_mwCompatSetContentViewController:));
+    mw_swizzle([NSWindow class], @selector(initWithContentRect:styleMask:backing:defer:screen:), @selector(_mwCompatInitWithContentRect:styleMask:backing:defer:screen:));
     mw_swizzle([NSWindow class], @selector(_mwShow:), @selector(_mwCompatShow:));
+    mw_swizzle([NSWindow class], @selector(performClose:), @selector(_mwCompatPerformClose:));
     mw_swizzle([NSWindow class], @selector(close), @selector(_mwCompatClose));
+    mw_swizzle([NSWindow class], @selector(dealloc), @selector(_mwCompatWindowDealloc));
     mw_swizzle([NSWindow class], @selector(sendEvent:), @selector(_mwCompatSendEvent:));
 
     /* _MWBinding */

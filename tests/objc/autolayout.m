@@ -1,6 +1,7 @@
 /* autolayout.m: visual format language, a window that takes the size its content needs, guides of the safe area,
    constraints that leave with a removed view, fittingSize, NSViewController lifecycle, NSToolbar host layout,
-   NSTextField.bezelStyle, NSButton layouts, NSGridView column/row moves, and bidirectional Cocoa bindings. */
+   NSTextField.bezelStyle, NSButton layouts, NSGridView column/row moves, bidirectional Cocoa bindings, and
+   reusable NSWindow/NSWindowController close/reopen lifecycle. */
 #import <AppKit/AppKit.h>
 #import <objc/message.h>
 @interface NSViewController (TestDecl) - (void)setChildViewControllers:(NSArray *)c; @end
@@ -114,6 +115,25 @@ static int fails;
 @interface TestTextField : NSTextField @end
 @implementation TestTextField
 + (Class)cellClass { return [NSTextFieldCell class]; }
+@end
+
+static int g_trackedDeallocs = 0;
+@interface TrackedWindow : NSWindow @end
+@implementation TrackedWindow
+- (void)dealloc { g_trackedDeallocs++; }
+@end
+
+@interface TestWinDelegate : NSObject <NSWindowDelegate> {
+@public
+    BOOL allowClose;
+    int shouldCloseCalls, willCloseCalls, actionClicks;
+}
+- (void)onButtonClick:(id)sender;
+@end
+@implementation TestWinDelegate
+- (BOOL)windowShouldClose:(NSWindow *)sender { shouldCloseCalls++; return allowClose; }
+- (void)windowWillClose:(NSNotification *)n { willCloseCalls++; }
+- (void)onButtonClick:(id)sender { actionClicks++; }
 @end
 
 int main(void) {
@@ -246,6 +266,142 @@ int main(void) {
         CHECK([btf.placeholderString isEqualToString:@"MMM d"]);
         [btf insertText:@"EEE"];
         CHECK([m.text isEqualToString:@"EEE"]);
+
+        /* 7. Window lifecycle: reuse after close, hide/show, NSWindowController, releasedWhenClosed, stress & actions */
+        {
+            /* 7a. Create, show, hide (orderOut), re-show, close, reuse (releasedWhenClosed = NO) */
+            TestWinDelegate *del = [[TestWinDelegate alloc] init];
+            del->allowClose = NO;
+            NSWindow *rw = [[NSWindow alloc] initWithContentRect:NSMakeRect(10, 10, 260, 160)
+                styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable backing:NSBackingStoreBuffered defer:NO];
+            rw.releasedWhenClosed = NO;
+            rw.delegate = del;
+            rw.title = @"Reusable";
+            NSInteger rwNum = rw.windowNumber;
+            CHECK(rw.isVisible == NO);
+            [rw makeKeyAndOrderFront:nil];
+            CHECK(rw.isVisible == YES);
+            CHECK([[NSApp windows] containsObject:rw]);
+
+            /* Hide with orderOut: must NOT trigger willClose and must keep window in NSApp.windows */
+            [rw orderOut:nil];
+            CHECK(rw.isVisible == NO);
+            CHECK(del->willCloseCalls == 0);
+            CHECK([[NSApp windows] containsObject:rw]);
+            [rw orderFront:nil];
+            CHECK(rw.isVisible == YES);
+
+            /* performClose: blocked by delegate windowShouldClose: returning NO */
+            [rw performClose:nil];
+            CHECK(del->shouldCloseCalls == 1);
+            CHECK(del->willCloseCalls == 0);
+            CHECK(rw.isVisible == YES);
+
+            /* performClose: allowed -> closes and hides without destroying native window */
+            del->allowClose = YES;
+            [rw performClose:nil];
+            CHECK(del->shouldCloseCalls == 2);
+            CHECK(del->willCloseCalls == 1);
+            CHECK(rw.isVisible == NO);
+            /* Duplicate close on already-closed window is a no-op */
+            [rw close];
+            CHECK(del->willCloseCalls == 1);
+
+            /* Mutate title while closed and reopen */
+            rw.title = @"Reopened";
+            [rw makeKeyAndOrderFront:nil];
+            CHECK(rw.isVisible == YES);
+            CHECK(rw.windowNumber == rwNum);
+            CHECK([rw.title isEqualToString:@"Reopened"]);
+            CHECK([[NSApp windows] containsObject:rw]);
+
+            /* Actions inside reusable window + second window keep working across close/reopen */
+            NSButton *btn1 = [NSButton buttonWithTitle:@"Act1" target:del action:@selector(onButtonClick:)];
+            [rw.contentView addSubview:btn1];
+            [btn1 performClick:nil];
+            CHECK(del->actionClicks == 1);
+
+            NSWindow *otherW = [[NSWindow alloc] initWithContentRect:NSMakeRect(40, 40, 200, 120)
+                styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable backing:NSBackingStoreBuffered defer:NO];
+            otherW.releasedWhenClosed = NO;
+            NSButton *btn2 = [NSButton buttonWithTitle:@"Act2" target:del action:@selector(onButtonClick:)];
+            [otherW.contentView addSubview:btn2];
+            [otherW makeKeyAndOrderFront:nil];
+            [rw close];
+            CHECK(rw.isVisible == NO);
+            CHECK(otherW.isVisible == YES);
+            [btn2 performClick:nil];
+            CHECK(del->actionClicks == 2);
+            [rw makeKeyAndOrderFront:nil];
+            CHECK(rw.isVisible == YES);
+            [btn1 performClick:nil];
+            CHECK(del->actionClicks == 3);
+            [rw close];
+            [otherW close];
+
+            /* 7b. NSWindowController repeated showWindow:/close/performClose: with VC lifecycle & toolbar */
+            TestPrefsVC *pvc2 = [[TestPrefsVC alloc] init];
+            TestTabVC *pt0 = [[TestTabVC alloc] initWithTitle:@"General" w:220 h:140];
+            TestTabVC *pt1 = [[TestTabVC alloc] initWithTitle:@"Appearance" w:220 h:180];
+            [pvc2 setChildViewControllers:@[pt0, pt1]];
+            NSPanel *panel = [[NSPanel alloc] initWithContentRect:NSZeroRect
+                styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable backing:NSBackingStoreBuffered defer:NO];
+            NSWindowController *wc = [[NSWindowController alloc] initWithWindow:panel];
+            wc.contentViewController = pvc2;
+            CHECK(panel.isReleasedWhenClosed == NO);
+            TestWinDelegate *wcDel = [[TestWinDelegate alloc] init];
+            wcDel->allowClose = YES;
+            panel.delegate = wcDel;
+
+            for (int cycle = 0; cycle < 50; cycle++) {
+                [wc showWindow:nil];
+                CHECK(panel.isVisible == YES);
+                CHECK(panel.toolbar != nil);
+                CHECK([[panel.toolbar performSelector:@selector(items)] count] == 2);
+                NSUInteger occurrences = 0;
+                for (NSWindow *win in [NSApp windows]) if (win == panel) occurrences++;
+                CHECK(occurrences == 1);
+                if (cycle % 2 == 0) [panel performClose:nil];
+                else [wc close];
+                CHECK(panel.isVisible == NO);
+            }
+            CHECK(wcDel->willCloseCalls == 50);
+            CHECK(pvc2->didAppearCount == 50);
+            CHECK(pt0->didAppearCount == 50 && pt0->didDisappearCount == 50);
+
+            /* 7c. releasedWhenClosed = YES vs NO deallocation & stress cycles */
+            int baseDeallocs = g_trackedDeallocs;
+            for (int i = 0; i < 30; i++) {
+                @autoreleasepool {
+                    TrackedWindow *ephemeral = [[TrackedWindow alloc] initWithContentRect:NSMakeRect(0, 0, 120, 80)
+                        styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable backing:NSBackingStoreBuffered defer:NO];
+                    CHECK(ephemeral.isReleasedWhenClosed == YES);
+                    [ephemeral makeKeyAndOrderFront:nil];
+                    CHECK(ephemeral.isVisible == YES);
+                    /* Transfer creation ownership to close (standard AppKit MRC semantics for releasedWhenClosed=YES) */
+                    void *raw = (__bridge_retained void *)ephemeral;
+                    [(__bridge TrackedWindow *)raw close];
+                    [(__bridge TrackedWindow *)raw close]; /* second close must not over-release */
+                }
+            }
+            CHECK(g_trackedDeallocs == baseDeallocs + 30);
+
+            int beforeReusable = g_trackedDeallocs;
+            TrackedWindow *kept = nil;
+            @autoreleasepool {
+                kept = [[TrackedWindow alloc] initWithContentRect:NSMakeRect(0, 0, 120, 80)
+                    styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable backing:NSBackingStoreBuffered defer:NO];
+                kept.releasedWhenClosed = NO;
+                [kept makeKeyAndOrderFront:nil];
+                [kept close];
+            }
+            CHECK(g_trackedDeallocs == beforeReusable); /* still alive because releasedWhenClosed == NO */
+            [kept makeKeyAndOrderFront:nil];
+            CHECK(kept.isVisible == YES);
+            [kept close];
+            @autoreleasepool { kept = nil; }
+            CHECK(g_trackedDeallocs == beforeReusable + 1); /* freed when last owner releases it */
+        }
 
         printf(fails ? "AUTOLAYOUT FAIL\n" : "AUTOLAYOUT OK\n");
     }
