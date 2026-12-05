@@ -121,6 +121,72 @@ static unsigned long region_luma_sum(NSBitmapImageRep *rep, NSRect r) {
     return sum;
 }
 
+
+@interface DrawCountingView : NSView
+@property NSInteger draws;
+@property BOOL dirtyDuringDraw;
+@end
+@implementation DrawCountingView
+- (void)drawRect:(NSRect)r {
+    _draws++;
+    if (_dirtyDuringDraw) self.needsDisplay = YES;
+}
+@end
+
+@interface TestToolbarDelegate : NSObject <NSToolbarDelegate>
+@end
+@implementation TestToolbarDelegate
+- (NSArray<NSToolbarItemIdentifier> *)toolbarDefaultItemIdentifiers:(NSToolbar *)toolbar {
+    return @[@"General", @"Appearance"];
+}
+- (NSArray<NSToolbarItemIdentifier> *)toolbarAllowedItemIdentifiers:(NSToolbar *)toolbar {
+    return @[@"General", @"Appearance"];
+}
+- (NSArray<NSToolbarItemIdentifier> *)toolbarSelectableItemIdentifiers:(NSToolbar *)toolbar {
+    return @[@"General", @"Appearance"];
+}
+- (NSToolbarItem *)toolbar:(NSToolbar *)toolbar itemForItemIdentifier:(NSToolbarItemIdentifier)ident willBeInsertedIntoToolbar:(BOOL)flag {
+    NSToolbarItem *it = [[NSToolbarItem alloc] initWithItemIdentifier:ident];
+    it.label = ident;
+    return it;
+}
+@end
+
+static NSString *const kTestSizeChangedNotif = @"ScionTestSizeChangedNotif";
+
+@interface SizerSim : NSObject
+@property (nonatomic) NSInteger sizePreference;
+@property (nonatomic) NSInteger changes;
+@end
+@implementation SizerSim
+- (void)setSizePreference:(NSInteger)v {
+    _sizePreference = v;
+    _changes++;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [[NSNotificationCenter defaultCenter] postNotificationName:kTestSizeChangedNotif object:self];
+    });
+}
+@end
+
+@interface SizeableBoxView : NSView
+@property (nonatomic) NSInteger sizePref;
+@property (nonatomic) NSInteger notifications;
+@end
+@implementation SizeableBoxView
+- (NSSize)intrinsicContentSize {
+    if (_sizePref == 2) return NSMakeSize(240, 160);
+    if (_sizePref == 1) return NSMakeSize(200, 130);
+    return NSMakeSize(160, 100);
+}
+- (void)sizeChanged:(NSNotification *)n {
+    SizerSim *sim = (SizerSim *)n.object;
+    _sizePref = sim.sizePreference;
+    _notifications++;
+    [self invalidateIntrinsicContentSize];
+    self.needsDisplay = YES;
+}
+@end
+
 int main(void) {
     @autoreleasepool {
         [NSApplication sharedApplication];
@@ -372,6 +438,137 @@ int main(void) {
 
             [sizePicker unbind:@"selectedIndex"];
             [obs unbind:@"sizePref"];
+        }
+
+        /* 6. Idle redraw & in-render invalidation prevention on NSToolbar window (Phase 3.1) */
+        printf("step: toolbar idle redraw and in-render invalidation\n");
+        {
+            NSWindow *tbWin = [[NSWindow alloc] initWithContentRect:NSMakeRect(160, 160, 360, 220)
+                                                          styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable
+                                                            backing:NSBackingStoreBuffered defer:NO];
+            tbWin.releasedWhenClosed = NO;
+            TestToolbarDelegate *tbd = [TestToolbarDelegate new];
+            NSToolbar *tb = [[NSToolbar alloc] initWithIdentifier:@"TestPrefsToolbar"];
+            tb.delegate = tbd;
+            tbWin.toolbar = tb;
+
+            DrawCountingView *dcv = [[DrawCountingView alloc] initWithFrame:NSMakeRect(0, 0, 360, 220)];
+            dcv.dirtyDuringDraw = YES;
+            [tbWin.contentView addSubview:dcv];
+            [tbWin makeKeyAndOrderFront:nil];
+            [tbWin display];
+            NSInteger drawsAfterFirst = dcv.draws;
+            CHECK(drawsAfterFirst >= 1 && !tbWin.viewsNeedDisplay,
+                  "in-render needsDisplay is suppressed and window is clean after display (draws=%ld, dirty=%d)",
+                  (long)drawsAfterFirst, (int)tbWin.viewsNeedDisplay);
+
+            dcv.dirtyDuringDraw = NO;
+            for (int k = 0; k < 5; k++) {
+                [tbWin layoutIfNeeded];
+                [tbWin displayIfNeeded];
+            }
+            CHECK(dcv.draws == drawsAfterFirst && !tbWin.viewsNeedDisplay,
+                  "idle toolbar window performs 0 extra redraws across 5 layout/displayIfNeeded passes (draws=%ld->%ld)",
+                  (long)drawsAfterFirst, (long)dcv.draws);
+
+            /* 7. Template drawingHandler rasterization cache */
+            printf("step: template drawingHandler cache\n");
+            NSMutableArray<NSNumber *> *dhCounts = [NSMutableArray arrayWithObjects:@0, @0, @0, nil];
+            CGFloat fh = ceil([NSFont systemFontOfSize:16].capHeight) + 2;
+            CGFloat sizes[3] = {11, 13, 16};
+            NSMutableArray<NSImage *> *cachedImgs = [NSMutableArray array];
+            for (NSInteger i = 0; i < 3; i++) {
+                NSDictionary *attrs = @{NSFontAttributeName: [NSFont systemFontOfSize:sizes[i]]};
+                NSSize ts = [@"Aa" sizeWithAttributes:attrs];
+                NSImage *img = [NSImage imageWithSize:NSMakeSize(ceil(ts.width), fh) flipped:NO drawingHandler:^BOOL(NSRect dstRect) {
+                    dhCounts[(NSUInteger)i] = @([dhCounts[(NSUInteger)i] integerValue] + 1);
+                    [@"Aa" drawAtPoint:NSMakePoint(0, 1 + [attrs[NSFontAttributeName] descender]) withAttributes:attrs];
+                    return YES;
+                }];
+                img.template = YES;
+                [cachedImgs addObject:img];
+            }
+            NSSegmentedControl *tbSizePicker = [NSSegmentedControl segmentedControlWithImages:cachedImgs
+                                                                                 trackingMode:NSSegmentSwitchTrackingSelectOne
+                                                                                       target:nil action:nil];
+            for (NSInteger i = 0; i < 3; i++) [tbSizePicker setWidth:32 forSegment:i];
+            tbSizePicker.frame = NSMakeRect(220, 160, 98, 24);
+            [tbWin.contentView addSubview:tbSizePicker];
+
+            for (int r = 0; r < 8; r++) {
+                NSBitmapImageRep *rep = [tbSizePicker bitmapImageRepForCachingDisplayInRect:tbSizePicker.bounds];
+                [tbSizePicker cacheDisplayInRect:tbSizePicker.bounds toBitmapImageRep:rep];
+            }
+            CHECK([dhCounts[0] integerValue] == 1 && [dhCounts[1] integerValue] == 1 && [dhCounts[2] integerValue] == 1,
+                  "template drawingHandler rasterizes once and hits cache across 8 draws (%ld,%ld,%ld)",
+                  (long)[dhCounts[0] integerValue], (long)[dhCounts[1] integerValue], (long)[dhCounts[2] integerValue]);
+
+            /* 8. Full 10-step toolbar segmented click -> NSUserDefaultsController -> KVO -> Sizer -> non-resizable Auto Layout resize */
+            printf("step: full toolbar segmented binding and non-resizable window resize\n");
+            NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+            NSString *key31 = @"ScionTestSizePref31";
+            [ud setInteger:0 forKey:key31];
+
+            SizerSim *sizer = [SizerSim new];
+            [sizer bind:@"sizePreference" toObject:[NSUserDefaultsController sharedUserDefaultsController]
+                   withKeyPath:[@"values." stringByAppendingString:key31]
+                   options:@{NSContinuouslyUpdatesValueBindingOption: @YES}];
+            [tbSizePicker bind:@"selectedIndex" toObject:[NSUserDefaultsController sharedUserDefaultsController]
+                          withKeyPath:[@"values." stringByAppendingString:key31]
+                          options:@{NSContinuouslyUpdatesValueBindingOption: @YES}];
+            CHECK(tbSizePicker.selectedSegment == 0 && sizer.sizePreference == 0 && sizer.changes == 1,
+                  "initial binding sets segment=0 and sizer=0 once (changes=%ld)", (long)sizer.changes);
+
+            NSWindow *calWin = [[NSWindow alloc] initWithContentRect:NSMakeRect(40, 40, 160, 100)
+                                                           styleMask:NSWindowStyleMaskTitled
+                                                             backing:NSBackingStoreBuffered defer:NO];
+            calWin.releasedWhenClosed = NO;
+            SizeableBoxView *box = [[SizeableBoxView alloc] initWithFrame:NSZeroRect];
+            box.translatesAutoresizingMaskIntoConstraints = NO;
+            [calWin.contentView addSubview:box];
+            [NSLayoutConstraint activateConstraints:@[
+                [box.leadingAnchor constraintEqualToAnchor:calWin.contentView.leadingAnchor],
+                [box.trailingAnchor constraintEqualToAnchor:calWin.contentView.trailingAnchor],
+                [box.topAnchor constraintEqualToAnchor:calWin.contentView.topAnchor],
+                [box.bottomAnchor constraintEqualToAnchor:calWin.contentView.bottomAnchor],
+            ]];
+            [[NSNotificationCenter defaultCenter] addObserver:box selector:@selector(sizeChanged:) name:kTestSizeChangedNotif object:sizer];
+            [calWin makeKeyAndOrderFront:nil];
+            [calWin layoutIfNeeded];
+
+            /* Click segment 2 (Large) in toolbar window (host coordinates before +52 toolbar adjustment) */
+            NSPoint seg2Pt = NSMakePoint(220 + 1 + 64 + 16, 172 - 52);
+            click_in(tbWin, seg2Pt);
+            [[NSRunLoop mainRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
+            [calWin layoutIfNeeded];
+            CGFloat wLarge = [calWin contentRectForFrameRect:calWin.frame].size.width;
+            CHECK(tbSizePicker.selectedSegment == 2 && [ud integerForKey:key31] == 2 &&
+                  sizer.sizePreference == 2 && sizer.changes == 2,
+                  "clicking segment 2 updates defaults and notifies Sizer exactly once (seg=%ld ud=%ld sizer=%ld changes=%ld)",
+                  (long)tbSizePicker.selectedSegment, (long)[ud integerForKey:key31],
+                  (long)sizer.sizePreference, (long)sizer.changes);
+            CHECK(box.sizePref == 2 && wLarge >= 235.0,
+                  "non-resizable Auto Layout window grows on Large size (box=%ld w=%.1f)", (long)box.sizePref, wLarge);
+
+            /* Click segment 0 (Small) in toolbar window -> window must shrink back */
+            NSPoint seg0Pt = NSMakePoint(220 + 1 + 16, 172 - 52);
+            click_in(tbWin, seg0Pt);
+            [[NSRunLoop mainRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
+            [calWin layoutIfNeeded];
+            CGFloat wSmall = [calWin contentRectForFrameRect:calWin.frame].size.width;
+            CHECK(tbSizePicker.selectedSegment == 0 && [ud integerForKey:key31] == 0 &&
+                  sizer.sizePreference == 0 && sizer.changes == 3,
+                  "clicking segment 0 updates defaults and notifies Sizer once (seg=%ld ud=%ld sizer=%ld changes=%ld)",
+                  (long)tbSizePicker.selectedSegment, (long)[ud integerForKey:key31],
+                  (long)sizer.sizePreference, (long)sizer.changes);
+            CHECK(box.sizePref == 0 && wSmall <= 165.0,
+                  "non-resizable Auto Layout window shrinks back on Small size (box=%ld w=%.1f)", (long)box.sizePref, wSmall);
+
+            [[NSNotificationCenter defaultCenter] removeObserver:box];
+            [tbSizePicker unbind:@"selectedIndex"];
+            [sizer unbind:@"sizePreference"];
+            [calWin close];
+            [tbWin close];
         }
 
         [win close];
