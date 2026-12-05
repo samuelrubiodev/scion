@@ -3,6 +3,10 @@
    NSTextField.bezelStyle, NSButton layouts, NSGridView column/row moves, and bidirectional Cocoa bindings. */
 #import <AppKit/AppKit.h>
 #import <objc/message.h>
+@interface NSViewController (TestDecl) - (void)setChildViewControllers:(NSArray *)c; @end
+@interface NSObject (TestToolbarDecl) - (instancetype)initWithItemIdentifier:(NSString *)i; - (instancetype)initWithIdentifier:(NSString *)i; @end
+@interface NSGridView (TestMoveDecl) - (void)moveColumnAtIndex:(NSInteger)a toIndex:(NSInteger)b; @end
+@interface NSTextField (TestBezelDecl) - (NSUInteger)bezelStyle; - (void)setBezelStyle:(NSUInteger)s; @end
 static int fails;
 #define CHECK(c) do { if (!(c)) { printf("FAIL %s (line %d)\n", #c, __LINE__); fails++; } } while (0)
 @interface Grid : NSView @end @implementation Grid - (NSSize)intrinsicContentSize { return NSMakeSize(173, 150); } @end
@@ -145,10 +149,10 @@ int main(void) {
         TestTextField *tf = [[TestTextField alloc] initWithFrame:NSMakeRect(0, 0, 120, 22)];
         CHECK([tf respondsToSelector:@selector(bezelStyle)]);
         CHECK([tf respondsToSelector:@selector(setBezelStyle:)]);
-        CHECK([(id)tf bezelStyle] == 0);
+        CHECK([tf bezelStyle] == 0);
         NSSize sqSize = [tf intrinsicContentSize];
-        [(id)tf setBezelStyle:1]; /* NSTextFieldRoundedBezel */
-        CHECK([(id)tf bezelStyle] == 1);
+        [tf setBezelStyle:1]; /* NSTextFieldRoundedBezel */
+        CHECK([tf bezelStyle] == 1);
         CHECK([tf.cell isKindOfClass:[NSTextFieldCell class]]);
         CHECK([(NSTextFieldCell *)tf.cell bezelStyle] == 1);
         NSSize rdSize = [tf intrinsicContentSize];
@@ -175,8 +179,8 @@ int main(void) {
         NSButton *c1 = [NSButton checkboxWithTitle:@"Mo" target:nil action:NULL];
         NSButton *c2 = [NSButton checkboxWithTitle:@"Tu" target:nil action:NULL];
         NSGridView *gv = [NSGridView gridViewWithViews:@[@[c0, c1, c2]]];
-        CHECK([(id)gv respondsToSelector:@selector(moveColumnAtIndex:toIndex:)]);
-        [(id)gv moveColumnAtIndex:0 toIndex:2];
+        CHECK([gv respondsToSelector:@selector(moveColumnAtIndex:toIndex:)]);
+        [gv moveColumnAtIndex:0 toIndex:2];
         CHECK([[gv cellAtColumnIndex:0 rowIndex:0] contentView] == c1);
         CHECK([[gv cellAtColumnIndex:1 rowIndex:0] contentView] == c2);
         CHECK([[gv cellAtColumnIndex:2 rowIndex:0] contentView] == c0);
