@@ -172,9 +172,12 @@ typedef NS_ENUM(NSUInteger, NSTickMarkPosition) {
 @end
 @interface NSMenuItem (MWImageVisibility)
 @property NSInteger preferredImageVisibility;
+- (BOOL)_mwIsSectionHeader;
 @end
 @interface NSMenu (MWInternal)
 - (void)_mwChanged;
+- (void)_mwSetPopUpButton:(NSPopUpButton *)b;
+- (NSPopUpButton *)_mwPopUpButton;
 @end
 @interface CALayer (MWHost)
 - (void)_mwSetHostWindow:(uint64_t)hwnd;

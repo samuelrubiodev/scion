@@ -13,11 +13,11 @@ static NSMutableArray *g_flat;   /* items sent to the host; id = index + 1 */
 void mw_menu_mark_dirty(void) { g_dirty = YES; }
 
 /* ======================================================================= NSMenuItem */
-@interface NSMenuItem () { @public NSMenu *_owner; BOOL _sep; NSInteger _preferredImageVisibility; } @end
+@interface NSMenuItem () { @public NSMenu *_owner; BOOL _sep, _sectionHeader; NSInteger _preferredImageVisibility; } @end
 @interface NSMenu () - (void)_mwSetSuper:(NSMenu *)m; @end
 @implementation NSMenuItem
 + (NSMenuItem *)separatorItem { NSMenuItem *i = [[[self alloc] initWithTitle:@"" action:NULL keyEquivalent:@""] autorelease]; i->_sep = YES; i.enabled = NO; return i; }
-+ (NSMenuItem *)sectionHeaderWithTitle:(NSString *)t { NSMenuItem *i = [[[self alloc] initWithTitle:t action:NULL keyEquivalent:@""] autorelease]; i.enabled = NO; return i; }
++ (NSMenuItem *)sectionHeaderWithTitle:(NSString *)t { NSMenuItem *i = [[[self alloc] initWithTitle:t action:NULL keyEquivalent:@""] autorelease]; i->_sectionHeader = YES; i.enabled = NO; return i; }
 - (instancetype)init { return [self initWithTitle:@"" action:NULL keyEquivalent:@""]; }
 - (instancetype)initWithTitle:(NSString *)t action:(SEL)a keyEquivalent:(NSString *)k {
     if ((self = [super init])) {
@@ -34,7 +34,7 @@ void mw_menu_mark_dirty(void) { g_dirty = YES; }
 - (id)copyWithZone:(NSZone *)z {
     NSMenuItem *c = [[NSMenuItem alloc] initWithTitle:_title action:_action keyEquivalent:_keyEquivalent];
     c.target = _target; c.tag = _tag; c.state = _state; c.enabled = _enabled; c.keyEquivalentModifierMask = _keyEquivalentModifierMask;
-    c.representedObject = _representedObject; c->_sep = _sep; c->_preferredImageVisibility = _preferredImageVisibility;
+    c.representedObject = _representedObject; c->_sep = _sep; c->_sectionHeader = _sectionHeader; c->_preferredImageVisibility = _preferredImageVisibility;
     return c;
 }
 - (void)_changed { [_owner _mwChanged]; }
@@ -53,6 +53,7 @@ void mw_menu_mark_dirty(void) { g_dirty = YES; }
     [self _changed];
 }
 - (BOOL)isSeparatorItem { return _sep; }
+- (BOOL)_mwIsSectionHeader { return _sectionHeader; }
 - (BOOL)hasSubmenu { return _submenu != nil; }
 - (BOOL)isHighlighted { return NO; }
 - (BOOL)isHiddenOrHasHiddenAncestor { return _hidden; }
@@ -64,7 +65,7 @@ void mw_menu_mark_dirty(void) { g_dirty = YES; }
 @end
 
 /* ======================================================================= NSMenu */
-@interface NSMenu () { NSMutableArray *_items; NSMenu *_sup; } @end
+@interface NSMenu () { NSMutableArray *_items; NSMenu *_sup; NSPopUpButton *_popup; } @end
 @implementation NSMenu
 + (void)setMenuBarVisible:(BOOL)f { }
 + (BOOL)menuBarVisible { return YES; }
@@ -86,6 +87,8 @@ void mw_menu_mark_dirty(void) { g_dirty = YES; }
 }
 - (void)_mwSetSuper:(NSMenu *)m { _sup = m; }
 - (NSMenu *)supermenu { return _sup; }
+- (void)_mwSetPopUpButton:(NSPopUpButton *)b { _popup = b; }
+- (NSPopUpButton *)_mwPopUpButton { return _popup; }
 - (void)_mwChanged {
     /* only the main menu (and what hangs from it) is on screen */
     NSMenu *root = self;
@@ -141,14 +144,33 @@ void mw_menu_mark_dirty(void) { g_dirty = YES; }
 }
 
 /* validation, as AppKit does it before showing a menu or running a key equivalent */
-static BOOL item_valid(NSMenuItem *i, NSMenu *m) {
-    if (!m.autoenablesItems) return i.enabled;
-    if (!i.action) return i.submenu != nil || (i.enabled && !i.isSeparatorItem && i.view);
-    id t = [NSApp targetForAction:i.action to:i.target from:i];
+static NSPopUpButton *owning_popup(NSMenu *m) {
+    for (NSMenu *cur = m; cur; cur = cur.supermenu) {
+        NSPopUpButton *pb = [cur _mwPopUpButton];
+        if (pb) return pb;
+    }
+    return nil;
+}
+static BOOL validate_with_target(id t, NSMenuItem *i) {
     if (!t) return NO;
     if ([t respondsToSelector:@selector(validateMenuItem:)]) return [t validateMenuItem:i];
     if ([t respondsToSelector:@selector(validateUserInterfaceItem:)]) return [t validateUserInterfaceItem:i];
     return YES;
+}
+static BOOL item_valid(NSMenuItem *i, NSMenu *m) {
+    if (!m.autoenablesItems) return i.enabled;
+    if (i.isSeparatorItem || [i _mwIsSectionHeader]) return NO;
+    if (i.submenu) return YES;
+    if (!i.action) {
+        if (i.view) return i.enabled;
+        NSPopUpButton *pb = owning_popup(m);
+        if (pb) {
+            if (!pb.action) return YES;
+            return validate_with_target([NSApp targetForAction:pb.action to:pb.target from:pb], i);
+        }
+        return NO;
+    }
+    return validate_with_target([NSApp targetForAction:i.action to:i.target from:i], i);
 }
 - (void)update {
     if ([(id)_delegate respondsToSelector:@selector(menuNeedsUpdate:)]) [_delegate menuNeedsUpdate:self];
@@ -224,7 +246,9 @@ NSMenuItem *mw_popup_choose(NSMenu *m, NSWindow *w, NSPoint p) {
         o->id = (int32_t)n; o->level = [r[1] intValue]; o->flags = item_flags(i, i.menu, NO);
         o->title = [i.title UTF8String]; o->key = [i.keyEquivalent UTF8String]; o->key_modifiers = (uint32_t)i.keyEquivalentModifierMask;
     }
-    CGFloat sc = w ? w.backingScaleFactor : 1, h = w ? [w contentRectForFrameRect:w.frame].size.height : 0;
+    CGFloat sc = w ? w.backingScaleFactor : 1;
+    CGFloat h = w ? [w _mwRootView].bounds.size.height : 0;
+    if (w && h <= 0) h = [w contentRectForFrameRect:w.frame].size.height;
     int64_t chosen = ui(UI_POPUP_MENU, [w _mwId], (uint64_t)(int64_t)lround(p.x * sc), (uint64_t)(int64_t)lround((h - p.y) * sc), U(items), n);
     free(items);
     if ([(id)m.delegate respondsToSelector:@selector(menuDidClose:)]) [m.delegate menuDidClose:m];
