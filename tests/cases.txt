@@ -43,6 +43,7 @@ MetalFX {arch}                     | METALFX OK           | 0   | - | metalfx_{a
 AppKit {arch}                      | APPKIT OK            | 0   | - | appkit_{arch}
 file dialogs, context menus {arch} | DIALOGS OK           | 0   | - | dialogs_{arch}
 2D drawing and controls {arch}     | DRAWING OK           | 0   | - | drawing_{arch}
+AppKit controls: popups and segments {arch} | CONTROLS OK          | 0   | - | controls_{arch}
 CoreText, rich text {arch}         | CORETEXT OK          | 0   | - | coretext_{arch}
 Auto Layout {arch}                 | AUTOLAYOUT OK        | 0   | - | autolayout_{arch}
 Auto Layout (VFL) {arch}           | AUTOLAYOUT OK        | 0   | - | autolayout2_{arch}
