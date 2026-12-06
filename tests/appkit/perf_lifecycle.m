@@ -1,6 +1,7 @@
 /* Regression tests for non-activating layer-backed window hide/show cycles,
  * NSViewController viewWillLayout/viewDidLayout + preferredContentSize Auto Layout,
- * and bidirectional horizontal/vertical Auto Layout window resizing.
+ * bidirectional horizontal/vertical Auto Layout window resizing, and
+ * NSTrackingArea geometry updates / cell hover tracking without redundant redraws.
  * Prints "PERF LIFECYCLE OK". ARC. */
 #import <Cocoa/Cocoa.h>
 #import <QuartzCore/CAMetalDisplayLink.h>
@@ -9,6 +10,7 @@
 #include <stdlib.h>
 
 @interface NSWindow (MWPerfTestDecl)
+@property BOOL viewsNeedDisplay;
 - (void)layoutIfNeeded;
 - (CADisplayLink *)displayLinkWithTarget:(id)target selector:(SEL)selector;
 @end
@@ -139,6 +141,99 @@ static NSEvent *mk_move(NSWindow *w, NSPoint p) {
 }
 @end
 
+/* Zero-rect-initialized subview grid + parent tracking view (mirrors Itsycal 0.15.15 MoCalendar + MoCalGrid) */
+@interface ZeroRectGridView : NSView
+@property (nonatomic) CGFloat cellSize;
+@property (nonatomic) NSInteger cols, rows;
+@end
+@implementation ZeroRectGridView
+- (instancetype)init {
+    if ((self = [super initWithFrame:NSZeroRect])) {
+        _cellSize = 23.0;
+        _cols = 7;
+        _rows = 6;
+        [self setContentHuggingPriority:NSLayoutPriorityDefaultHigh forOrientation:NSLayoutConstraintOrientationHorizontal];
+        [self setContentHuggingPriority:NSLayoutPriorityDefaultHigh forOrientation:NSLayoutConstraintOrientationVertical];
+    }
+    return self;
+}
+- (NSSize)intrinsicContentSize {
+    return NSMakeSize(_cellSize * _cols + 12.0, _cellSize * _rows + 12.0);
+}
+- (NSRect)cellsRect {
+    return NSInsetRect(self.bounds, 6.0, 6.0);
+}
+- (NSInteger)cellIndexAtPoint:(NSPoint)p {
+    NSInteger col = (NSInteger)floor((p.x - 6.0) / _cellSize);
+    NSInteger row = (NSInteger)floor((p.y - 6.0) / _cellSize);
+    if (col < 0 || row < 0 || col >= _cols || row >= _rows) return -1;
+    return row * _cols + col;
+}
+@end
+
+@interface TrackingCalendarView : NSView
+@property (nonatomic, strong) ZeroRectGridView *grid;
+@property (nonatomic) NSInteger hoveredIndex;
+@property (nonatomic) NSInteger updateTrackingCalls;
+@property (nonatomic) NSInteger layoutCalls;
+@property (nonatomic) NSInteger hoverInvalidations;
+@property (nonatomic) NSInteger mouseMovedCalls;
+@property (nonatomic) NSInteger mouseExitCalls;
+@property (nonatomic) NSRect lastTrackingRect;
+@end
+@implementation TrackingCalendarView
+- (instancetype)init {
+    if ((self = [super initWithFrame:NSZeroRect])) {
+        _hoveredIndex = -1;
+        _grid = [[ZeroRectGridView alloc] init];
+        _grid.translatesAutoresizingMaskIntoConstraints = NO;
+        [self addSubview:_grid];
+        [NSLayoutConstraint activateConstraints:@[
+            [_grid.leadingAnchor constraintEqualToAnchor:self.leadingAnchor constant:2],
+            [_grid.trailingAnchor constraintEqualToAnchor:self.trailingAnchor constant:-2],
+            [_grid.topAnchor constraintEqualToAnchor:self.topAnchor constant:20],
+            [_grid.bottomAnchor constraintEqualToAnchor:self.bottomAnchor constant:-6],
+        ]];
+    }
+    return self;
+}
+- (void)layout {
+    [super layout];
+    _layoutCalls++;
+}
+- (void)updateTrackingAreas {
+    _updateTrackingCalls++;
+    for (NSTrackingArea *a in [self.trackingAreas copy]) {
+        [self removeTrackingArea:a];
+    }
+    NSRect cellsRect = [self convertRect:[_grid cellsRect] fromView:_grid];
+    _lastTrackingRect = cellsRect;
+    NSTrackingArea *ta = [[NSTrackingArea alloc] initWithRect:cellsRect
+                                                      options:(NSTrackingMouseMoved | NSTrackingMouseEnteredAndExited | NSTrackingActiveAlways)
+                                                        owner:self userInfo:@{@"area": @"grid"}];
+    [self addTrackingArea:ta];
+    [super updateTrackingAreas];
+}
+- (void)mouseMoved:(NSEvent *)e {
+    _mouseMovedCalls++;
+    NSPoint p = [_grid convertPoint:e.locationInWindow fromView:nil];
+    NSInteger idx = [_grid cellIndexAtPoint:p];
+    if (idx >= 0 && idx != _hoveredIndex) {
+        _hoveredIndex = idx;
+        _hoverInvalidations++;
+        [self setNeedsDisplay:YES];
+    }
+}
+- (void)mouseExited:(NSEvent *)e {
+    _mouseExitCalls++;
+    if (_hoveredIndex != -1) {
+        _hoveredIndex = -1;
+        _hoverInvalidations++;
+        [self setNeedsDisplay:YES];
+    }
+}
+@end
+
 static BOOL near_sz(NSSize a, CGFloat w, CGFloat h) {
     return fabs(a.width - w) <= 2.0 && fabs(a.height - h) <= 2.0;
 }
@@ -265,7 +360,6 @@ int main(void) {
             [root addSubview:bar];
             [root addSubview:listView];
 
-            /* H:|-2-[grid]-2-|, H:|[list]|, V:|[grid]-6-[bar(22)]-1-[list]-(-1)-| -> +4 width, +28 height */
             [NSLayoutConstraint activateConstraints:@[
                 [grid.leadingAnchor constraintEqualToAnchor:root.leadingAnchor constant:2],
                 [grid.trailingAnchor constraintEqualToAnchor:root.trailingAnchor constant:-2],
@@ -288,7 +382,6 @@ int main(void) {
                   "initial small size is 177x255 and child VC viewDidLayout ran (win=%.0fx%.0f content=%.0fx%.0f didLayout=%ld)",
                   s0.width, s0.height, root.frame.size.width, root.frame.size.height, (long)listVC.didLayoutCalls);
 
-            /* Sequence while visible: small -> medium -> large -> medium -> small */
             [grid applyTier:1];
             settle_layout(w);
             NSSize sMed1 = [w contentRectForFrameRect:w.frame].size;
@@ -312,7 +405,6 @@ int main(void) {
                   sMed1.width, sMed1.height, sLarge.width, sLarge.height,
                   sMed2.width, sMed2.height, sSmall2.width, sSmall2.height);
 
-            /* Size changes while hidden, then reopened */
             [w orderOut:nil];
             [grid applyTier:2];
             [w orderFront:nil];
@@ -329,7 +421,6 @@ int main(void) {
                   "hidden resize->reopen updates both width and height (large=%.0fx%.0f small=%.0fx%.0f)",
                   sHidLarge.width, sHidLarge.height, sHidSmall.width, sHidSmall.height);
 
-            /* Embedded list grows to 60pt then shrinks back to 0.001pt */
             listVC.desiredHeight = 60;
             listView.needsLayout = YES;
             settle_layout(w);
@@ -344,7 +435,6 @@ int main(void) {
                   "embedded child VC preferredContentSize grows and shrinks window vertically (list=%.0fx%.0f empty=%.0fx%.0f)",
                   sWithList.width, sWithList.height, sNoList.width, sNoList.height);
 
-            /* 10 repeated full cycles: verify zero cumulative drift in width or height */
             for (int c = 0; c < 10; c++) {
                 [grid applyTier:2];
                 settle_layout(w);
@@ -388,6 +478,109 @@ int main(void) {
                   "manually sized resizable window keeps its 420x340 size (actual=%.0fx%.0f)",
                   rsz.width, rsz.height);
             [rw close];
+        }
+
+        /* Part 4: NSTrackingArea geometry updates from NSZeroRect, cell hover, same-cell no-op, hide/reopen, resize */
+        printf("step: NSTrackingArea post-layout updates, cell hover, and zero redundant redraws\n");
+        {
+            NSWindow *tw = [[NSWindow alloc] initWithContentRect:NSMakeRect(90, 90, 1, 1)
+                                                       styleMask:NSWindowStyleMaskNonactivatingPanel
+                                                         backing:NSBackingStoreBuffered defer:NO];
+            tw.releasedWhenClosed = NO;
+            tw.acceptsMouseMovedEvents = NO;
+
+            TrackingCalendarView *cal = [[TrackingCalendarView alloc] init];
+            cal.translatesAutoresizingMaskIntoConstraints = NO;
+            [tw.contentView addSubview:cal];
+            [NSLayoutConstraint activateConstraints:@[
+                [cal.leadingAnchor constraintEqualToAnchor:tw.contentView.leadingAnchor],
+                [cal.trailingAnchor constraintEqualToAnchor:tw.contentView.trailingAnchor],
+                [cal.topAnchor constraintEqualToAnchor:tw.contentView.topAnchor],
+                [cal.bottomAnchor constraintEqualToAnchor:tw.contentView.bottomAnchor],
+            ]];
+
+            /* Before layout: _mwSetWindow called updateTrackingAreas with NSZeroRect -> empty/negative rect */
+            CHECK(cal.lastTrackingRect.size.width <= 0 || cal.lastTrackingRect.size.height <= 0,
+                  "tracking area created before initial layout starts empty (%.0fx%.0f)",
+                  cal.lastTrackingRect.size.width, cal.lastTrackingRect.size.height);
+
+            [tw orderFront:nil];
+            settle_layout(tw);
+            [tw displayIfNeeded];
+
+            /* After layout: updateTrackingAreas ran automatically with real post-layout cellsRect (161x138) */
+            CHECK(near_sz(cal.lastTrackingRect.size, 161, 138),
+                  "updateTrackingAreas updates automatically after initial Auto Layout (%.0fx%.0f)",
+                  cal.lastTrackingRect.size.width, cal.lastTrackingRect.size.height);
+
+            /* Hover into cell (0,0), then move 10 times inside the SAME cell -> 0 extra tracking updates/layouts/invalidations */
+            NSPoint cell0Pt = [cal.grid convertPoint:NSMakePoint(16, 16) toView:nil];
+            [tw sendEvent:mk_move(tw, cell0Pt)];
+            [tw displayIfNeeded];
+            NSInteger updAfterEnter = cal.updateTrackingCalls;
+            NSInteger layAfterEnter = cal.layoutCalls;
+            NSInteger invAfterEnter = cal.hoverInvalidations;
+            BOOL firstHovered = (cal.hoveredIndex == 0);
+
+            for (int k = 1; k <= 10; k++) {
+                NSPoint sameCell = [cal.grid convertPoint:NSMakePoint(10 + (k % 10), 10 + (k % 10)) toView:nil];
+                [tw sendEvent:mk_move(tw, sameCell)];
+                [tw layoutIfNeeded];
+                [tw displayIfNeeded];
+            }
+            CHECK(firstHovered && cal.hoveredIndex == 0 &&
+                  cal.updateTrackingCalls == updAfterEnter &&
+                  cal.layoutCalls == layAfterEnter &&
+                  cal.hoverInvalidations == invAfterEnter,
+                  "moving 10x inside same cell triggers 0 extra tracking/layout/redraw invalidations (idx=%ld upd=%ld->%ld lay=%ld->%ld inv=%ld->%ld)",
+                  (long)cal.hoveredIndex, (long)updAfterEnter, (long)cal.updateTrackingCalls,
+                  (long)layAfterEnter, (long)cal.layoutCalls, (long)invAfterEnter, (long)cal.hoverInvalidations);
+
+            /* Move to a different cell (col 2, row 1 -> index 9) */
+            NSPoint cell9Pt = [cal.grid convertPoint:NSMakePoint(6 + 2 * 23 + 10, 6 + 1 * 23 + 10) toView:nil];
+            [tw sendEvent:mk_move(tw, cell9Pt)];
+            CHECK(cal.hoveredIndex == 9 && cal.hoverInvalidations == invAfterEnter + 1,
+                  "moving to another cell updates hovered cell once (idx=%ld inv=%ld)",
+                  (long)cal.hoveredIndex, (long)cal.hoverInvalidations);
+
+            /* Leave calendar tracking area (move into top header outside cellsRect) -> mouseExited clears hover */
+            NSPoint headerPt = [cal convertPoint:NSMakePoint(20, cal.bounds.size.height - 4) toView:nil];
+            [tw sendEvent:mk_move(tw, headerPt)];
+            CHECK(cal.hoveredIndex == -1 && cal.mouseExitCalls >= 1,
+                  "leaving tracking area fires mouseExited: and clears hover (idx=%ld exits=%ld)",
+                  (long)cal.hoveredIndex, (long)cal.mouseExitCalls);
+
+            /* Re-enter cell, hide window, reopen window -> hide clears hover, reopen highlights again */
+            [tw sendEvent:mk_move(tw, cell0Pt)];
+            BOOL enteredBeforeHide = (cal.hoveredIndex == 0);
+            [tw orderOut:nil];
+            BOOL clearedOnHide = (cal.hoveredIndex == -1);
+            [tw orderFront:nil];
+            [tw sendEvent:mk_move(tw, cell9Pt)];
+            CHECK(enteredBeforeHide && clearedOnHide && cal.hoveredIndex == 9,
+                  "hide clears hover and reopen restores cell hover tracking (idx=%ld)", (long)cal.hoveredIndex);
+
+            /* Resize calendar to Large (cellSize=32 -> cellsRect=224x192): hover far cell (col 6, row 5 -> idx 41) */
+            cal.grid.cellSize = 32.0;
+            [cal.grid invalidateIntrinsicContentSize];
+            settle_layout(tw);
+            NSPoint farCellPt = [cal.grid convertPoint:NSMakePoint(6 + 6 * 32 + 12, 6 + 5 * 32 + 12) toView:nil];
+            [tw sendEvent:mk_move(tw, farCellPt)];
+            CHECK(near_sz(cal.lastTrackingRect.size, 224, 192) && cal.hoveredIndex == 41,
+                  "after resize to Large, tracking area expands and far corner cell hovers (rect=%.0fx%.0f idx=%ld)",
+                  cal.lastTrackingRect.size.width, cal.lastTrackingRect.size.height, (long)cal.hoveredIndex);
+
+            /* Resize back to Small (cellSize=23 -> cellsRect=161x138): hover still works cleanly */
+            cal.grid.cellSize = 23.0;
+            [cal.grid invalidateIntrinsicContentSize];
+            settle_layout(tw);
+            NSPoint smallCellPt = [cal.grid convertPoint:NSMakePoint(6 + 1 * 23 + 10, 6 + 2 * 23 + 10) toView:nil];
+            [tw sendEvent:mk_move(tw, smallCellPt)];
+            CHECK(near_sz(cal.lastTrackingRect.size, 161, 138) && cal.hoveredIndex == 15,
+                  "after shrink back to Small, tracking area shrinks and cell hover works (rect=%.0fx%.0f idx=%ld)",
+                  cal.lastTrackingRect.size.width, cal.lastTrackingRect.size.height, (long)cal.hoveredIndex);
+
+            [tw close];
         }
 
         printf(fails ? "PERF LIFECYCLE FAIL (%d)\n" : "PERF LIFECYCLE OK\n", fails);
