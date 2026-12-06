@@ -44,7 +44,8 @@ enum {
                             an icon in the notification area (NSStatusItem); clicks come back as UI_EV_STATUS */
     UI_FONT_ADD,         /* const char *path (a TrueType/OpenType file or collection), char *names out, cap -> faces added (their
                             PostScript names, one per line, in names), -1: not a font file */
-    UI_HOTKEY,           /* id (> 0), op (1 register, 0 unregister, 2 poll fired id), mac_keycode, ui_modifiers -> 1/id ok, 0 fail/none, -1 invalid */
+    UI_HOTKEY,           /* id (> 0), op (1 register, 0 unregister, 2 poll fired id), mac_keycode, ui_modifiers -> 1/id ok, 0 conflict/none, -1 invalid, -2 unsupported */
+    UI_KEYBOARD,         /* op (0 query active MwKeyLayoutInfo*, 1 translate MwKeyTranslate*) -> 1 ok, 0 fail/unavailable, -1 invalid */
     UI_OP_COUNT
 };
 
@@ -180,3 +181,23 @@ enum {
     UI_PAD_MENU = 256, UI_PAD_VIEW = 512, UI_PAD_UP = 1024, UI_PAD_DOWN = 2048, UI_PAD_LEFT = 4096, UI_PAD_RIGHT = 8192,
     UI_PAD_HOME = 16384,
 };
+
+/* Host keyboard layout metadata & key translation (UI_KEYBOARD) */
+typedef struct {
+    uint64_t layout_id;         /* opaque host layout handle/identifier (Windows HKL, Linux X11 XKB group hash) */
+    uint32_t kbd_type;          /* macOS LMGetKbdType(): 40 = ANSI, 41 = ISO, 42 = JIS */
+    uint32_t is_ascii_capable;  /* 1 if layout produces ASCII letters, 0 otherwise */
+    char source_id[128];        /* UTF-8 input source ID */
+    char localized_name[128];   /* UTF-8 host-localized display name */
+} MwKeyLayoutInfo;
+
+typedef struct {
+    uint64_t layout_id;         /* 0 = active layout, or layout_id from MwKeyLayoutInfo */
+    uint16_t mac_keycode;       /* physical macOS virtual keycode (kVK_*) */
+    uint16_t key_action;        /* 0=Down, 1=Up, 2=AutoKey, 3=Display */
+    uint32_t carbon_mods;       /* Carbon modifierKeyState (shiftKey>>8 = 2, alphaLock>>8 = 4, optionKey>>8 = 8, controlKey>>8 = 16, cmdKey>>8 = 1) */
+    uint32_t options;           /* bit 0: kUCKeyTranslateNoDeadKeysMask */
+    uint32_t dead_state;        /* in/out dead-key state */
+    uint32_t out_len;           /* out: UTF-16 code units written (0..8) */
+    uint16_t out_utf16[8];      /* out: UTF-16 code units */
+} MwKeyTranslate;
