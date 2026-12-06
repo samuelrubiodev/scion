@@ -1,0 +1,93 @@
+/* hotkey_compat.m — NSButtonCell rendering defaults (bezel, state, alignment, cellSize)
+ * and Carbon TIS / hotkey integration bridge.
+ * Guest Objective-C MRC (-fno-objc-arc). Clean-room implementation. */
+#import "internal.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static void mw_hk_swizzle(Class cls, SEL orig, SEL repl) {
+    Method ma = class_getInstanceMethod(cls, orig);
+    Method mb = class_getInstanceMethod(cls, repl);
+    if (!ma || !mb) return;
+    if (class_addMethod(cls, orig, method_getImplementation(mb), method_getTypeEncoding(mb))) {
+        class_replaceMethod(cls, repl, method_getImplementation(ma), method_getTypeEncoding(ma));
+    } else {
+        method_exchangeImplementations(ma, mb);
+    }
+}
+
+/* ======================================================================= NSButtonCell defaults & rendering */
+@implementation NSButtonCell (MWHotkeyCompat)
+- (instancetype)_mwHKInit {
+    if ((self = [self _mwHKInit])) {
+        self.bordered = YES;
+        self.bezelStyle = NSBezelStyleRounded;
+    }
+    return self;
+}
+
+- (NSSize)_mwHKCellSizeForBounds:(NSRect)r {
+    NSSize s = [self _mwHKCellSizeForBounds:r];
+    if (self.isBordered && !self.isTransparent) {
+        if (s.width < 28.0) s.width = 28.0;
+        if (s.height < 21.0) s.height = 21.0;
+        else s.height += 4.0;
+    }
+    return s;
+}
+
+- (void)_mwHKDrawBezelWithFrame:(NSRect)f inView:(NSView *)v {
+    if (self.isTransparent || !self.isBordered) return;
+    CGFloat radius = 5.0;
+    if (self.bezelStyle == NSBezelStyleRegularSquare) radius = 3.0;
+    else if (self.bezelStyle == NSBezelStyleRoundRect) radius = 5.0;
+
+    NSRect pill = NSInsetRect(f, 1.0, 1.0);
+    if (pill.size.width <= 0 || pill.size.height <= 0) return;
+
+    BOOL active = self.isHighlighted || self.state == NSControlStateValueOn;
+    NSColor *fill;
+    if (!self.isEnabled) {
+        fill = [NSColor colorWithWhite:0.5 alpha:0.14];
+    } else if (active) {
+        fill = [NSColor colorWithWhite:0.5 alpha:0.42];
+    } else {
+        fill = [NSColor colorWithWhite:0.5 alpha:0.25];
+    }
+    mw_fill_round(pill, radius, fill);
+
+    if (self.isEnabled && active) {
+        mw_stroke_round(NSInsetRect(pill, 0.5, 0.5), radius, 1.5, [NSColor controlAccentColor]);
+    } else if (self.isEnabled) {
+        mw_stroke_round(NSInsetRect(pill, 0.5, 0.5), radius, 1.0, [NSColor colorWithWhite:1.0 alpha:0.14]);
+    }
+}
+
+- (NSRect)_mwHKDrawTitle:(NSAttributedString *)t withFrame:(NSRect)f inView:(NSView *)v {
+    NSTextAlignment align = self.alignment;
+    NSRect tf = f;
+    if (align == NSTextAlignmentRight) {
+        tf.size.width = fmax(0.0, tf.size.width - 6.0);
+    } else if (align == NSTextAlignmentLeft) {
+        tf.origin.x += 6.0;
+        tf.size.width = fmax(0.0, tf.size.width - 6.0);
+    } else {
+        align = NSTextAlignmentCenter;
+    }
+    NSColor *col = self.isEnabled ? [NSColor controlTextColor] : [NSColor disabledControlTextColor];
+    mw_draw_text_in(t.string, tf, self.font ?: [NSFont systemFontOfSize:13], col, align, NSLineBreakByTruncatingTail, NO, YES);
+    return tf;
+}
+@end
+
+/* ======================================================================= Bootstrap (+load) */
+@interface _MWHotkeyCompatBootstrap : NSObject @end
+@implementation _MWHotkeyCompatBootstrap
++ (void)load {
+    mw_hk_swizzle([NSButtonCell class], @selector(init), @selector(_mwHKInit));
+    mw_hk_swizzle([NSButtonCell class], @selector(cellSizeForBounds:), @selector(_mwHKCellSizeForBounds:));
+    mw_hk_swizzle([NSButtonCell class], @selector(drawBezelWithFrame:inView:), @selector(_mwHKDrawBezelWithFrame:inView:));
+    mw_hk_swizzle([NSButtonCell class], @selector(drawTitle:withFrame:inView:), @selector(_mwHKDrawTitle:withFrame:inView:));
+}
+@end
