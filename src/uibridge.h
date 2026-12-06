@@ -33,7 +33,7 @@ enum {
     UI_POPUP_MENU,       /* window id, x, y (client pixels), const MwMenuItem *items, count -> chosen item id, 0 = none */
     UI_TEST,             /* tests: what (1 next file dialog answer: paths or "" = cancel, 2 next popup answer: item id,
                             3 read back window b's pixels into MwImage *c -> 1, 4 click status item b with button c -> 1 if it
-                            exists, 5 status item b's icon into MwImage *c -> 1), value */
+                            exists, 5 status item b's icon into MwImage *c -> 1, 6 trigger hotkey b -> 1 if registered), value */
     UI_RAW_NEXT,         /* MwRaw *out, timeout_ns: raw keyboard/mouse input (GCKeyboard, GCMouse) while the app is in front */
     UI_RAW_INJECT,       /* const MwRaw*: a synthetic raw event (tests) */
     UI_TEXT,             /* MwText*: measures the text (mask == 0) or renders it into mask (w * h coverage bytes) -> 1 ok */
@@ -44,6 +44,7 @@ enum {
                             an icon in the notification area (NSStatusItem); clicks come back as UI_EV_STATUS */
     UI_FONT_ADD,         /* const char *path (a TrueType/OpenType file or collection), char *names out, cap -> faces added (their
                             PostScript names, one per line, in names), -1: not a font file */
+    UI_HOTKEY,           /* id (> 0), op (1 register, 0 unregister, 2 poll fired id), mac_keycode, ui_modifiers -> 1/id ok, 0 fail/none, -1 invalid */
     UI_OP_COUNT
 };
 
@@ -103,6 +104,7 @@ enum {
     UI_EV_DPI,              /* a = new dpi */
     UI_EV_QUIT,             /* system shutdown / logoff */
     UI_EV_STATUS,           /* a = status item id, button (0 left, 1 right); x, y, dx, dy = the icon's rect, screen pixels */
+    UI_EV_HOTKEY,           /* a = registered hotkey id */
 };
 
 /* NSEventModifierFlags */
@@ -158,23 +160,27 @@ typedef struct {
     uint32_t weight;            /* 100..900 (400 regular, 700 bold) */
     uint32_t flags;             /* UI_TEXT_* */
     float width, ascent, descent;   /* out: advance width, line metrics */
-    uint32_t w, h, pad;         /* out: mask size (pad pixels on each side) */
-    uint8_t *mask;              /* in (rendering): w * h bytes, row 0 = top */
+    uint32_t w, h, pad;         /* out: mask size (0 if empty), horizontal margin */
+    uint8_t *mask;              /* in (0: measure only) */
 } MwText;
 
-/* images: 32-bit BGRA, premultiplied alpha, row 0 = top, rows of w * 4 bytes */
-enum { UI_IMG_PNG, UI_IMG_JPEG, UI_IMG_BMP, UI_IMG_TIFF, UI_IMG_GIF };
-typedef struct { uint32_t w, h; void *pixels; } MwImage;
-
+/* images: straight RGBA (decode) or premultiplied (present / encode), 4 bytes per pixel */
+enum { UI_IMG_PNG = 0, UI_IMG_JPEG = 1, UI_IMG_BMP = 2 };
 typedef struct {
-    uint32_t buttons;           /* UI_PAD_* */
-    float lx, ly, rx, ry;       /* -1..1, y up */
-    float lt, rt;               /* 0..1 */
-    char name[48];
-    uint32_t has_rumble;
-} MwPad;
+    uint32_t w, h;
+    void *pixels;               /* w * h * 4 bytes */
+} MwImage;
+
 enum {
-    UI_PAD_A = 1, UI_PAD_B = 2, UI_PAD_X = 4, UI_PAD_Y = 8, UI_PAD_LB = 16, UI_PAD_RB = 32, UI_PAD_LS = 64, UI_PAD_RS = 128,
-    UI_PAD_MENU = 256, UI_PAD_VIEW = 512, UI_PAD_UP = 1024, UI_PAD_DOWN = 2048, UI_PAD_LEFT = 4096, UI_PAD_RIGHT = 8192,
-    UI_PAD_HOME = 16384,
+    UI_PAD_A = 1 << 0, UI_PAD_B = 1 << 1, UI_PAD_X = 1 << 2, UI_PAD_Y = 1 << 3,
+    UI_PAD_LB = 1 << 4, UI_PAD_RB = 1 << 5, UI_PAD_LS = 1 << 6, UI_PAD_RS = 1 << 7,
+    UI_PAD_MENU = 1 << 8, UI_PAD_VIEW = 1 << 9, UI_PAD_HOME = 1 << 10,
+    UI_PAD_UP = 1 << 11, UI_PAD_DOWN = 1 << 12, UI_PAD_LEFT = 1 << 13, UI_PAD_RIGHT = 1 << 14,
 };
+typedef struct {
+    uint32_t buttons;
+    float lx, ly, rx, ry;       /* sticks, -1..1 (y up) */
+    float lt, rt;               /* triggers, 0..1 */
+    char name[64];
+    int32_t has_rumble;
+} MwPad;
