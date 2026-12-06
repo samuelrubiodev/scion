@@ -160,27 +160,23 @@ typedef struct {
     uint32_t weight;            /* 100..900 (400 regular, 700 bold) */
     uint32_t flags;             /* UI_TEXT_* */
     float width, ascent, descent;   /* out: advance width, line metrics */
-    uint32_t w, h, pad;         /* out: mask size (0 if empty), horizontal margin */
-    uint8_t *mask;              /* in (0: measure only) */
+    uint32_t w, h, pad;         /* out: mask size (pad pixels on each side) */
+    uint8_t *mask;              /* in (rendering): w * h bytes, row 0 = top */
 } MwText;
 
-/* images: straight RGBA (decode) or premultiplied (present / encode), 4 bytes per pixel */
-enum { UI_IMG_PNG = 0, UI_IMG_JPEG = 1, UI_IMG_BMP = 2 };
-typedef struct {
-    uint32_t w, h;
-    void *pixels;               /* w * h * 4 bytes */
-} MwImage;
+/* images: 32-bit BGRA, premultiplied alpha, row 0 = top, rows of w * 4 bytes */
+enum { UI_IMG_PNG, UI_IMG_JPEG, UI_IMG_BMP, UI_IMG_TIFF, UI_IMG_GIF };
+typedef struct { uint32_t w, h; void *pixels; } MwImage;
 
-enum {
-    UI_PAD_A = 1 << 0, UI_PAD_B = 1 << 1, UI_PAD_X = 1 << 2, UI_PAD_Y = 1 << 3,
-    UI_PAD_LB = 1 << 4, UI_PAD_RB = 1 << 5, UI_PAD_LS = 1 << 6, UI_PAD_RS = 1 << 7,
-    UI_PAD_MENU = 1 << 8, UI_PAD_VIEW = 1 << 9, UI_PAD_HOME = 1 << 10,
-    UI_PAD_UP = 1 << 11, UI_PAD_DOWN = 1 << 12, UI_PAD_LEFT = 1 << 13, UI_PAD_RIGHT = 1 << 14,
-};
 typedef struct {
-    uint32_t buttons;
-    float lx, ly, rx, ry;       /* sticks, -1..1 (y up) */
-    float lt, rt;               /* triggers, 0..1 */
-    char name[64];
-    int32_t has_rumble;
+    uint32_t buttons;           /* UI_PAD_* */
+    float lx, ly, rx, ry;       /* -1..1, y up */
+    float lt, rt;               /* 0..1 */
+    char name[48];
+    uint32_t has_rumble;
 } MwPad;
+enum {
+    UI_PAD_A = 1, UI_PAD_B = 2, UI_PAD_X = 4, UI_PAD_Y = 8, UI_PAD_LB = 16, UI_PAD_RB = 32, UI_PAD_LS = 64, UI_PAD_RS = 128,
+    UI_PAD_MENU = 256, UI_PAD_VIEW = 512, UI_PAD_UP = 1024, UI_PAD_DOWN = 2048, UI_PAD_LEFT = 4096, UI_PAD_RIGHT = 8192,
+    UI_PAD_HOME = 16384,
+};
