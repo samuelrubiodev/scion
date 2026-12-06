@@ -47,6 +47,7 @@ AppKit controls: popups and segments {arch} | CONTROLS OK          | 0   | - | c
 AppKit hide/show lifecycle and layout skip {arch} | PERF LIFECYCLE OK    | 0   | - | perf_lifecycle_{arch}
 AppKit shortcuts, TIS, and global hotkeys {arch} | SHORTCUTS OK         | 0   | - | shortcuts_{arch}
 AppKit view tooltip regions and lifecycle {arch} | TOOLTIPS OK          | 0   | - | tooltips_{arch}
+TIS keyboard layout and UCKeyTranslate {arch} | TIS KEYBOARD OK      | 0   | - | tis_keyboard_{arch}
 CoreText, rich text {arch}         | CORETEXT OK          | 0   | - | coretext_{arch}
 Auto Layout {arch}                 | AUTOLAYOUT OK        | 0   | - | autolayout_{arch}
 Auto Layout (VFL) {arch}           | AUTOLAYOUT OK        | 0   | - | autolayout2_{arch}
