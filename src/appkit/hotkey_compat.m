@@ -132,9 +132,9 @@ static void *mw_tis_prop_cb(void *src, const void *key) {
 @end
 
 @implementation NSRunLoop (MWHotkeyDrain)
-- (int)_mwHKPassInMode:(NSString *)m {
+- (int)_mwHKPass {
     _scion_drain_hotkeys();
-    return [self _mwHKPassInMode:m];
+    return [self _mwHKPass];
 }
 @end
 
@@ -147,7 +147,7 @@ static void *mw_tis_prop_cb(void *src, const void *key) {
     mw_hk_swizzle([NSButtonCell class], @selector(drawBezelWithFrame:inView:), @selector(_mwHKDrawBezelWithFrame:inView:));
     mw_hk_swizzle([NSButtonCell class], @selector(drawTitle:withFrame:inView:), @selector(_mwHKDrawTitle:withFrame:inView:));
     mw_hk_swizzle([NSWindow class], @selector(sendEvent:), @selector(_mwHKSendEvent:));
-    mw_hk_swizzle([NSRunLoop class], @selector(_passInMode:), @selector(_mwHKPassInMode:));
+    mw_hk_swizzle([NSRunLoop class], @selector(_pass), @selector(_mwHKPass));
     _scion_register_tis_hooks(mw_tis_create_cb, mw_tis_prop_cb);
 }
 @end

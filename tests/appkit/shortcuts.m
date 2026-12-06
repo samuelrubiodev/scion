@@ -42,10 +42,12 @@ extern int UCKeyTranslate(const void *keyLayoutPtr, uint16_t virtualKeyCode, uin
                           unsigned long *actualStringLength, uint16_t *unicodeString);
 
 static int fails;
+static NSMutableArray<NSString *> *fail_msgs;
 #define CHECK(c, ...) do { \
-    if (c) printf("  ok: " __VA_ARGS__); \
-    else { printf("  FAIL: " __VA_ARGS__); fails++; } \
-    printf("\n"); fflush(stdout); \
+    NSString *_m = [NSString stringWithFormat:@__VA_ARGS__]; \
+    if (c) printf("  ok: %s\n", _m.UTF8String); \
+    else { printf("  FAIL: %s\n", _m.UTF8String); [fail_msgs addObject:_m]; fails++; } \
+    fflush(stdout); \
 } while (0)
 
 static uint32_t read_pixel(NSWindow *w, NSPoint p) {
@@ -310,16 +312,21 @@ static void test_carbon_global_hotkeys(NSWindow *w) {
     int err = InstallEventHandler(GetEventDispatcherTarget(), test_hotkey_handler, 1, &spec, &ctx, &handlerRef);
     CHECK(err == 0 && handlerRef != NULL, "InstallEventHandler succeeds (err=%d)", err);
 
-    /* Use Ctrl+Shift+F9 (kVK_F9 = 0x65) to avoid OS-reserved system hotkeys */
+    /* Use distinct function keys per architecture so concurrent x86_64/arm64 Wine tests do not collide */
+#if defined(__aarch64__)
+    const uint32_t testKey = 0x6Du; /* kVK_F10 */
+#else
+    const uint32_t testKey = 0x65u; /* kVK_F9 */
+#endif
     uint32_t carbonMods = (1u << 12) | (1u << 9); /* controlKey | shiftKey */
     TestHotKeyID hkid = { 0x54455354u /* 'TEST' */, 42u };
     void *hkRef = NULL;
-    err = RegisterEventHotKey(0x65, carbonMods, hkid, GetEventDispatcherTarget(), 0, &hkRef);
-    CHECK(err == 0 && hkRef != NULL, "RegisterEventHotKey(Ctrl+Shift+F9) succeeds (err=%d)", err);
+    err = RegisterEventHotKey(testKey, carbonMods, hkid, GetEventDispatcherTarget(), 0, &hkRef);
+    CHECK(err == 0 && hkRef != NULL, "RegisterEventHotKey succeeds (err=%d)", err);
 
     /* Duplicate registration must be rejected, never faking success */
     void *dupRef = NULL;
-    int dupErr = RegisterEventHotKey(0x65, carbonMods, hkid, GetEventDispatcherTarget(), 0, &dupRef);
+    int dupErr = RegisterEventHotKey(testKey, carbonMods, hkid, GetEventDispatcherTarget(), 0, &dupRef);
     CHECK(dupErr == -9878 && dupRef == NULL, "duplicate RegisterEventHotKey rejected with -9878 (got %d)", dupErr);
 
     /* Hide the window to verify hotkey fires even when app is hidden/unfocused */
@@ -347,7 +354,7 @@ static void test_carbon_global_hotkeys(NSWindow *w) {
     CHECK(trigAfter == 0 && ctx.hits == 1, "unregistered hotkey no longer triggers (trig=%lld hits=%d)", (long long)trigAfter, ctx.hits);
 
     void *hkRef2 = NULL;
-    err = RegisterEventHotKey(0x65, carbonMods, hkid, GetEventDispatcherTarget(), 0, &hkRef2);
+    err = RegisterEventHotKey(testKey, carbonMods, hkid, GetEventDispatcherTarget(), 0, &hkRef2);
     CHECK(err == 0 && hkRef2 != NULL, "re-registration succeeds after unregister (err=%d)", err);
     if (hkRef2) UnregisterEventHotKey(hkRef2);
 
@@ -357,6 +364,7 @@ static void test_carbon_global_hotkeys(NSWindow *w) {
 
 int main(void) {
     @autoreleasepool {
+        fail_msgs = [NSMutableArray array];
         [NSApplication sharedApplication];
         NSWindow *w = [[NSWindow alloc] initWithContentRect:NSMakeRect(100, 100, 240, 110)
                                                   styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskClosable)
@@ -367,13 +375,15 @@ int main(void) {
         test_local_monitor_and_bindings(w);
         test_carbon_global_hotkeys(w);
         [w close];
-    }
-    if (fails == 0) {
-        printf("SHORTCUTS OK\n");
+        if (fails == 0) {
+            printf("SHORTCUTS OK\n");
+            fflush(stdout);
+            return 0;
+        }
+        printf("FAIL SUMMARY:\n");
+        for (NSString *m in fail_msgs) printf("  - %s\n", m.UTF8String);
+        printf("SHORTCUTS FAILED (%d)\n", fails);
         fflush(stdout);
-        return 0;
+        return 1;
     }
-    printf("SHORTCUTS FAILED (%d)\n", fails);
-    fflush(stdout);
-    return 1;
 }
