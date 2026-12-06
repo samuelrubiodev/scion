@@ -421,6 +421,7 @@ int RegisterEventHotKey(uint32_t key, uint32_t mods, uint64_t id, void *target, 
                     host_id, key, ui_mods, (long long)r);
             fflush(stderr);
         }
+        if (r == -2) return -4;    /* unimpErr: unsupported environment (e.g. Wayland/headless) */
         return (r < 0) ? -50 : -9878;
     }
 
@@ -521,61 +522,95 @@ int GetEventParameter(void *e, uint32_t name, uint32_t type, uint32_t *outType, 
 
 int CopySymbolicHotKeys(const void **out) { if (out) *out = 0; return -50; }
 
-/* Keyboard layouts (Text Input Sources) + UCKeyTranslate (ANSI macOS virtual key codes) */
-typedef void *(*MwTisCreateFn)(void);
+/* ---------------- Text Input Sources (TIS) & host-backed UCKeyTranslate ---------------- */
+#define MW_UCKL_MAGIC 0x53434B4Cu /* 'SCKL' */
+typedef struct {
+    uint16_t keyLayoutHeaderFormat;    /* 0x0002 */
+    uint16_t keyLayoutDataVersion;     /* 0 */
+    uint32_t keyLayoutFeatureInfoOffset;
+    uint32_t keyboardTypeCount;        /* 1 */
+    uint32_t scion_magic;              /* MW_UCKL_MAGIC */
+    uint64_t layout_id;                /* host layout handle/id */
+    uint32_t kbd_type;                 /* 40=ANSI, 41=ISO, 42=JIS */
+    uint32_t is_ascii_capable;
+    char source_id[128];
+} MwUCKeyboardLayoutBlob;
+
+typedef void *(*MwTisCreateFn)(int kind);
 typedef void *(*MwTisPropFn)(void *src, const void *key);
 static MwTisCreateFn g_tis_create_fn;
 static MwTisPropFn g_tis_prop_fn;
 
-void _scion_register_tis_hooks(MwTisCreateFn create_fn, MwTisPropFn prop_fn) {
+/* Initialized to real CFStringRef constants by AppKit (+load) via _scion_register_tis_hooks */
+const void *kTISPropertyUnicodeKeyLayoutData = 0;
+const void *kTISPropertyInputSourceID = 0;
+const void *kTISPropertyLocalizedName = 0;
+const void *kTISPropertyInputSourceCategory = 0;
+const void *kTISPropertyInputSourceType = 0;
+const void *kTISPropertyInputSourceIsASCIICapable = 0;
+const void *kTISPropertyInputSourceIsEnabled = 0;
+const void *kTISPropertyInputSourceIsSelected = 0;
+
+void _scion_register_tis_hooks(MwTisCreateFn create_fn, MwTisPropFn prop_fn, const void *const *keys, int nkeys) {
     g_tis_create_fn = create_fn;
     g_tis_prop_fn = prop_fn;
+    if (keys && nkeys >= 8) {
+        kTISPropertyUnicodeKeyLayoutData = keys[0];
+        kTISPropertyInputSourceID = keys[1];
+        kTISPropertyLocalizedName = keys[2];
+        kTISPropertyInputSourceCategory = keys[3];
+        kTISPropertyInputSourceType = keys[4];
+        kTISPropertyInputSourceIsASCIICapable = keys[5];
+        kTISPropertyInputSourceIsEnabled = keys[6];
+        kTISPropertyInputSourceIsSelected = keys[7];
+    }
 }
 
-void *TISCopyCurrentASCIICapableKeyboardLayoutInputSource(void) { return g_tis_create_fn ? g_tis_create_fn() : 0; }
-void *TISCopyCurrentKeyboardLayoutInputSource(void) { return g_tis_create_fn ? g_tis_create_fn() : 0; }
-void *TISCopyCurrentKeyboardInputSource(void) { return g_tis_create_fn ? g_tis_create_fn() : 0; }
-void *TISGetInputSourceProperty(void *src, const void *key) { return (src && g_tis_prop_fn) ? g_tis_prop_fn(src, key) : 0; }
-const void *kTISPropertyUnicodeKeyLayoutData = "TISPropertyUnicodeKeyLayoutData";
-const void *kTISPropertyInputSourceID = "TISPropertyInputSourceID";
-const void *kTISPropertyLocalizedName = "TISPropertyLocalizedName";
+void *TISCopyCurrentKeyboardInputSource(void) { return g_tis_create_fn ? g_tis_create_fn(0) : 0; }
+void *TISCopyCurrentKeyboardLayoutInputSource(void) { return g_tis_create_fn ? g_tis_create_fn(1) : 0; }
+void *TISCopyCurrentASCIICapableKeyboardLayoutInputSource(void) { return g_tis_create_fn ? g_tis_create_fn(2) : 0; }
+void *TISGetInputSourceProperty(void *src, const void *key) { return (src && key && g_tis_prop_fn) ? g_tis_prop_fn(src, key) : 0; }
 
+/* UCKeyTranslate delegates to the host OS keyboard layout (Windows ToUnicodeEx / Linux X11 XKB)
+ * using the layout_id embedded in Scion's UCKeyboardLayout descriptor.
+ * ponytail: Raw external binary 'uchr' tables not created by Scion's TIS cannot yet be decoded
+ * directly; UCKeyTranslate returns paramErr (-50) for them instead of substituting a hardcoded map. */
 int UCKeyTranslate(const void *layout, uint16_t code, uint16_t action, uint32_t mods, uint32_t kbd, uint32_t opts, uint32_t *dead, unsigned long max, unsigned long *len, uint16_t *out) {
-    if (dead) *dead = 0;
     if (len) *len = 0;
-    if (!max || !out) return 0;
+    if (!layout || action > 3 || (max > 0 && !out)) return -50; /* paramErr */
 
-    static const struct { uint16_t vk; uint16_t normal; uint16_t shifted; } tbl[] = {
-        {0x00, 'a', 'A'}, {0x01, 's', 'S'}, {0x02, 'd', 'D'}, {0x03, 'f', 'F'},
-        {0x04, 'h', 'H'}, {0x05, 'g', 'G'}, {0x06, 'z', 'Z'}, {0x07, 'x', 'X'},
-        {0x08, 'c', 'C'}, {0x09, 'v', 'V'}, {0x0B, 'b', 'B'}, {0x0C, 'q', 'Q'},
-        {0x0D, 'w', 'W'}, {0x0E, 'e', 'E'}, {0x0F, 'r', 'R'}, {0x10, 'y', 'Y'},
-        {0x11, 't', 'T'}, {0x12, '1', '!'}, {0x13, '2', '@'}, {0x14, '3', '#'},
-        {0x15, '4', '$'}, {0x16, '6', '^'}, {0x17, '5', '%'}, {0x18, '=', '+'},
-        {0x19, '9', '('}, {0x1A, '7', '&'}, {0x1B, '-', '_'}, {0x1C, '8', '*'},
-        {0x1D, '0', ')'}, {0x1E, ']', '}'}, {0x1F, 'o', 'O'}, {0x20, 'u', 'U'},
-        {0x21, '[', '{'}, {0x22, 'i', 'I'}, {0x23, 'p', 'P'}, {0x24, '\r', '\r'},
-        {0x25, 'l', 'L'}, {0x26, 'j', 'J'}, {0x27, '\'', '"'}, {0x28, 'k', 'K'},
-        {0x29, ';', ':'}, {0x2A, '\\', '|'}, {0x2B, ',', '<'}, {0x2C, '/', '?'},
-        {0x2D, 'n', 'N'}, {0x2E, 'm', 'M'}, {0x2F, '.', '>'}, {0x30, '\t', '\t'},
-        {0x31, ' ', ' '}, {0x32, '`', '~'},
-        {0x41, '.', '.'}, {0x43, '*', '*'}, {0x45, '+', '+'}, {0x4B, '/', '/'},
-        {0x4E, '-', '-'}, {0x51, '=', '='},
-        {0x52, '0', '0'}, {0x53, '1', '1'}, {0x54, '2', '2'}, {0x55, '3', '3'},
-        {0x56, '4', '4'}, {0x57, '5', '5'}, {0x58, '6', '6'}, {0x59, '7', '7'},
-        {0x5B, '8', '8'}, {0x5C, '9', '9'},
-    };
-    int shifted = (mods & 2u) != 0; /* shiftKey >> 8 */
-    for (size_t i = 0; i < sizeof(tbl) / sizeof(tbl[0]); i++) {
-        if (tbl[i].vk == code) {
-            out[0] = shifted ? tbl[i].shifted : tbl[i].normal;
-            if (len) *len = 1;
-            return 0;
-        }
+    const MwUCKeyboardLayoutBlob *blob = (const MwUCKeyboardLayoutBlob *)layout;
+    if (blob->keyLayoutHeaderFormat != 0x0002u || blob->scion_magic != MW_UCKL_MAGIC) {
+        return -50; /* paramErr: unrecognized or corrupted UCKeyboardLayout */
     }
+
+    MwKeyTranslate req;
+    memset(&req, 0, sizeof(req));
+    req.layout_id = blob->layout_id;
+    req.mac_keycode = code;
+    req.key_action = action;
+    req.carbon_mods = mods;
+    req.options = opts;
+    req.dead_state = dead ? *dead : 0;
+
+    int64_t r = _scion_ui(UI_KEYBOARD, 1, (uint64_t)(uintptr_t)&req, 0, 0, 0);
+    if (r <= 0) return -50;
+
+    if (dead) *dead = req.dead_state;
+    unsigned long n = req.out_len;
+    if (n > max) n = max;
+    for (unsigned long i = 0; i < n; i++) out[i] = req.out_utf16[i];
+    if (len) *len = n;
     return 0;
 }
-uint8_t LMGetKbdType(void) { return 40; /* ANSI keyboard type */ }
+
+uint8_t LMGetKbdType(void) {
+    MwKeyLayoutInfo info;
+    if (_scion_ui(UI_KEYBOARD, 0, (uint64_t)(uintptr_t)&info, 0, 0, 0) == 1 && info.kbd_type) {
+        return (uint8_t)info.kbd_type;
+    }
+    return 40; /* ANSI fallback if host display is unavailable */
+}
 
 /* ---------------- Launch Services: no login items, no default handlers ---------------- */
 const void *kLSSharedFileListSessionLoginItems = "com.apple.LSSharedFileList.SessionLoginItems";
