@@ -1,5 +1,6 @@
 /* arm64.cpp — arm64 guests on dynarmic: memory, LSE/LRCPC2 emulation, hostcalls via SVC. */
 #include "scion.h"
+#include "uibridge.h"
 #include <atomic>
 #include <mutex>
 #include <vector>
@@ -408,6 +409,9 @@ static thread_local std::vector<ArmEnv *> *t_pool;
 #define t_idle_envs (*(t_pool ? t_pool : (t_pool = new std::vector<ArmEnv *>)))
 static std::mutex g_spare_mu;
 static std::vector<ArmEnv *> g_spare;
+static std::mutex g_all_envs_mu;
+static std::vector<ArmEnv *> g_all_envs;
+static std::atomic<uint64_t> g_jit_cfg_bytes{0};
 void arm64_thread_end() {
     if (!t_pool) return;
     {
@@ -448,8 +452,10 @@ static ArmEnv *new_env(struct gthread *t) {
     cfg.code_cache = g_code_cache;
     cfg.code_cache_verify = g_code_cache_mode && !strcmp(g_code_cache_mode, "verify");
     cfg.code_cache_selftest = g_code_cache_mode && !strcmp(g_code_cache_mode, "selftest");
+    g_jit_cfg_bytes.store(cfg.code_cache_size, std::memory_order_relaxed);
     e->jit = new Dynarmic::A64::Jit(cfg);
     { std::lock_guard<std::mutex> l(g_inv_mu); e->inv_seen = g_inv_log.size(); }   /* a new JIT has nothing stale */
+    { std::lock_guard<std::mutex> l(g_all_envs_mu); g_all_envs.push_back(e); }
     return e;
 }
 uint64_t run_arm64(uint64_t pc, const uint64_t *args, int nargs, uint64_t sp, struct gthread *t) {
@@ -497,7 +503,6 @@ uint64_t run_arm64(uint64_t pc, const uint64_t *args, int nargs, uint64_t sp, st
     return r;
 }
 
-
 void arm64_init(const std::string &main_path) {
     g_monitor = new Dynarmic::ExclusiveMonitor(MAX_CPUS);
     g_code_cache_mode = getenv("SCION_JIT_CACHE");
@@ -543,7 +548,7 @@ int arm64_thread_ctl(struct gthread *t, int op, int flavor, void *state) {
 
 void arm64_exit() {
     if (!g_code_cache) return;
-    if (g_code_cache_mode && strcmp(g_code_cache_mode, "nodisk"))
+    if ((g_code_cache_mode && strcmp(g_code_cache_mode, "nodisk")) || getenv("SCION_MEM_PROF"))
         fprintf(stderr, "[scion] JIT code cache: %s\n", Dynarmic::A64::CodeCacheStats(*g_code_cache).c_str());
     if (g_code_cache_file.empty() || !Dynarmic::A64::SaveCodeCache(*g_code_cache, g_code_cache_file, g_code_cache_key)) return;
     /* the programs' caches together stay under 512 MB: the least recently written go */
@@ -563,4 +568,25 @@ void arm64_exit() {
         uintmax_t n = fs::file_size(f.second, ec);
         if (fs::remove(f.second, ec)) total -= n;
     }
+}
+
+void arm64_mem_stats(void *out_ptr) {
+    MwMemStats *o = (MwMemStats *)out_ptr;
+    if (!o) return;
+    o->flags |= MW_MEM_HAS_JIT;
+    o->jit_cfg_cache_bytes = g_jit_cfg_bytes.load(std::memory_order_relaxed);
+    o->jit_inv_log = g_inv_n.load(std::memory_order_relaxed);
+    o->jit_aliases = g_alias_n.load(std::memory_order_relaxed);
+    {
+        std::lock_guard<std::mutex> l(g_spare_mu);
+        o->jit_spare = (uint32_t)g_spare.size();
+    }
+    uint64_t cb = 0, cr = 0;
+    {
+        std::lock_guard<std::mutex> l(g_all_envs_mu);
+        o->jit_created = (uint32_t)g_all_envs.size();
+        for (ArmEnv *e : g_all_envs) { cb += e->callbacks; cr += e->code_reads; }
+    }
+    o->jit_callbacks = cb;
+    o->jit_code_reads = cr;
 }

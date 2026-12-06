@@ -45,7 +45,8 @@ bool host_map_segment(void *dst, uint64_t len, const std::string &path, uint64_t
 /* the mapping around a: [lo, hi) with D_PROT_* bits; false if nothing is mapped there */
 bool host_mem_query(uint64_t a, uint64_t *lo, uint64_t *hi, int *prot);
 int host_pid();
-HCABI A hc_ui(A op, A a, A b, A c, A d, A e); /* ui_hotkey.cpp */
+HCABI A hc_ui(A op, A a, A b, A c, A d, A e); /* ui_mem.cpp */
+HCABI A hc_ui_hotkey(A op, A a, A b, A c, A d, A e); /* ui_hotkey.cpp */
 HCABI A hc_ui_base(A op, A a, A b, A c, A d, A e); /* ui.cpp / ui_linux.cpp */
 /* net.cpp: sockets and kqueue for both hosts */
 HCABI A hc_net(A op, A a, A b, A c, A d, A e);
@@ -131,3 +132,4 @@ uint64_t arm64_translate(uint64_t a);                  /* guest address -> backi
 size_t arm64_alias_count();
 int arm64_thread_ctl(struct gthread *t, int op, int flavor, void *state);   /* mach thread_suspend/resume/get/set_state */
 bool arm64_thread_peek(struct gthread *t, struct darm_state *st, bool *hostcall, uint64_t *callbacks, uint64_t *code_reads);
+void arm64_mem_stats(void *mw_mem_stats_out);

@@ -46,6 +46,7 @@ enum {
                             PostScript names, one per line, in names), -1: not a font file */
     UI_HOTKEY,           /* id (> 0), op (1 register, 0 unregister, 2 poll fired id), mac_keycode, ui_modifiers -> 1/id ok, 0 conflict/none, -1 invalid, -2 unsupported */
     UI_KEYBOARD,         /* op (0 query active MwKeyLayoutInfo*, 1 translate MwKeyTranslate*) -> 1 ok, 0 fail/unavailable, -1 invalid */
+    UI_MEM_STATS,        /* MwMemStats *out -> 1 ok, 0 unsupported */
     UI_OP_COUNT
 };
 
@@ -201,3 +202,41 @@ typedef struct {
     uint32_t out_len;           /* out: UTF-16 code units written (0..8) */
     uint16_t out_utf16[8];      /* out: UTF-16 code units */
 } MwKeyTranslate;
+
+/* Host process memory, CPU, and ARM64 JIT telemetry (UI_MEM_STATS; opt-in via SCION_MEM_PROF=1) */
+enum {
+    MW_MEM_HAS_WS          = 1u << 0,
+    MW_MEM_HAS_PRIV_WS     = 1u << 1,
+    MW_MEM_HAS_PRIV_BYTES  = 1u << 2,
+    MW_MEM_HAS_VM_BREAKDOWN= 1u << 3,
+    MW_MEM_HAS_ALLOCATOR   = 1u << 4,
+    MW_MEM_HAS_CPU_TIME    = 1u << 5,
+    MW_MEM_HAS_JIT         = 1u << 6,
+};
+
+typedef struct {
+    uint32_t flags;               /* MW_MEM_HAS_* bitmask of metrics actually measured on this host */
+    uint32_t is_arm64;            /* 1 if guest is ARM64 (Dynarmic), 0 if x86_64 */
+    uint64_t working_set;         /* Resident / Working Set bytes (Windows WorkingSetSize, Linux VmRSS) */
+    uint64_t peak_working_set;    /* Peak resident bytes (Windows PeakWorkingSetSize, Linux VmHWM) */
+    uint64_t private_ws;          /* Private Working Set bytes (Linux smaps_rollup Private_Clean+Private_Dirty) */
+    uint64_t private_bytes;       /* Private committed bytes (Windows PrivateUsage; Linux RssAnon) */
+    uint64_t vm_reserved;         /* Reserved-only virtual memory bytes (non-overlapping with vm_committed) */
+    uint64_t vm_committed;        /* Committed virtual memory bytes (sum of mutually exclusive buckets below) */
+    uint64_t private_data_bytes;  /* Committed private non-exec bytes (heaps, stacks, guest allocs) */
+    uint64_t exec_jit_bytes;      /* Committed private executable bytes (JIT code caches) */
+    uint64_t shared_mapped_bytes; /* Committed MEM_MAPPED / shared file-backed bytes */
+    uint64_t image_mapped_bytes;  /* Committed MEM_IMAGE / executable & library mapping bytes */
+    uint64_t alloc_in_use;        /* Host allocator bytes currently in use (Linux mallinfo2 uordblks) */
+    uint64_t alloc_retained;      /* Host allocator bytes freed but retained (Linux mallinfo2 fordblks) */
+    uint64_t cpu_user_ns;         /* Process user CPU time in nanoseconds */
+    uint64_t cpu_kernel_ns;       /* Process kernel/system CPU time in nanoseconds */
+    /* ARM64 Dynarmic JIT metrics (valid when MW_MEM_HAS_JIT is set) */
+    uint32_t jit_created;         /* Total Dynarmic::A64::Jit instances created */
+    uint32_t jit_spare;           /* Currently spare/reusable JIT instances */
+    uint64_t jit_cfg_cache_bytes; /* Configured code_cache_size per JIT instance */
+    uint64_t jit_inv_log;         /* Code invalidation log entries */
+    uint64_t jit_aliases;         /* Active vm_remap alias count */
+    uint64_t jit_callbacks;       /* Slow memory callback count across known JITs */
+    uint64_t jit_code_reads;      /* Instruction fetch reads for JIT compilation */
+} MwMemStats;
