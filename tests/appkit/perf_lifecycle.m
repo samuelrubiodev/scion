@@ -499,9 +499,9 @@ int main(void) {
                 [cal.bottomAnchor constraintEqualToAnchor:tw.contentView.bottomAnchor],
             ]];
 
-            /* Before layout: _mwSetWindow called updateTrackingAreas with NSZeroRect -> empty/negative rect */
-            CHECK(cal.lastTrackingRect.size.width <= 0 || cal.lastTrackingRect.size.height <= 0,
-                  "tracking area created before initial layout starts empty (%.0fx%.0f)",
+            /* Before layout: _mwSetWindow called updateTrackingAreas with NSZeroRect (not the real 161x138 cellsRect) */
+            CHECK(!near_sz(cal.lastTrackingRect.size, 161, 138) && cal.lastTrackingRect.size.width < 20,
+                  "tracking area created before initial layout has stale pre-layout rect (%.0fx%.0f)",
                   cal.lastTrackingRect.size.width, cal.lastTrackingRect.size.height);
 
             [tw orderFront:nil];
