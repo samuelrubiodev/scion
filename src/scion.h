@@ -45,7 +45,8 @@ bool host_map_segment(void *dst, uint64_t len, const std::string &path, uint64_t
 /* the mapping around a: [lo, hi) with D_PROT_* bits; false if nothing is mapped there */
 bool host_mem_query(uint64_t a, uint64_t *lo, uint64_t *hi, int *prot);
 int host_pid();
-HCABI A hc_ui(A op, A a, A b, A c, A d, A e); /* ui.cpp */
+HCABI A hc_ui(A op, A a, A b, A c, A d, A e); /* ui_hotkey.cpp */
+HCABI A hc_ui_base(A op, A a, A b, A c, A d, A e); /* ui.cpp / ui_linux.cpp */
 /* net.cpp: sockets and kqueue for both hosts */
 HCABI A hc_net(A op, A a, A b, A c, A d, A e);
 /* http.cpp: HTTP(S) for URLSession (NET_HTTP_*) */
