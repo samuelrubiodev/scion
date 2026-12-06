@@ -123,7 +123,7 @@ static void gauss(double *A, double *b, double *x, int n) {
     }
 }
 static double eval(const Expr *e, const double *x) { double v = e->k; for (int i = 0; i < e->n; i++) v += e->c[i] * x[e->v[i]]; return v; }
-/* rootSize: the root's size is a variable too (resizable windows hold at 500; non-resizable at 200; fittingSize at 50). */
+/* rootSize: the root's size is a variable too (resizable windows hold at 500; non-resizable and fittingSize at 50). */
 static BOOL solve_once_ex(NSView *root, BOOL *any, NSSize *rootSize, BOOL fitting, double stayPriority, BOOL applyFrames) {
     Sys s = {root, root.isFlipped, [NSMutableArray array], NULL, 0, 0};
     NSMutableArray *cons = [NSMutableArray array];
@@ -148,6 +148,8 @@ static BOOL solve_once_ex(NSView *root, BOOL *any, NSSize *rootSize, BOOL fittin
     for (NSUInteger i = 0; i < [s.views count]; i++) {
         NSView *v = s.views[i];
         NSSize in = effective_intrinsic(v);
+        NSViewController *vc = (rootSize && i == 0) ? nil : mw_view_controller_for_view(v);
+        NSSize pref = vc ? vc.preferredContentSize : NSZeroSize;
         for (int axis = 0; axis < 2; axis++) {
             double size = axis ? in.height : in.width;
             Expr w = {{-1, 1}, {(int)i * 4 + axis * 2, (int)i * 4 + axis * 2 + 1}, 2, 0};
@@ -155,6 +157,11 @@ static BOOL solve_once_ex(NSView *root, BOOL *any, NSSize *rootSize, BOOL fittin
                 w.k = -size;
                 term(&s, w, NSLayoutRelationLessThanOrEqual, [v contentHuggingPriorityForOrientation:axis]);
                 term(&s, w, NSLayoutRelationGreaterThanOrEqual, [v contentCompressionResistancePriorityForOrientation:axis]);
+            }
+            double psize = axis ? pref.height : pref.width;
+            if (psize > 0) {
+                w.k = -psize;
+                term(&s, w, NSLayoutRelationEqual, 400.0);
             }
             w.k = 0;
             term(&s, w, NSLayoutRelationGreaterThanOrEqual, NSLayoutPriorityRequired); /* no negative sizes */
@@ -235,7 +242,7 @@ void mw_solve_layout(NSView *root) {
     BOOL any = NO;
     NSWindow *w = root.window;
     BOOL sizesWindow = w && [w _mwRootView] == root && !w.isZoomed && !(w.styleMask & NSWindowStyleMaskFullScreen);
-    double stayPriority = (w && !(w.styleMask & NSWindowStyleMaskResizable)) ? 200.0 : 500.0;
+    double stayPriority = (w && !(w.styleMask & NSWindowStyleMaskResizable)) ? 50.0 : 500.0;
     for (int pass = 0; pass < 3; pass++) {
         NSSize sz = root.frame.size;
         BOOL changed = solve_once_ex(root, &any, sizesWindow ? &sz : NULL, NO, stayPriority, YES);

@@ -126,6 +126,11 @@ static BOOL mw_subtree_needs_layout(NSView *v) {
     return NO;
 }
 
+static const char kMWViewControllerKey = 0;
+NSViewController *mw_view_controller_for_view(NSView *v) {
+    return v ? objc_getAssociatedObject(v, &kMWViewControllerKey) : nil;
+}
+
 @implementation NSView (MWPerfCompat)
 - (void)_mwPerfLayoutSubtreeIfNeeded {
     static int depth;
@@ -159,12 +164,63 @@ static BOOL mw_subtree_needs_layout(NSView *v) {
     depth--;
 }
 
+- (void)_mwPerfViewLayout {
+    NSViewController *vc = mw_view_controller_for_view(self);
+    if (vc) [vc viewWillLayout];
+    [self _mwPerfViewLayout];
+    if (vc) [vc viewDidLayout];
+}
+
 - (void)_mwPerfSetHidden:(BOOL)h {
     BOOL old = self.isHidden;
     [self _mwPerfSetHidden:h];
     if (old != h && self.superview) {
         self.superview.needsLayout = YES;
     }
+}
+@end
+
+/* ======================================================================= NSViewController view & preferredContentSize */
+@implementation NSViewController (MWPerfCompat)
+- (NSView *)_mwPerfView {
+    NSView *v = [self _mwPerfView];
+    if (v && !objc_getAssociatedObject(v, &kMWViewControllerKey)) {
+        objc_setAssociatedObject(v, &kMWViewControllerKey, self, OBJC_ASSOCIATION_ASSIGN);
+    }
+    return v;
+}
+
+- (void)_mwPerfSetView:(NSView *)v {
+    if (self.isViewLoaded) {
+        NSView *old = [self _mwPerfView];
+        if (old && old != v && objc_getAssociatedObject(old, &kMWViewControllerKey) == self) {
+            objc_setAssociatedObject(old, &kMWViewControllerKey, nil, OBJC_ASSOCIATION_ASSIGN);
+        }
+    }
+    [self _mwPerfSetView:v];
+    if (v) objc_setAssociatedObject(v, &kMWViewControllerKey, self, OBJC_ASSOCIATION_ASSIGN);
+}
+
+- (void)_mwPerfSetPreferredContentSize:(NSSize)s {
+    NSSize old = self.preferredContentSize;
+    [self _mwPerfSetPreferredContentSize:s];
+    if (self.isViewLoaded && (fabs(old.width - s.width) > 1e-4 || fabs(old.height - s.height) > 1e-4)) {
+        NSView *v = [self _mwPerfView];
+        if (v) {
+            v.needsLayout = YES;
+            if (v.superview) v.superview.needsLayout = YES;
+        }
+    }
+}
+
+- (void)_mwPerfVCDealloc {
+    if (self.isViewLoaded) {
+        NSView *v = [self _mwPerfView];
+        if (v && objc_getAssociatedObject(v, &kMWViewControllerKey) == self) {
+            objc_setAssociatedObject(v, &kMWViewControllerKey, nil, OBJC_ASSOCIATION_ASSIGN);
+        }
+    }
+    [self _mwPerfVCDealloc];
 }
 @end
 
@@ -287,7 +343,12 @@ static void mw_perf_dl_inval(id self, SEL _cmd) {
 @implementation _MWPerfCompatBootstrap
 + (void)load {
     mw_perf_swizzle([NSView class], @selector(layoutSubtreeIfNeeded), @selector(_mwPerfLayoutSubtreeIfNeeded));
+    mw_perf_swizzle([NSView class], @selector(layout), @selector(_mwPerfViewLayout));
     mw_perf_swizzle([NSView class], @selector(setHidden:), @selector(_mwPerfSetHidden:));
+    mw_perf_swizzle([NSViewController class], @selector(view), @selector(_mwPerfView));
+    mw_perf_swizzle([NSViewController class], @selector(setView:), @selector(_mwPerfSetView:));
+    mw_perf_swizzle([NSViewController class], @selector(setPreferredContentSize:), @selector(_mwPerfSetPreferredContentSize:));
+    mw_perf_swizzle([NSViewController class], @selector(dealloc), @selector(_mwPerfVCDealloc));
     mw_perf_swizzle([NSWindow class], @selector(_mwShow:), @selector(_mwPerfShow:));
     mw_perf_swizzle([NSWindow class], @selector(sendEvent:), @selector(_mwPerfSendEvent:));
     mw_perf_swizzle([NSWindow class], @selector(_mwRenderNow), @selector(_mwPerfRenderNow));
