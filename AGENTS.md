@@ -77,3 +77,34 @@ Always test both `x86_64` and `arm64` (`{arch}` in `tests/cases.txt`):
 When reporting CI or test results:
 - Separate **Linux native**, **Wine**, **Windows CI**, **synthetic/unit**, **ARM64 translation**, and **physical Windows GUI** results clearly.
 - Cite exact failing job/test names, log lines, and missing components; never report a partial build or startup-only smoke check as full app compatibility.
+
+## 8. General API Compatibility and Implementation Integrity (Mandatory)
+
+The goal of Scion is general macOS binary compatibility, not compatibility with a specific reference application.
+Reference applications such as Itsycal must be used to discover missing or incorrect API behavior, never to define application-specific implementations.
+
+Mandatory rules:
+- Never introduce application-specific behavior based on bundle identifiers, executable names, class names, file paths, or known application-specific values.
+- Implement public API semantics rather than merely satisfying the immediate caller.
+- Never return fabricated success from an operation that has not actually succeeded.
+- Never return dummy data as if it represented real host system information.
+- Do not silently ignore parameters that materially affect API behavior.
+- Partial implementations are acceptable only when their limitations are explicitly documented using `ponytail:` comments, including what remains unsupported and how to extend the implementation.
+- Distinguish complete implementations, partial implementations, compatibility fallbacks and stubs in development reports.
+- Preserve correct error handling, memory ownership, ABI compatibility and resource lifecycles.
+- Regression tests must verify observable behavior rather than merely checking that a function exists or returns success.
+- Synthetic events and test hooks are allowed for unit testing, but must never be presented as proof of real host integration.
+- Do not bypass the functionality being tested by manually reproducing its expected result.
+- Add negative tests, boundary cases and alternative usage patterns.
+- When possible, validate new APIs using independent applications or test programs that do not reproduce the exact reference application's implementation.
+- Never weaken, disable or modify existing tests merely to make CI pass.
+- Preserve performance and avoid unnecessary allocations, polling, rendering and event processing.
+- Prefer maintainable implementations integrated into the existing architecture over accumulating compatibility hooks and method swizzling without justification.
+
+Before completing any development phase, explicitly report:
+1. Which APIs have been implemented or corrected.
+2. Which implementations are complete or partial.
+3. Which limitations remain.
+4. Whether any synthetic data or fallback behavior was introduced.
+5. How the implementation can benefit applications other than the reference application.
+6. Which behavior has been validated through real integration tests and which has only been validated synthetically.
