@@ -259,3 +259,14 @@ void CFAttributedStringReplaceAttributedString(CFMutableAttributedStringRef s, C
 }
 void CFAttributedStringBeginEditing(CFMutableAttributedStringRef s) { [MAS(s) beginEditing]; }
 void CFAttributedStringEndEditing(CFMutableAttributedStringRef s) { [MAS(s) endEditing]; }
+
+/* ---------------- data (toll-free bridged to NSData) ---------------- */
+CFDataRef CFDataCreate(CFAllocatorRef a, const uint8_t *bytes, CFIndex length) {
+    (void)a;
+    return (CFDataRef)[[NSData alloc] initWithBytes:bytes length:(NSUInteger)(length > 0 ? length : 0)];
+}
+const uint8_t *CFDataGetBytePtr(CFDataRef d) { return d ? (const uint8_t *)[(NSData *)d bytes] : NULL; }
+CFIndex CFDataGetLength(CFDataRef d) { return d ? (CFIndex)[(NSData *)d length] : 0; }
+void CFDataGetBytes(CFDataRef d, CFRange r, uint8_t *buf) {
+    if (d && buf && r.length > 0) [(NSData *)d getBytes:buf range:ns_range(r)];
+}
