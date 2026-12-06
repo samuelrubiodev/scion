@@ -1,37 +1,37 @@
 #!/bin/sh
-# Builds Scion into bin/:
-#   bin/lib/*.dylib        universal (x86_64 + arm64) Mach-O system libraries the guest loads
-#   bin/scion.exe          Windows x64 host (cross-compiled with MinGW; also runs under Wine)
-#   bin/scionw.exe         Windows GUI launcher (no console window)
-#   bin/scion              native Linux x64 host (optional, when deps/dynarmic-linux and SDL2 are present)
-#
-# Needs: clang and ld64.lld and llvm-lipo (LLVM 18+), x86_64-w64-mingw32-g++-posix, and deps/ (scripts/fetch-deps.sh
-# and scripts/build-dynarmic.sh). Does not build the Metal compiler or the Swift runtime (build_metal.sh, build_swift*.sh).
+# Builds Scion: bin/scion.exe and bin/scionw.exe (Windows x64, cross-compiled), bin/scion (the native Linux host, when
+# its dependencies are there) and the guest libraries in bin/lib (libSystem, libc++, libobjc, Foundation, Metal, AppKit,
+# GameController, AudioToolbox).
+# Needs: scripts/fetch-deps.sh and scripts/build-dynarmic.sh first (see docs/building.md). JOBS: parallel compilers
+# (default: the number of CPUs). Every object is compiled first, in parallel; then the libraries are linked in order.
 set -e
 cd "$(dirname "$0")"
 DEPS=${DEPS:-../deps}
-OUT=../bin
-T=../out/obj
-RT=../sdk/rt
-B=$DEPS/dynarmic/build
-D=$DEPS/dynarmic
-L=$DEPS/dynarmic-linux/build
-[ -f $B/src/dynarmic/libdynarmic.a ] || { echo "deps/dynarmic is not built: run scripts/fetch-deps.sh and scripts/build-dynarmic.sh"; exit 1; }
-mkdir -p $T $OUT/lib
-rm -f $T/FAILED
-
-# background jobs, JOBS (default: the number of CPUs) at a time; `finish` waits for them and fails if any did
+D=${DYNARMIC:-$DEPS/dynarmic}; B=$D/build-win; L=$D/build-linux
+mkdir -p ../out
+OUT=${OUT:-../bin}; mkdir -p $OUT/lib
+T=$(mktemp -d); trap 'rm -rf $T' EXIT
+sh build_rt.sh >/dev/null
+RT=../out/rt
 JOBS=${JOBS:-$(nproc 2>/dev/null || echo 4)}
-rm -f $T/slots; mkfifo $T/slots; exec 3<>$T/slots; rm $T/slots
-i=0; while [ $i -lt $JOBS ]; do echo >&3; i=$((i+1)); done
-job() { read -r _ <&3; ("$@" 3>&- || { echo "failed: $*" >&2; touch $T/FAILED; }; echo >&3) & }
+
+# compile jobs run in the background, JOBS at a time (a FIFO holds one token per free slot); `finish` waits for them
+# and fails if any did
+mkfifo $T/slots; exec 3<>$T/slots; rm $T/slots; i=0; while [ $i -lt $JOBS ]; do echo >&3; i=$((i+1)); done
+job() {  # command...
+  read -r _ <&3
+  ("$@" 3>&- || { echo "failed: $*" >&2; touch $T/FAILED; }; echo >&3) &
+}
 finish() { wait; [ ! -f $T/FAILED ] || exit 1; }
 
-W="-Wall -Wno-unused-parameter -Wno-unused-function -Wno-sign-compare -Wno-missing-field-initializers"
-QUIET="-Wno-deprecated-declarations -Wno-objc-property-no-attribute -Wno-protocol -Wno-incompatible-pointer-types"
-OBJC="-fobjc-runtime=macosx-11 -fno-objc-arc -fobjc-exceptions -fconstant-cfstrings -fblocks"
-KIT="-isysroot ../sdk/darwin -isystem ../sdk/include $W -Wno-objc-property-no-attribute -Wno-protocol"
-
+W="-Wall -Wno-unused-parameter"
+# Warnings that are noise for these libraries, which override methods in categories, call delegate methods on id
+# and pass nil to their own nonnull parameters by design.
+QUIET="-Wno-objc-protocol-method-implementation -Wno-nonnull -Wno-missing-noescape -Wno-unused-property-ivar \
+  -Wno-objc-missing-super-calls -Wno-objc-designated-initializers -Wno-incomplete-implementation -Wno-objc-method-access \
+  -Wno-atomic-property-with-user-defined-accessor -Wno-gnu-folding-constant -Wno-mismatched-parameter-types"
+OBJC="-fobjc-runtime=macosx-11 -fno-objc-arc -fobjc-exceptions -funwind-tables -fconstant-cfstrings"
+KIT="-isysroot ../sdk/darwin -isystem ../sdk/include $W $QUIET -Wno-objc-property-no-attribute -Wno-objc-protocol-property-synthesis -Wno-protocol"
 FOUNDATION="NSString collections system regex json runloop extra swift calendar url plist coder cf more kvo eventkit xpc constlit"
 APPKIT="app window menu widgets cg cgdraw draw coretext layout nib document scroll table misc statusbar lzfse assets prefs_compat controls_compat perf_compat hotkey_compat"
 
@@ -92,13 +92,13 @@ for a in x86_64 arm64; do
   # GameController (CoreHaptics aliases onto it): controllers from UI_PAD, haptics -> UI_RUMBLE
   dylib $a $F/GameController.framework/Versions/A/GameController $T/gc_$a.dylib $T/gc_$a.o $T/fnd_$a.dylib $T/objc_$a.dylib $T/ls_$a.dylib
   # AudioToolbox (AudioUnit and CoreAudio alias onto it): sound through UI_AUDIO_*
-  dylib $a $F/AudioToolbox.framework/Versions/A/AudioToolbox $T/at_$a.dylib $T/at_$a.o $T/ls_$a.dylib
+  dylib $a $F/AudioToolbox.framework/Versions/A/AudioToolbox $T/at_$a.dylib $T/at_$a.o $T/fnd_$a.dylib $T/objc_$a.dylib $T/ls_$a.dylib
 done
 for l in ls:libSystem.B cxx:libc++.1 objc:libobjc.A fnd:Foundation mtl:Metal ak:AppKit gc:GameController at:AudioToolbox; do
   llvm-lipo-18 -create $T/${l%%:*}_x86_64.dylib $T/${l%%:*}_arm64.dylib -output $OUT/lib/${l#*:}.dylib
 done
 x86_64-w64-mingw32-g++-posix -municode $T/win_*.o -o $OUT/scion.exe \
-  $B/src/dynarmic/libdynarmic.a $(find $B/externals -name '*.a') -lws2_2 -lwinhttp -lshlwapi -lbcrypt -lwinmm -lsynchronization -ldwmapi -lole32 -luuid -lgdi32 \
+  $B/src/dynarmic/libdynarmic.a $(find $B/externals -name '*.a') -lws2_32 -lwinhttp -lshlwapi -lbcrypt -lwinmm -lsynchronization -ldwmapi -lole32 -luuid -lgdi32 \
   -lshell32 -lwindowscodecs -static -Wl,-Map=../out/scion.map
 # scion: the native Linux host (#10), sharing lib/ with scion.exe
 [ -z "$LINUX" ] || g++ $T/lin_*.o -o $OUT/scion $L/src/dynarmic/libdynarmic.a $(find $L/externals -name '*.a') \
