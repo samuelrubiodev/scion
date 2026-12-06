@@ -42,6 +42,7 @@ static double g_prof_lat_ms, g_prof_lat_max_ms;
 static double g_prof_last_ev_ts;
 static int64_t g_prof_dl_active;
 static uint64_t g_prof_dl_created, g_prof_dl_inval;
+static uint64_t g_prof_track_upd;
 
 static MwWinProf *mw_wprof_get(NSWindow *w) {
     if (!w) return NULL;
@@ -75,14 +76,14 @@ static void mw_perf_prof_dump(const char *tag) {
             "[ui-prof-detail %s t=%.2fs] layout(run=%llu skip=%llu avg=%.2fms max=%.2fms tot=%.1fms) "
             "ev(n=%llu avg=%.2fms max=%.2fms tot=%.1fms) "
             "ren(n=%llu avg=%.2fms max=%.2fms tot=%.1fms lat=%.2f/%.2fms) "
-            "dl(active=%lld add=%llu inv=%llu)\n",
+            "dl(active=%lld add=%llu inv=%llu) trackUpd=%llu\n",
             tag, elapsed,
             (unsigned long long)g_prof_layout_run, (unsigned long long)g_prof_layout_skip,
             lAvg, g_prof_layout_max_ms, g_prof_layout_ms,
             (unsigned long long)g_prof_ev_n, eAvg, g_prof_ev_max_ms, g_prof_ev_ms,
             (unsigned long long)g_prof_ren_n, rAvg, g_prof_ren_max_ms, g_prof_ren_ms,
             latAvg, g_prof_lat_max_ms,
-            (long long)g_prof_dl_active, (unsigned long long)g_prof_dl_created, (unsigned long long)g_prof_dl_inval);
+            (long long)g_prof_dl_active, (unsigned long long)g_prof_dl_created, (unsigned long long)g_prof_dl_inval, (unsigned long long)g_prof_track_upd);
     for (int i = 0; i < g_wprof_n; i++) {
         MwWinProf *p = &g_wprof[i];
         if (!p->renders && !p->events && !p->shows && !p->hides) continue;
@@ -127,8 +128,28 @@ static BOOL mw_subtree_needs_layout(NSView *v) {
 }
 
 static const char kMWViewControllerKey = 0;
+static const char kMWNeedsTrackingUpdateKey = 0;
 NSViewController *mw_view_controller_for_view(NSView *v) {
     return v ? objc_getAssociatedObject(v, &kMWViewControllerKey) : nil;
+}
+
+static void mw_mark_tracking_dirty(NSView *v) {
+    for (NSView *cur = v; cur; cur = cur.superview) {
+        if (objc_getAssociatedObject(cur, &kMWNeedsTrackingUpdateKey)) break;
+        objc_setAssociatedObject(cur, &kMWNeedsTrackingUpdateKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+}
+
+static void mw_flush_tracking_updates(NSView *v) {
+    if (!v || !objc_getAssociatedObject(v, &kMWNeedsTrackingUpdateKey)) return;
+    objc_setAssociatedObject(v, &kMWNeedsTrackingUpdateKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    for (NSView *sub in [[v.subviews copy] autorelease]) {
+        mw_flush_tracking_updates(sub);
+    }
+    if (v.window) {
+        if (mw_ui_prof_enabled()) g_prof_track_upd++;
+        [v updateTrackingAreas];
+    }
 }
 
 @implementation NSView (MWPerfCompat)
@@ -136,6 +157,9 @@ NSViewController *mw_view_controller_for_view(NSView *v) {
     static int depth;
     if (!depth) {
         if (!mw_subtree_needs_layout(self)) {
+            if (objc_getAssociatedObject(self, &kMWNeedsTrackingUpdateKey)) {
+                mw_flush_tracking_updates(self);
+            }
             if (mw_ui_prof_enabled()) {
                 mw_perf_prof_ensure_started();
                 g_prof_layout_skip++;
@@ -151,6 +175,9 @@ NSViewController *mw_view_controller_for_view(NSView *v) {
         depth++;
         [self _mwPerfLayoutSubtreeIfNeeded];
         depth--;
+        if (objc_getAssociatedObject(self, &kMWNeedsTrackingUpdateKey)) {
+            mw_flush_tracking_updates(self);
+        }
         if (prof) {
             double ms = (CACurrentMediaTime() - t0) * 1000.0;
             g_prof_layout_run++;
@@ -169,6 +196,29 @@ NSViewController *mw_view_controller_for_view(NSView *v) {
     if (vc) [vc viewWillLayout];
     [self _mwPerfViewLayout];
     if (vc) [vc viewDidLayout];
+}
+
+- (void)_mwPerfSetFrameSize:(NSSize)s {
+    NSSize old = self.frame.size;
+    [self _mwPerfSetFrameSize:s];
+    if (!NSEqualSizes(old, self.frame.size)) {
+        mw_mark_tracking_dirty(self);
+    }
+}
+
+- (void)_mwPerfSetFrameOrigin:(NSPoint)p {
+    NSPoint old = self.frame.origin;
+    [self _mwPerfSetFrameOrigin:p];
+    if (!NSEqualPoints(old, self.frame.origin)) {
+        mw_mark_tracking_dirty(self);
+    }
+}
+
+- (void)_mwPerfRemoveTrackingArea:(NSTrackingArea *)a {
+    if (a && self.window) {
+        [[self.window _mwInside] removeObject:[NSValue valueWithPointer:a]];
+    }
+    [self _mwPerfRemoveTrackingArea:a];
 }
 
 - (void)_mwPerfSetHidden:(BOOL)h {
@@ -344,6 +394,9 @@ static void mw_perf_dl_inval(id self, SEL _cmd) {
 + (void)load {
     mw_perf_swizzle([NSView class], @selector(layoutSubtreeIfNeeded), @selector(_mwPerfLayoutSubtreeIfNeeded));
     mw_perf_swizzle([NSView class], @selector(layout), @selector(_mwPerfViewLayout));
+    mw_perf_swizzle([NSView class], @selector(setFrameSize:), @selector(_mwPerfSetFrameSize:));
+    mw_perf_swizzle([NSView class], @selector(setFrameOrigin:), @selector(_mwPerfSetFrameOrigin:));
+    mw_perf_swizzle([NSView class], @selector(removeTrackingArea:), @selector(_mwPerfRemoveTrackingArea:));
     mw_perf_swizzle([NSView class], @selector(setHidden:), @selector(_mwPerfSetHidden:));
     mw_perf_swizzle([NSViewController class], @selector(view), @selector(_mwPerfView));
     mw_perf_swizzle([NSViewController class], @selector(setView:), @selector(_mwPerfSetView:));
