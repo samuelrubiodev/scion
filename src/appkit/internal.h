@@ -55,6 +55,9 @@ void mw_ui_prof_inval(int kind); /* 0=display 1=layer 2=layout 3=suppressed 4=up
 void mw_ui_prof_event(int kind); /* 0=move 1=coalesced 2=enter 3=exit 4=click */
 /* opt-in UI lifecycle/layout diagnostics (SCION_UI_DIAG=1; zero overhead when off) */
 int mw_ui_diag_enabled(void);
+/* opt-in memory & CPU profiler (SCION_MEM_PROF=1; zero overhead when off) */
+int mw_mem_prof_enabled(void);
+void mw_perf_note_visibility(NSWindow *w, BOOL wasVisible, BOOL nowVisible);
 NSSize mw_text_size(NSString *s, NSFont *f);             /* points; one line per '\n' */
 NSSize mw_text_size_wrapped(NSString *s, NSFont *f, CGFloat maxWidth);
 void mw_font_metrics(NSFont *f, CGFloat *ascent, CGFloat *descent);

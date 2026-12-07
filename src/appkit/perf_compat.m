@@ -1,9 +1,30 @@
-/* perf_compat.m — Layout dirty-checking, visibility lifecycle, and extended SCION_UI_PROF telemetry.
+/* perf_compat.m — Layout dirty-checking, visibility lifecycle, SCION_UI_PROF, and SCION_MEM_PROF telemetry.
  * Guest Objective-C MRC (-fno-objc-arc). Clean-room implementation. */
 #import "internal.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+struct ScionObjcMemStats {
+    uint64_t obj_alloc, obj_dealloc;
+    int64_t obj_live;
+    uint64_t rc_live, rc_cap, rc_bytes;
+    uint64_t assoc_live, assoc_cap, assoc_bytes;
+    uint64_t weak_live, weak_cap, weak_bytes;
+    uint64_t synclock_count;
+    uint64_t pool_pushes, pool_pops, pool_drained, pool_cur_depth, pool_max_depth, pool_buf_bytes;
+};
+extern void _scion_objc_mem_tracking_set(int on);
+extern void _scion_objc_mem_stats(struct ScionObjcMemStats *out);
+
+int mw_mem_prof_enabled(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *v = getenv("SCION_MEM_PROF");
+        on = (v && *v && strcmp(v, "0") != 0) ? 1 : 0;
+    }
+    return on;
+}
 
 static void mw_perf_swizzle(Class cls, SEL orig, SEL repl) {
     Method ma = class_getInstanceMethod(cls, orig);
@@ -39,10 +60,11 @@ static double g_prof_ev_ms, g_prof_ev_max_ms;
 static uint64_t g_prof_ren_n, g_prof_lat_n;
 static double g_prof_ren_ms, g_prof_ren_max_ms;
 static double g_prof_lat_ms, g_prof_lat_max_ms;
-static double g_prof_last_ev_ts;
+static double g_prof_dirty_ts;
 static int64_t g_prof_dl_active;
 static uint64_t g_prof_dl_created, g_prof_dl_inval;
 static uint64_t g_prof_track_upd;
+static NSWindow *g_notified_vis_win;
 
 static MwWinProf *mw_wprof_get(NSWindow *w) {
     if (!w) return NULL;
@@ -100,16 +122,98 @@ static void mw_perf_prof_dump(const char *tag) {
     fflush(stderr);
 }
 
-static void mw_perf_prof_exit(void) { mw_perf_prof_dump("exit"); }
+static uint64_t g_mp_prev_ws, g_mp_prev_priv, g_mp_prev_cpu_ns;
+static double g_mp_prev_ts;
+static uint64_t g_mp_peak_priv, g_mp_peak_rc_bytes;
+
+static double to_mb(uint64_t b) { return (double)b / (1024.0 * 1024.0); }
+static double to_kb(uint64_t b) { return (double)b / 1024.0; }
+
+static void mw_mem_prof_dump(const char *tag) {
+    if (!mw_mem_prof_enabled()) return;
+    double now = CACurrentMediaTime();
+    double elapsed = g_perf_prof_t0 > 0 ? (now - g_perf_prof_t0) : 0.0;
+    MwMemStats hm;
+    memset(&hm, 0, sizeof hm);
+    int has_host = (ui(UI_MEM_STATS, (uint64_t)(uintptr_t)&hm, 0, 0, 0, 0) == 1);
+    struct ScionObjcMemStats om;
+    memset(&om, 0, sizeof om);
+    _scion_objc_mem_stats(&om);
+
+    if (hm.private_bytes > g_mp_peak_priv) g_mp_peak_priv = hm.private_bytes;
+    if (om.rc_bytes > g_mp_peak_rc_bytes) g_mp_peak_rc_bytes = om.rc_bytes;
+
+    double d_ws = g_mp_prev_ts > 0 ? ((double)((int64_t)hm.working_set - (int64_t)g_mp_prev_ws) / (1024.0 * 1024.0)) : 0.0;
+    double d_priv = g_mp_prev_ts > 0 ? ((double)((int64_t)hm.private_bytes - (int64_t)g_mp_prev_priv) / (1024.0 * 1024.0)) : 0.0;
+    uint64_t cpu_tot = hm.cpu_user_ns + hm.cpu_kernel_ns;
+    double cpu_pct = 0.0;
+    if ((hm.flags & MW_MEM_HAS_CPU_TIME) && g_mp_prev_ts > 0 && now > g_mp_prev_ts) {
+        cpu_pct = 100.0 * (double)(cpu_tot - g_mp_prev_cpu_ns) / ((now - g_mp_prev_ts) * 1e9);
+    }
+
+    if (has_host) {
+        fprintf(stderr,
+                "[mem-prof %s t=%.2fs arch=%s] ws=%.2fMB(d=%+.2f peak=%.2f) priv_bytes=%.2fMB(d=%+.2f peak=%.2f)",
+                tag, elapsed, hm.is_arm64 ? "arm64" : "x86_64",
+                to_mb(hm.working_set), d_ws, to_mb(hm.peak_working_set),
+                to_mb(hm.private_bytes), d_priv, to_mb(g_mp_peak_priv));
+        if (hm.flags & MW_MEM_HAS_PRIV_WS)
+            fprintf(stderr, " priv_ws=%.2fMB", to_mb(hm.private_ws));
+        if (hm.flags & MW_MEM_HAS_VM_BREAKDOWN)
+            fprintf(stderr, " vm(res=%.1fMB com=%.1fMB priv_data=%.2fMB exec_jit=%.2fMB mapped=%.2fMB img=%.2fMB)",
+                    to_mb(hm.vm_reserved), to_mb(hm.vm_committed), to_mb(hm.private_data_bytes),
+                    to_mb(hm.exec_jit_bytes), to_mb(hm.shared_mapped_bytes), to_mb(hm.image_mapped_bytes));
+        if (hm.flags & MW_MEM_HAS_ALLOCATOR)
+            fprintf(stderr, " heap(used=%.2fMB retained=%.2fMB)", to_mb(hm.alloc_in_use), to_mb(hm.alloc_retained));
+        if (hm.flags & MW_MEM_HAS_CPU_TIME)
+            fprintf(stderr, " cpu=%.1f%%(u=%.2fs k=%.2fs)", cpu_pct, hm.cpu_user_ns / 1e9, hm.cpu_kernel_ns / 1e9);
+        fprintf(stderr, "\n");
+        if (hm.flags & MW_MEM_HAS_JIT) {
+            fprintf(stderr,
+                    "  [mem-prof-jit] jits=%u(spare=%u) cfg=%.1fMB inv=%llu alias=%llu slow_cb=%llu code_rd=%llu\n",
+                    hm.jit_created, hm.jit_spare, to_mb(hm.jit_cfg_cache_bytes),
+                    (unsigned long long)hm.jit_inv_log, (unsigned long long)hm.jit_aliases,
+                    (unsigned long long)hm.jit_callbacks, (unsigned long long)hm.jit_code_reads);
+        }
+    }
+    fprintf(stderr,
+            "  [mem-prof-objc] objs(live=%lld alloc=%llu dealloc=%llu) rc(live=%llu cap=%llu %.1fKB peak=%.1fKB) "
+            "assoc(live=%llu cap=%llu %.1fKB) weak(live=%llu %.1fKB) sync=%llu pool(d=%llu max=%llu drain=%llu %.1fKB)\n",
+            (long long)om.obj_live, (unsigned long long)om.obj_alloc, (unsigned long long)om.obj_dealloc,
+            (unsigned long long)om.rc_live, (unsigned long long)om.rc_cap, to_kb(om.rc_bytes), to_kb(g_mp_peak_rc_bytes),
+            (unsigned long long)om.assoc_live, (unsigned long long)om.assoc_cap, to_kb(om.assoc_bytes),
+            (unsigned long long)om.weak_live, to_kb(om.weak_bytes), (unsigned long long)om.synclock_count,
+            (unsigned long long)om.pool_cur_depth, (unsigned long long)om.pool_max_depth,
+            (unsigned long long)om.pool_drained, to_kb(om.pool_buf_bytes));
+    NSUInteger win_total = [g_windows_list() count], win_vis = 0;
+    for (NSWindow *w in g_windows_list()) if (w.isVisible) win_vis++;
+    fprintf(stderr,
+            "  [mem-prof-ui] wins(guest=%lu/%lu host=%u px=%.1fKB) dl=%lld\n",
+            (unsigned long)win_vis, (unsigned long)win_total, hm.host_win_count, to_kb(hm.host_win_px_bytes),
+            (long long)g_prof_dl_active);
+    fflush(stderr);
+    g_mp_prev_ws = hm.working_set;
+    g_mp_prev_priv = hm.private_bytes;
+    g_mp_prev_cpu_ns = cpu_tot;
+    g_mp_prev_ts = now;
+}
+
+static void mw_perf_prof_exit(void) {
+    mw_perf_prof_dump("exit");
+    mw_mem_prof_dump("exit");
+}
 
 @interface _MWPerfProfTimer : NSObject
 @end
 @implementation _MWPerfProfTimer
-- (void)tick:(NSTimer *)t { mw_perf_prof_dump("5s"); }
+- (void)tick:(NSTimer *)t {
+    mw_perf_prof_dump("5s");
+    mw_mem_prof_dump("5s");
+}
 @end
 
 static void mw_perf_prof_ensure_started(void) {
-    if (g_perf_prof_started || !mw_ui_prof_enabled()) return;
+    if (g_perf_prof_started || (!mw_ui_prof_enabled() && !mw_mem_prof_enabled())) return;
     g_perf_prof_started = 1;
     g_perf_prof_t0 = CACurrentMediaTime();
     atexit(mw_perf_prof_exit);
@@ -280,6 +384,29 @@ static void mw_flush_tracking_updates(NSView *v) {
 - (void)_mwShow:(int)how;
 @end
 
+void mw_perf_note_visibility(NSWindow *w, BOOL wasVisible, BOOL nowVisible) {
+    if (!w || wasVisible == nowVisible) return;
+    g_notified_vis_win = w;
+    if (!nowVisible) g_prof_dirty_ts = 0.0;
+    if (mw_ui_prof_enabled() || mw_mem_prof_enabled()) mw_perf_prof_ensure_started();
+    if (mw_ui_prof_enabled()) {
+        MwWinProf *wp = mw_wprof_get(w);
+        if (wp) {
+            wp->vis = nowVisible ? 1 : 0;
+            if (nowVisible) wp->shows++;
+            else wp->hides++;
+        }
+        double elapsed = g_perf_prof_t0 > 0 ? (CACurrentMediaTime() - g_perf_prof_t0) : 0.0;
+        fprintf(stderr, "[ui-prof-vis t=%.2fs] wid=%u %s vis=%d->%d title=\"%s\"\n",
+                elapsed, [w _mwId], nowVisible ? "show" : "hide",
+                wasVisible ? 1 : 0, nowVisible ? 1 : 0,
+                w.title.length ? [w.title UTF8String] : "");
+        fflush(stderr);
+    }
+    [[NSNotificationCenter defaultCenter] postNotificationName:NSWindowDidChangeOcclusionStateNotification
+                                                        object:w];
+}
+
 @implementation NSWindow (MWPerfCompat)
 - (void)_mwPerfShow:(int)how {
     BOOL wasVisible = self.isVisible;
@@ -291,22 +418,33 @@ static void mw_flush_tracking_updates(NSView *v) {
     [self _mwPerfShow:how];
     BOOL nowVisible = self.isVisible;
     if (wasVisible != nowVisible) {
-        if (mw_ui_prof_enabled()) {
-            mw_perf_prof_ensure_started();
-            MwWinProf *wp = mw_wprof_get(self);
-            if (wp) {
-                if (nowVisible) wp->shows++;
-                else wp->hides++;
-            }
-            double elapsed = g_perf_prof_t0 > 0 ? (CACurrentMediaTime() - g_perf_prof_t0) : 0.0;
-            fprintf(stderr, "[ui-prof-vis t=%.2fs] wid=%u %s vis=%d->%d title=\"%s\"\n",
-                    elapsed, [self _mwId], nowVisible ? "show" : "hide",
-                    wasVisible ? 1 : 0, nowVisible ? 1 : 0,
-                    self.title.length ? [self.title UTF8String] : "");
-            fflush(stderr);
-        }
-        [[NSNotificationCenter defaultCenter] postNotificationName:NSWindowDidChangeOcclusionStateNotification
-                                                            object:self];
+        mw_perf_note_visibility(self, wasVisible, nowVisible);
+    }
+}
+
+- (void)_mwPerfClose {
+    BOOL wasVisible = self.isVisible;
+    if (wasVisible) {
+        mw_tracking_update(self, nil, YES);
+    }
+    NSWindow *prevNotified = g_notified_vis_win;
+    g_notified_vis_win = nil;
+    [self _mwPerfClose];
+    BOOL nowVisible = self.isVisible;
+    if (wasVisible != nowVisible && g_notified_vis_win != self) {
+        mw_perf_note_visibility(self, wasVisible, nowVisible);
+    }
+    g_notified_vis_win = prevNotified;
+}
+
+- (void)_mwPerfSetNeedsRender {
+    BOOL wasDirty = self.viewsNeedDisplay;
+    [self _mwPerfSetNeedsRender];
+    if (mw_ui_prof_enabled() && !wasDirty && self.isVisible && self.viewsNeedDisplay && g_prof_dirty_ts == 0.0) {
+        mw_perf_prof_ensure_started();
+        g_prof_dirty_ts = CACurrentMediaTime();
+    } else if (mw_mem_prof_enabled()) {
+        mw_perf_prof_ensure_started();
     }
 }
 
@@ -316,7 +454,8 @@ static void mw_flush_tracking_updates(NSView *v) {
     if (prof) {
         mw_perf_prof_ensure_started();
         t0 = CACurrentMediaTime();
-        g_prof_last_ev_ts = t0;
+    } else if (mw_mem_prof_enabled()) {
+        mw_perf_prof_ensure_started();
     }
     [self _mwPerfSendEvent:e];
     if (prof) {
@@ -339,6 +478,8 @@ static void mw_flush_tracking_updates(NSView *v) {
     if (prof) {
         mw_perf_prof_ensure_started();
         t0 = CACurrentMediaTime();
+    } else if (mw_mem_prof_enabled()) {
+        mw_perf_prof_ensure_started();
     }
     [self _mwPerfRenderNow];
     if (prof) {
@@ -347,9 +488,9 @@ static void mw_flush_tracking_updates(NSView *v) {
         g_prof_ren_n++;
         g_prof_ren_ms += ms;
         if (ms > g_prof_ren_max_ms) g_prof_ren_max_ms = ms;
-        if (g_prof_last_ev_ts > 0.0) {
-            double lat = (now - g_prof_last_ev_ts) * 1000.0;
-            g_prof_last_ev_ts = 0.0;
+        if (g_prof_dirty_ts > 0.0) {
+            double lat = (now - g_prof_dirty_ts) * 1000.0;
+            g_prof_dirty_ts = 0.0;
             g_prof_lat_n++;
             g_prof_lat_ms += lat;
             if (lat > g_prof_lat_max_ms) g_prof_lat_max_ms = lat;
@@ -370,7 +511,7 @@ static void (*g_orig_dl_add)(id, SEL, NSRunLoop *, NSRunLoopMode);
 static void (*g_orig_dl_inval)(id, SEL);
 
 static void mw_perf_dl_add(id self, SEL _cmd, NSRunLoop *rl, NSRunLoopMode mode) {
-    if (mw_ui_prof_enabled() && !objc_getAssociatedObject(self, &kDLActiveKey)) {
+    if ((mw_ui_prof_enabled() || mw_mem_prof_enabled()) && !objc_getAssociatedObject(self, &kDLActiveKey)) {
         mw_perf_prof_ensure_started();
         objc_setAssociatedObject(self, &kDLActiveKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         g_prof_dl_active++;
@@ -392,6 +533,9 @@ static void mw_perf_dl_inval(id self, SEL _cmd) {
 @interface _MWPerfCompatBootstrap : NSObject @end
 @implementation _MWPerfCompatBootstrap
 + (void)load {
+    if (mw_mem_prof_enabled()) {
+        _scion_objc_mem_tracking_set(1);
+    }
     mw_perf_swizzle([NSView class], @selector(layoutSubtreeIfNeeded), @selector(_mwPerfLayoutSubtreeIfNeeded));
     mw_perf_swizzle([NSView class], @selector(layout), @selector(_mwPerfViewLayout));
     mw_perf_swizzle([NSView class], @selector(setFrameSize:), @selector(_mwPerfSetFrameSize:));
@@ -403,8 +547,10 @@ static void mw_perf_dl_inval(id self, SEL _cmd) {
     mw_perf_swizzle([NSViewController class], @selector(setPreferredContentSize:), @selector(_mwPerfSetPreferredContentSize:));
     mw_perf_swizzle([NSViewController class], @selector(dealloc), @selector(_mwPerfVCDealloc));
     mw_perf_swizzle([NSWindow class], @selector(_mwShow:), @selector(_mwPerfShow:));
+    mw_perf_swizzle([NSWindow class], @selector(close), @selector(_mwPerfClose));
     mw_perf_swizzle([NSWindow class], @selector(sendEvent:), @selector(_mwPerfSendEvent:));
     mw_perf_swizzle([NSWindow class], @selector(_mwRenderNow), @selector(_mwPerfRenderNow));
+    mw_perf_swizzle([NSWindow class], @selector(_mwSetNeedsRender), @selector(_mwPerfSetNeedsRender));
 
     Class dlCls = NSClassFromString(@"CADisplayLink");
     if (dlCls) {
