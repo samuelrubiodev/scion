@@ -97,11 +97,16 @@ static void sm_put(struct strmap *m, const char *k, void *v) {
     if (!m->k[i]) m->n++;
     m->k[i] = k; m->v[i] = v;
 }
-struct ptrmap { uintptr_t *k; uintptr_t *v; size_t cap, n; };
+struct ptrmap { uintptr_t *k; uintptr_t *v; size_t cap, n, used; };
 static uint64_t hptr(uintptr_t p) { p ^= p >> 33; p *= 0xff51afd7ed558ccdull; p ^= p >> 33; return p; }
 static uintptr_t *pm_slot(struct ptrmap *m, uintptr_t k, int create) {
-    if (create && (m->n + 1) * 2 > m->cap) {
-        struct ptrmap n = {0, 0, m->cap ? m->cap * 2 : 1024, 0};
+    if (create && (m->used + 1) * 2 > m->cap) {
+        size_t new_cap;
+        if (!m->cap) new_cap = 64;
+        else if ((m->n + 1) * 4 > m->cap) new_cap = m->cap * 2;
+        else if (m->cap > 256 && m->n * 8 < m->cap) new_cap = m->cap / 2;
+        else new_cap = m->cap; /* compact tombstones without growing */
+        struct ptrmap n = {0, 0, new_cap, 0, 0};
         n.k = calloc(n.cap, sizeof *n.k); n.v = calloc(n.cap, sizeof *n.v);
         for (size_t i = 0; i < m->cap; i++) if (m->k[i] && m->k[i] != 1) *pm_slot(&n, m->k[i], 1) = m->v[i];
         free(m->k); free(m->v); *m = n;
@@ -114,13 +119,13 @@ static uintptr_t *pm_slot(struct ptrmap *m, uintptr_t k, int create) {
         if (!m->k[i]) break;
     }
     if (!create) return 0;
-    if (tomb != (size_t)-1) i = tomb;
+    if (tomb != (size_t)-1) { i = tomb; } else { m->used++; }
     m->k[i] = k; m->v[i] = 0; m->n++;
     return &m->v[i];
 }
 static void pm_del(struct ptrmap *m, uintptr_t k) {
     uintptr_t *v = pm_slot(m, k, 0);
-    if (v) { m->k[v - m->v] = 1; *v = 0; }
+    if (v) { m->k[v - m->v] = 1; *v = 0; if (m->n > 0) m->n--; }
 }
 
 /* ===================================================================== selectors */
@@ -511,9 +516,27 @@ static struct ptrmap assoc; /* object -> struct alist* */
 struct aent { const void *key; id value; uintptr_t policy; };
 struct alist { size_t n, cap; struct aent e[]; };
 void objc_setAssociatedObject(id o, const void *key, id value, uintptr_t policy) {
-    if (policy & 3) value = (policy & 3) == 3 ? objc_msgSend(value, s_copy) : objc_retain(value);
+    if (!o) return;
+    if (value && (policy & 3)) value = (policy & 3) == 3 ? objc_msgSend(value, s_copy) : objc_retain(value);
     id old = 0; uintptr_t oldp = 0;
     pthread_mutex_lock(&assoclock);
+    if (!value) {
+        uintptr_t *v = pm_slot(&assoc, (uintptr_t)o, 0);
+        if (v) {
+            struct alist *l = (struct alist *)*v;
+            for (size_t i = 0; l && i < l->n; i++) {
+                if (l->e[i].key == key) {
+                    old = l->e[i].value; oldp = l->e[i].policy;
+                    l->e[i] = l->e[--l->n];
+                    if (l->n == 0) { pm_del(&assoc, (uintptr_t)o); free(l); }
+                    break;
+                }
+            }
+        }
+        pthread_mutex_unlock(&assoclock);
+        if (old && (oldp & 3)) objc_release(old);
+        return;
+    }
     uintptr_t *v = pm_slot(&assoc, (uintptr_t)o, 1);
     struct alist *l = (struct alist *)*v; size_t i = 0;
     if (l) for (; i < l->n; i++) if (l->e[i].key == key) break;
@@ -542,6 +565,20 @@ void objc_removeAssociatedObjects(id o) {
     if (l) { for (size_t i = 0; i < l->n; i++) if (l->e[i].policy & 3) objc_release(l->e[i].value); free(l); }
 }
 
+/* ===================================================================== opt-in memory telemetry (SCION_MEM_PROF=1) */
+struct ScionObjcMemStats {
+    uint64_t obj_alloc, obj_dealloc;
+    int64_t obj_live;
+    uint64_t rc_live, rc_cap, rc_bytes;
+    uint64_t assoc_live, assoc_cap, assoc_bytes;
+    uint64_t weak_live, weak_cap, weak_bytes;
+    uint64_t synclock_count;
+    uint64_t pool_pushes, pool_pops, pool_drained, pool_cur_depth, pool_max_depth, pool_buf_bytes;
+};
+static int g_mem_track;
+static uint64_t g_obj_alloc, g_obj_dealloc;
+static uint64_t g_pool_pushes, g_pool_pops, g_pool_drained, g_pool_max_depth;
+
 /* ===================================================================== object lifecycle */
 id class_createInstance(Class c, size_t extra) {
     if (!c) return 0;
@@ -549,9 +586,11 @@ id class_createInstance(Class c, size_t extra) {
     id o = calloc(1, c->rw->instanceSize + extra);
     if (!o) return 0;
     o->isa = c;
+    if (__builtin_expect(g_mem_track, 0)) __atomic_fetch_add(&g_obj_alloc, 1, __ATOMIC_RELAXED);
     return o;
 }
 id _objc_rootAllocWithZone(Class c, void *zone) { return class_createInstance(c, 0); }
+static void sync_remove(id o);
 void *objc_destructInstance(id o) {
     if (!o) return o;
     for (Class c = o->isa; c; c = c->superclass) { /* ARC: .cxx_destruct releases strong ivars */
@@ -560,10 +599,11 @@ void *objc_destructInstance(id o) {
     }
     weak_clear(o);
     objc_removeAssociatedObjects(o);
+    sync_remove(o);
     struct shard *s = shard_of(o); pthread_mutex_lock(&s->m); pm_del(&s->rc, (uintptr_t)o); pthread_mutex_unlock(&s->m);
     return o;
 }
-id object_dispose(id o) { if (o) { objc_destructInstance(o); free(o); } return 0; }
+id object_dispose(id o) { if (o) { if (__builtin_expect(g_mem_track, 0)) __atomic_fetch_add(&g_obj_dealloc, 1, __ATOMIC_RELAXED); objc_destructInstance(o); free(o); } return 0; }
 id objc_alloc(Class c) { return c ? objc_msgSend((id)c, s_alloc) : 0; }
 id objc_allocWithZone(Class c) { return c ? ((id (*)(id, SEL, void *))objc_msgSend)((id)c, S("allocWithZone:"), (void *)0) : 0; } /* not objc_alloc: +alloc overrides often call [self allocWithZone:] */
 id objc_alloc_init(Class c) { id o = objc_alloc(c); return o ? objc_msgSend(o, s_init) : 0; }
@@ -586,12 +626,30 @@ static void pool_add(struct pool *p, id o) {
     if (p->n == p->cap) { p->cap = p->cap ? p->cap * 2 : 256; p->objs = realloc(p->objs, p->cap * sizeof(id)); }
     p->objs[p->n++] = o;
 }
-void *objc_autoreleasePoolPush(void) { struct pool *p = thread_pool(); pool_add(p, POOL_BOUNDARY); return (void *)(uintptr_t)p->n; }
+void *objc_autoreleasePoolPush(void) {
+    struct pool *p = thread_pool();
+    pool_add(p, POOL_BOUNDARY);
+    if (__builtin_expect(g_mem_track, 0)) {
+        __atomic_fetch_add(&g_pool_pushes, 1, __ATOMIC_RELAXED);
+        uint64_t d = (uint64_t)p->n, cur = __atomic_load_n(&g_pool_max_depth, __ATOMIC_RELAXED);
+        if (d > cur) __atomic_store_n(&g_pool_max_depth, d, __ATOMIC_RELAXED);
+    }
+    return (void *)(uintptr_t)p->n;
+}
 void objc_autoreleasePoolPop(void *token) {
     struct pool *p = thread_pool();
     size_t to = (size_t)(uintptr_t)token;
     if (!to) to = 1;
-    while (p->n >= to) { id o = p->objs[--p->n]; if (o) objc_release(o); }
+    uint64_t drained = 0;
+    while (p->n >= to) { id o = p->objs[--p->n]; if (o) { drained++; objc_release(o); } }
+    if (p->n == 0 && p->cap > 4096) {
+        id *shrunk = realloc(p->objs, 256 * sizeof(id));
+        if (shrunk) { p->objs = shrunk; p->cap = 256; }
+    }
+    if (__builtin_expect(g_mem_track, 0)) {
+        __atomic_fetch_add(&g_pool_pops, 1, __ATOMIC_RELAXED);
+        if (drained) __atomic_fetch_add(&g_pool_drained, drained, __ATOMIC_RELAXED);
+    }
 }
 id _scion_objc_rootAutorelease(id o) {
     struct pool *p = thread_pool();
@@ -629,16 +687,30 @@ void objc_copyCppObjectAtomic(void *dst, const void *src, void (*cp)(void *, con
 void objc_enumerationMutation(id o) { die2("collection mutated while being enumerated", 0); }
 void objc_setEnumerationMutationHandler(void (*h)(id)) {}
 
-/* @synchronized: recursive locks keyed by object */
-struct synclock { id obj; void *owner; int depth; pthread_mutex_t m; struct synclock *next; };
-static pthread_mutex_t synclist_lock; static struct synclock *synclocks;
+/* @synchronized: recursive locks keyed by object (O(1) ptrmap, cleaned on dealloc) */
+struct synclock { id obj; void *owner; int depth; pthread_mutex_t m; };
+static pthread_mutex_t synclist_lock;
+static struct ptrmap sync_tab;
 static struct synclock *sync_for(id o) {
     pthread_mutex_lock(&synclist_lock);
-    struct synclock *s = synclocks;
-    while (s && s->obj != o) s = s->next;
-    if (!s) { s = calloc(1, sizeof *s); s->obj = o; s->next = synclocks; synclocks = s; }
+    uintptr_t *v = pm_slot(&sync_tab, (uintptr_t)o, 1);
+    struct synclock *s = (struct synclock *)*v;
+    if (!s) { s = calloc(1, sizeof *s); s->obj = o; *v = (uintptr_t)s; }
     pthread_mutex_unlock(&synclist_lock);
     return s;
+}
+static void sync_remove(id o) {
+    if (!__atomic_load_n(&sync_tab.n, __ATOMIC_RELAXED)) return;
+    pthread_mutex_lock(&synclist_lock);
+    uintptr_t *v = pm_slot(&sync_tab, (uintptr_t)o, 0);
+    if (v) {
+        struct synclock *s = (struct synclock *)*v;
+        if (s && s->depth == 0 && !s->owner) {
+            pm_del(&sync_tab, (uintptr_t)o);
+            free(s);
+        }
+    }
+    pthread_mutex_unlock(&synclist_lock);
 }
 int objc_sync_enter(id o) {
     if (!o) return 0;
@@ -968,6 +1040,7 @@ static void runtime_init(void) {
     s_alloc = S("alloc"); s_init = S("init"); s_new = S("new"); s_copy = S("copy"); s_class = S("class");
     s_isKindOfClass = S("isKindOfClass:"); s_respondsToSelector = S("respondsToSelector:"); s_self = S("self");
     static const struct Block_callbacks_RR rr = {sizeof rr, block_retain_obj, block_release_obj, 0};
+    if (getenv("SCION_MEM_PROF")) g_mem_track = 1;
     _Block_use_RR2(&rr);
 }
 extern void *_dispatch_object_class[32];
@@ -1030,3 +1103,54 @@ struct ivar_t **class_copyIvarList(Class c, unsigned int *count) {
     return v;
 }
 id _objc_rootAutorelease(id o) { return _scion_objc_rootAutorelease(o); }
+
+void _scion_objc_mem_tracking_set(int on) {
+    __atomic_store_n(&g_mem_track, on ? 1 : 0, __ATOMIC_RELAXED);
+}
+void _scion_objc_mem_stats(struct ScionObjcMemStats *out) {
+    if (!out) return;
+    memset(out, 0, sizeof *out);
+    out->obj_alloc = __atomic_load_n(&g_obj_alloc, __ATOMIC_RELAXED);
+    out->obj_dealloc = __atomic_load_n(&g_obj_dealloc, __ATOMIC_RELAXED);
+    out->obj_live = (int64_t)(out->obj_alloc - out->obj_dealloc);
+    for (int i = 0; i < NSHARD; i++) {
+        pthread_mutex_lock(&shards[i].m);
+        out->rc_cap += shards[i].rc.cap;
+        out->rc_bytes += shards[i].rc.cap * (sizeof(uintptr_t) * 2);
+        for (size_t k = 0; k < shards[i].rc.cap; k++)
+            if (shards[i].rc.k[k] && shards[i].rc.k[k] != 1) out->rc_live++;
+        pthread_mutex_unlock(&shards[i].m);
+    }
+    pthread_mutex_lock(&assoclock);
+    out->assoc_cap = assoc.cap;
+    out->assoc_bytes = assoc.cap * (sizeof(uintptr_t) * 2);
+    for (size_t k = 0; k < assoc.cap; k++) {
+        if (assoc.k[k] && assoc.k[k] != 1) {
+            out->assoc_live++;
+            struct alist *l = (struct alist *)assoc.v[k];
+            if (l) out->assoc_bytes += sizeof(*l) + l->cap * sizeof(struct aent);
+        }
+    }
+    pthread_mutex_unlock(&assoclock);
+    pthread_mutex_lock(&weaklock);
+    out->weak_cap = weak_tab.cap;
+    out->weak_bytes = weak_tab.cap * (sizeof(uintptr_t) * 2);
+    for (size_t k = 0; k < weak_tab.cap; k++) {
+        if (weak_tab.k[k] && weak_tab.k[k] != 1) {
+            out->weak_live++;
+            struct wlist *l = (struct wlist *)weak_tab.v[k];
+            if (l) out->weak_bytes += sizeof(*l) + l->cap * sizeof(id *);
+        }
+    }
+    pthread_mutex_unlock(&weaklock);
+    pthread_mutex_lock(&synclist_lock);
+    out->synclock_count = sync_tab.n;
+    pthread_mutex_unlock(&synclist_lock);
+    struct pool *p = pthread_getspecific(pool_key);
+    out->pool_pushes = __atomic_load_n(&g_pool_pushes, __ATOMIC_RELAXED);
+    out->pool_pops = __atomic_load_n(&g_pool_pops, __ATOMIC_RELAXED);
+    out->pool_drained = __atomic_load_n(&g_pool_drained, __ATOMIC_RELAXED);
+    out->pool_cur_depth = p ? (uint64_t)p->n : 0;
+    out->pool_max_depth = __atomic_load_n(&g_pool_max_depth, __ATOMIC_RELAXED);
+    out->pool_buf_bytes = p ? (uint64_t)p->cap * sizeof(id) : 0;
+}
