@@ -231,12 +231,30 @@ typedef struct {
     uint64_t alloc_retained;      /* Host allocator bytes freed but retained (Linux mallinfo2 fordblks) */
     uint64_t cpu_user_ns;         /* Process user CPU time in nanoseconds */
     uint64_t cpu_kernel_ns;       /* Process kernel/system CPU time in nanoseconds */
+    uint32_t cpu_cores;           /* Logical CPU count on host (>= 1) */
+    uint32_t text_cache_entries;  /* Host UI_TEXT LRU cache entry count */
+    uint64_t text_cache_bytes;    /* Host UI_TEXT LRU cache total bytes */
+    uint64_t text_cache_hits;     /* Host UI_TEXT LRU cache hits */
+    uint64_t text_cache_misses;   /* Host UI_TEXT LRU cache misses */
     /* ARM64 Dynarmic JIT metrics (valid when MW_MEM_HAS_JIT is set) */
     uint32_t jit_created;         /* Total Dynarmic::A64::Jit instances created */
     uint32_t jit_spare;           /* Currently spare/reusable JIT instances */
     uint64_t jit_cfg_cache_bytes; /* Configured code_cache_size per JIT instance */
     uint64_t jit_inv_log;         /* Code invalidation log entries */
     uint64_t jit_aliases;         /* Active vm_remap alias count */
-    uint64_t jit_callbacks;       /* Slow memory callback count across known JITs */
+    uint64_t jit_callbacks;       /* Total slow callbacks (jit_mem_cb + jit_interp_fb) */
     uint64_t jit_code_reads;      /* Instruction fetch reads for JIT compilation */
+    uint64_t jit_mem_cb;          /* Slow memory read/write callbacks (excluding code_reads & interp_fb insn fetch) */
+    uint64_t jit_interp_fb;       /* InterpreterFallback traps (LSE/RCPC/PAC emulation) */
+    uint64_t jit_ex_writes;       /* Exclusive write (LL/SC CAS) callbacks */
+    uint64_t jit_svcs;            /* Hostcall SVC invocations */
+    uint32_t jit_detail_count;    /* Number of valid entries in jit_detail[] (up to 8) */
+    uint32_t jit_detail_pad;
+    struct {
+        uint64_t mem_cb;
+        uint64_t interp_fb;
+        uint64_t ex_writes;
+        uint64_t svcs;
+        uint64_t code_reads;
+    } jit_detail[8];
 } MwMemStats;

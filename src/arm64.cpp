@@ -139,7 +139,7 @@ struct ArmEnv final : Dynarmic::A64::UserCallbacks {
     uint64_t tpidrro = 0, tpidr = 0;
     std::atomic<uint64_t> pending{0};      /* async signals (bit n = signal n) */
     uint64_t fault_addr = 0; bool fault_write = false, faulted = false;
-    uint64_t callbacks = 0, code_reads = 0;   /* slow memory accesses and instructions read to compile (SCION_THREAD_DUMP) */
+    uint64_t callbacks = 0, code_reads = 0, interp_fb = 0, ex_writes = 0, svcs = 0; /* slow mem, code fetch, InterpreterFallback, exclusive CAS, SVCs */
     uint64_t ok_lo = 1, ok_hi = 0, okw_lo = 1, okw_hi = 0; /* last validated readable / writable region */
     /* Callback accesses are validated; a bad one halts the JIT precisely (check_halt_on_memory_access)
      * and becomes SIGSEGV/SIGBUS for the guest. Fastmem accesses fault in JIT code and land here too. */
@@ -163,6 +163,7 @@ struct ArmEnv final : Dynarmic::A64::UserCallbacks {
     template <class T> T rd(uint64_t a) { callbacks++; a = arm64_translate(a); if (!valid(a, sizeof(T), false)) { fault(a, false); return T{}; } T v; memcpy(&v, (void *)a, sizeof v); return v; }
     template <class T> void wr(uint64_t a, T v) { callbacks++; a = arm64_translate(a); if (!valid(a, sizeof(T), true)) { fault(a, true); return; } memcpy((void *)a, &v, sizeof v); }
     template <class T> bool cas(uint64_t a, T v, T exp) {
+        ex_writes++;
         a = arm64_translate(a);
         if (!valid(a, sizeof(T), true)) { fault(a, true); return false; }
         return __atomic_compare_exchange_n((T *)a, &exp, v, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
@@ -184,6 +185,7 @@ struct ArmEnv final : Dynarmic::A64::UserCallbacks {
     bool MemoryWriteExclusive32(uint64_t a, uint32_t v, uint32_t e) override { return cas(a, v, e); }
     bool MemoryWriteExclusive64(uint64_t a, uint64_t v, uint64_t e) override { return cas(a, v, e); }
     bool MemoryWriteExclusive128(uint64_t a, Dynarmic::A64::Vector v, Dynarmic::A64::Vector e) override {
+        ex_writes++;
         a = arm64_translate(a);
         if (!valid(a, 16, true)) { fault(a, true); return false; }
         uint64_t lo = e[0], hi = e[1]; bool ok;
@@ -191,6 +193,8 @@ struct ArmEnv final : Dynarmic::A64::UserCallbacks {
         return ok;
     }
     void InterpreterFallback(uint64_t pc, size_t) override {
+        interp_fb++;
+        callbacks--; /* exclude instruction fetch from slow memory callback count */
         uint32_t insn = rd<uint32_t>(pc);
         if (lse(pc, insn)) { if (!faulted) jit->SetPC(pc + 4); else jit->SetPC(pc); return; }
         /* ARMv8.3 pointer authentication on registers (PACIA..AUTDZB, XPACI/XPACD): arm64 (not arm64e) code never
@@ -326,6 +330,7 @@ struct ArmEnv final : Dynarmic::A64::UserCallbacks {
     uint64_t GetTicksRemaining() override { return 1ull << 40; }
     uint64_t GetCNTPCT() override { return (uint64_t)hc_clock(1, 0, 0, 0, 0, 0) / 41; /* ~24 MHz like Apple */ }
     void CallSVC(uint32_t n) override {
+        svcs++;
         if (n == HC_COUNT + 1) { sigreturn(); return; }
         if (n >= HC_COUNT) { jit->HaltExecution(); return; } /* return-from-entry trap */
         A a[6]; for (int i = 0; i < 6; i++) a[i] = (A)jit->GetRegister(i);
@@ -581,12 +586,32 @@ void arm64_mem_stats(void *out_ptr) {
         std::lock_guard<std::mutex> l(g_spare_mu);
         o->jit_spare = (uint32_t)g_spare.size();
     }
-    uint64_t cb = 0, cr = 0;
+    uint64_t mem_cb = 0, ifb = 0, exw = 0, svc = 0, cr = 0;
     {
         std::lock_guard<std::mutex> l(g_all_envs_mu);
         o->jit_created = (uint32_t)g_all_envs.size();
-        for (ArmEnv *e : g_all_envs) { cb += e->callbacks; cr += e->code_reads; }
+        uint32_t n = (uint32_t)std::min<size_t>(g_all_envs.size(), 8);
+        o->jit_detail_count = n;
+        for (size_t i = 0; i < g_all_envs.size(); i++) {
+            ArmEnv *e = g_all_envs[i];
+            mem_cb += e->callbacks;
+            ifb += e->interp_fb;
+            exw += e->ex_writes;
+            svc += e->svcs;
+            cr += e->code_reads;
+            if (i < n) {
+                o->jit_detail[i].mem_cb = e->callbacks;
+                o->jit_detail[i].interp_fb = e->interp_fb;
+                o->jit_detail[i].ex_writes = e->ex_writes;
+                o->jit_detail[i].svcs = e->svcs;
+                o->jit_detail[i].code_reads = e->code_reads;
+            }
+        }
     }
-    o->jit_callbacks = cb;
+    o->jit_mem_cb = mem_cb;
+    o->jit_interp_fb = ifb;
+    o->jit_ex_writes = exw;
+    o->jit_svcs = svc;
+    o->jit_callbacks = mem_cb + ifb;
     o->jit_code_reads = cr;
 }

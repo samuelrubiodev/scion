@@ -1,8 +1,14 @@
-/* ui_mem.cpp — Host process memory, CPU, and ARM64 JIT telemetry (UI_MEM_STATS)
- * and hidden/closed window backing-buffer cleanup wrapper around hc_ui_hotkey.
- * Opt-in telemetry: zero overhead unless UI_MEM_STATS is queried (SCION_MEM_PROF=1). */
+/* ui_mem.cpp — Host process memory, CPU, and ARM64 JIT telemetry (UI_MEM_STATS),
+ * bounded host-side LRU UI_TEXT cache (invalidated on UI_FONT_ADD), and
+ * hidden/closed window backing-buffer cleanup wrapper around hc_ui_hotkey.
+ * Telemetry is opt-in: zero overhead unless UI_MEM_STATS is queried (SCION_MEM_PROF=1). */
 #include "scion.h"
 #include "uibridge.h"
+
+#include <algorithm>
+#include <list>
+#include <mutex>
+#include <unordered_map>
 
 #ifndef _WIN32
 #include <malloc.h>
@@ -10,6 +16,160 @@
 #endif
 
 namespace {
+
+/* ======================================================================= Bounded host-side LRU UI_TEXT cache */
+constexpr size_t kTextCacheMaxEntries = 512;
+constexpr uint64_t kTextCacheMaxBytes = 4ull * 1024ull * 1024ull;
+constexpr size_t kTextCacheMaxTextLen = 256;
+
+struct TextCacheKey {
+    std::string font;
+    std::string text;
+    int px;
+    uint32_t weight;
+    uint32_t flags;
+    bool operator==(const TextCacheKey &o) const {
+        return px == o.px && weight == o.weight && flags == o.flags &&
+               font == o.font && text == o.text;
+    }
+};
+
+struct TextCacheKeyHash {
+    size_t operator()(const TextCacheKey &k) const noexcept {
+        size_t h = 1469598103934665603ull;
+        auto mix = [&](const void *p, size_t n) {
+            const uint8_t *b = (const uint8_t *)p;
+            for (size_t i = 0; i < n; i++) { h ^= b[i]; h *= 1099511628211ull; }
+        };
+        mix(k.font.data(), k.font.size());
+        uint8_t sep = 0x1f;
+        mix(&sep, 1);
+        mix(k.text.data(), k.text.size());
+        mix(&k.px, sizeof k.px);
+        mix(&k.weight, sizeof k.weight);
+        mix(&k.flags, sizeof k.flags);
+        return h;
+    }
+};
+
+struct TextCacheEntry {
+    TextCacheKey key;
+    float width = 0, ascent = 0, descent = 0;
+    uint32_t w = 0, h = 0, pad = 0;
+    bool has_mask = false;
+    std::vector<uint8_t> mask;
+    uint64_t bytes = 0;
+};
+
+static std::mutex g_tc_mu;
+static std::list<TextCacheEntry> g_tc_lru;
+static std::unordered_map<TextCacheKey, std::list<TextCacheEntry>::iterator, TextCacheKeyHash> g_tc_map;
+static uint64_t g_tc_bytes = 0;
+static uint64_t g_tc_hits = 0;
+static uint64_t g_tc_misses = 0;
+
+static uint64_t tc_entry_bytes(const TextCacheEntry &e) {
+    return (uint64_t)sizeof(TextCacheEntry) + e.key.font.size() + e.key.text.size() + e.mask.size();
+}
+
+static void tc_evict_locked() {
+    while (!g_tc_lru.empty() && (g_tc_lru.size() > kTextCacheMaxEntries || g_tc_bytes > kTextCacheMaxBytes)) {
+        auto &back = g_tc_lru.back();
+        g_tc_bytes = (g_tc_bytes >= back.bytes) ? (g_tc_bytes - back.bytes) : 0;
+        g_tc_map.erase(back.key);
+        g_tc_lru.pop_back();
+    }
+}
+
+static void tc_invalidate() {
+    std::lock_guard<std::mutex> l(g_tc_mu);
+    g_tc_map.clear();
+    g_tc_lru.clear();
+    g_tc_bytes = 0;
+}
+
+static A handle_text_cached(MwText *t) {
+    if (!t || !t->text) return hc_ui_hotkey(UI_TEXT, (A)(uintptr_t)t, 0, 0, 0, 0);
+    size_t tlen = strnlen(t->text, kTextCacheMaxTextLen + 1);
+    if (tlen > kTextCacheMaxTextLen) {
+        return hc_ui_hotkey(UI_TEXT, (A)(uintptr_t)t, 0, 0, 0, 0);
+    }
+    TextCacheKey key;
+    key.font = t->font ? t->font : "";
+    key.text.assign(t->text, tlen);
+    int px = (int)(t->size + 0.5f);
+    key.px = px < 1 ? 1 : px;
+    key.weight = t->weight ? t->weight : 400u;
+    key.flags = t->flags & (UI_TEXT_ITALIC | UI_TEXT_MONO);
+
+    {
+        std::lock_guard<std::mutex> l(g_tc_mu);
+        auto it = g_tc_map.find(key);
+        if (it != g_tc_map.end()) {
+            auto lit = it->second;
+            g_tc_lru.splice(g_tc_lru.begin(), g_tc_lru, lit);
+            if (!t->mask) {
+                t->width = lit->width; t->ascent = lit->ascent; t->descent = lit->descent;
+                t->w = lit->w; t->h = lit->h; t->pad = lit->pad;
+                g_tc_hits++;
+                return 1;
+            }
+            if (lit->has_mask) {
+                t->width = lit->width; t->ascent = lit->ascent; t->descent = lit->descent;
+                t->w = lit->w; t->h = lit->h; t->pad = lit->pad;
+                if (!lit->mask.empty()) memcpy(t->mask, lit->mask.data(), lit->mask.size());
+                g_tc_hits++;
+                return 1;
+            }
+        }
+        g_tc_misses++;
+    }
+
+    A r = hc_ui_hotkey(UI_TEXT, (A)(uintptr_t)t, 0, 0, 0, 0);
+    if (r != 1) return r;
+
+    size_t mask_sz = (t->mask && t->w && t->h) ? (size_t)t->w * (size_t)t->h : 0;
+    if (mask_sz > kTextCacheMaxBytes / 4) return r;
+
+    std::lock_guard<std::mutex> l(g_tc_mu);
+    auto it = g_tc_map.find(key);
+    if (it != g_tc_map.end()) {
+        auto lit = it->second;
+        g_tc_lru.splice(g_tc_lru.begin(), g_tc_lru, lit);
+        lit->width = t->width; lit->ascent = t->ascent; lit->descent = t->descent;
+        lit->w = t->w; lit->h = t->h; lit->pad = t->pad;
+        if (t->mask && !lit->has_mask) {
+            g_tc_bytes = (g_tc_bytes >= lit->bytes) ? (g_tc_bytes - lit->bytes) : 0;
+            lit->has_mask = true;
+            if (mask_sz) lit->mask.assign(t->mask, t->mask + mask_sz);
+            else lit->mask.clear();
+            lit->bytes = tc_entry_bytes(*lit);
+            g_tc_bytes += lit->bytes;
+            tc_evict_locked();
+        }
+    } else {
+        TextCacheEntry e;
+        e.key = key;
+        e.width = t->width; e.ascent = t->ascent; e.descent = t->descent;
+        e.w = t->w; e.h = t->h; e.pad = t->pad;
+        e.has_mask = (t->mask != nullptr);
+        if (mask_sz) e.mask.assign(t->mask, t->mask + mask_sz);
+        e.bytes = tc_entry_bytes(e);
+        g_tc_lru.push_front(std::move(e));
+        g_tc_map[g_tc_lru.front().key] = g_tc_lru.begin();
+        g_tc_bytes += g_tc_lru.front().bytes;
+        tc_evict_locked();
+    }
+    return r;
+}
+
+static void fill_text_cache_stats(MwMemStats *o) {
+    std::lock_guard<std::mutex> l(g_tc_mu);
+    o->text_cache_entries = (uint32_t)g_tc_lru.size();
+    o->text_cache_bytes = g_tc_bytes;
+    o->text_cache_hits = g_tc_hits;
+    o->text_cache_misses = g_tc_misses;
+}
 
 #ifdef _WIN32
 
@@ -52,6 +212,7 @@ static A handle_mem_stats(MwMemStats *o) {
     /* Non-overlapping virtual memory breakdown: every committed byte lands in exactly one bucket. */
     SYSTEM_INFO si{};
     GetSystemInfo(&si);
+    o->cpu_cores = si.dwNumberOfProcessors ? (uint32_t)si.dwNumberOfProcessors : 1u;
     uintptr_t addr = 0;
     uintptr_t max_addr = (uintptr_t)si.lpMaximumApplicationAddress;
     MEMORY_BASIC_INFORMATION mbi{};
@@ -89,6 +250,7 @@ static A handle_mem_stats(MwMemStats *o) {
         o->flags |= MW_MEM_HAS_CPU_TIME;
     }
 
+    fill_text_cache_stats(o);
     if (g_guest_arm) arm64_mem_stats(o);
     return 1;
 }
@@ -117,6 +279,8 @@ static A handle_mem_stats(MwMemStats *o) {
     if (!o) return 0;
     memset(o, 0, sizeof *o);
     o->is_arm64 = g_guest_arm ? 1u : 0u;
+    long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+    o->cpu_cores = ncpu > 0 ? (uint32_t)ncpu : 1u;
 
     uint64_t rss = parse_proc_kb("/proc/self/status", "VmRSS:");
     uint64_t hwm = parse_proc_kb("/proc/self/status", "VmHWM:");
@@ -176,6 +340,7 @@ static A handle_mem_stats(MwMemStats *o) {
         o->flags |= MW_MEM_HAS_CPU_TIME;
     }
 
+    fill_text_cache_stats(o);
     if (g_guest_arm) arm64_mem_stats(o);
     return 1;
 }
@@ -187,6 +352,14 @@ static A handle_mem_stats(MwMemStats *o) {
 HCABI A hc_ui(A op, A a, A b, A c, A d, A e) {
     if (op == UI_MEM_STATS) {
         return handle_mem_stats((MwMemStats *)a);
+    }
+    if (op == UI_TEXT) {
+        return handle_text_cached((MwText *)a);
+    }
+    if (op == UI_FONT_ADD) {
+        A r = hc_ui_hotkey(op, a, b, c, d, e);
+        if (r > 0) tc_invalidate();
+        return r;
     }
     if (op == UI_WINDOW_SET && (b == UI_W_CLOSE || (b == UI_W_SHOW && c == 0))) {
         A r = hc_ui_hotkey(op, a, b, c, d, e);
