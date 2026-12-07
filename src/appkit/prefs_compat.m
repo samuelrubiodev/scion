@@ -1384,8 +1384,10 @@ static void win_init_ivars(void) {
         UI_DIAG("Window close(noop, already closed): wid=%u", wid);
         return;
     }
+    BOOL wasVis = (pVis && *pVis);
+    if (pClosed) *pClosed = YES;
     [self retain];
-    if (self.isVisible && self.contentViewController) {
+    if (wasVis && self.contentViewController) {
         [self.contentViewController _mwNotifyWillDisappear];
         [self.contentViewController _mwNotifyDidDisappear];
     }
@@ -1397,7 +1399,6 @@ static void win_init_ivars(void) {
         [self resignMainWindow];
         mw_tracking_update(self, nil, YES);
     }
-    if (pClosed) *pClosed = YES;
     if (pVis) *pVis = NO;
     if (pMini) *pMini = NO;
     /* Hide the native host window instead of destroying it so reusable windows can be shown again;

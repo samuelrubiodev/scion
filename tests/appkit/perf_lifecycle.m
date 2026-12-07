@@ -259,6 +259,22 @@ static void settle_layout(NSWindow *w) {
 - (void)mouseExited:(NSEvent *)e { _exits++; if (_onExit) _onExit(self, e); }
 @end
 
+@interface _AUD13CloseDelegate : NSObject <NSWindowDelegate>
+@property (nonatomic) NSInteger willCloseCalls;
+@property (nonatomic) BOOL reenterClose;
+@property (nonatomic) BOOL wasVisibleDuringCallback;
+@end
+@implementation _AUD13CloseDelegate
+- (void)windowWillClose:(NSNotification *)n {
+    _willCloseCalls++;
+    NSWindow *w = (NSWindow *)n.object;
+    _wasVisibleDuringCallback = w.isVisible;
+    if (_reenterClose) {
+        [w close]; /* reentrant close must be a no-op, never double-notifying */
+    }
+}
+@end
+
 int main(void) {
     @autoreleasepool {
         [NSApplication sharedApplication];
@@ -717,6 +733,38 @@ int main(void) {
                   (long)enteredCount, (long)exitedCount);
 
             [rw close];
+        }
+
+        /* ---- AUD-13: NSWindow close lifecycle (delegate single call, reentrant close, reuse) ---- */
+        {
+            NSWindow *cw = [[NSWindow alloc] initWithContentRect:NSMakeRect(50, 50, 180, 120)
+                                                       styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable
+                                                         backing:NSBackingStoreBuffered defer:NO];
+            cw.releasedWhenClosed = NO;
+            _AUD13CloseDelegate *cdel = [[_AUD13CloseDelegate alloc] init];
+            cdel.reenterClose = YES;
+            cw.delegate = cdel;
+            __block NSInteger noteCount = 0;
+            id obsTok = [[NSNotificationCenter defaultCenter] addObserverForName:NSWindowWillCloseNotification
+                                                                          object:cw
+                                                                           queue:nil
+                                                                      usingBlock:^(NSNotification *n) { (void)n; noteCount++; }];
+            [cw makeKeyAndOrderFront:nil];
+            [cw close];
+            [cw close]; /* duplicate close must be a no-op */
+            CHECK(cdel.willCloseCalls == 1 && noteCount == 1 && cdel.wasVisibleDuringCallback && !cw.isVisible,
+                  "AUD-13: reentrant & duplicate close notifies delegate and observers exactly once (del=%ld note=%ld visDuring=%d visAfter=%d)",
+                  (long)cdel.willCloseCalls, (long)noteCount, cdel.wasVisibleDuringCallback, cw.isVisible);
+
+            /* Reusable window: reopen and close again fires exactly once more */
+            [cw makeKeyAndOrderFront:nil];
+            [cw close];
+            CHECK(cdel.willCloseCalls == 2 && noteCount == 2 && !cw.isVisible,
+                  "AUD-13: reopened reusable window fires close notification once on second close (del=%ld note=%ld)",
+                  (long)cdel.willCloseCalls, (long)noteCount);
+
+            [[NSNotificationCenter defaultCenter] removeObserver:obsTok];
+            cw.delegate = nil;
         }
 
         printf(fails ? "PERF LIFECYCLE FAIL (%d)\n" : "PERF LIFECYCLE OK\n", fails);
