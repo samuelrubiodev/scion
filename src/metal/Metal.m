@@ -1048,8 +1048,15 @@ CATransform3D CATransform3DConcat(CATransform3D a, CATransform3D b) {
                             pa[i * 4 + 2] * pb[2 * 4 + j] + pa[i * 4 + 3] * pb[3 * 4 + j];
     return r;
 }
-BOOL CATransform3DIsIdentity(CATransform3D t) { return memcmp(&t, &CATransform3DIdentity, sizeof t) == 0; }
-BOOL CATransform3DEqualToTransform(CATransform3D a, CATransform3D b) { return memcmp(&a, &b, sizeof a) == 0; }
+BOOL CATransform3DEqualToTransform(CATransform3D a, CATransform3D b) {
+    return a.m11 == b.m11 && a.m12 == b.m12 && a.m13 == b.m13 && a.m14 == b.m14 &&
+           a.m21 == b.m21 && a.m22 == b.m22 && a.m23 == b.m23 && a.m24 == b.m24 &&
+           a.m31 == b.m31 && a.m32 == b.m32 && a.m33 == b.m33 && a.m34 == b.m34 &&
+           a.m41 == b.m41 && a.m42 == b.m42 && a.m43 == b.m43 && a.m44 == b.m44;
+}
+BOOL CATransform3DIsIdentity(CATransform3D t) {
+    return CATransform3DEqualToTransform(t, CATransform3DIdentity);
+}
 
 /* CALayer keeps the geometry and properties apps set; it composites nothing: a CAMetalLayer presents on its own, other
  * layers are only state (backgrounds, sublayers of overlays). */
