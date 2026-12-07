@@ -532,6 +532,7 @@ void mw_windows_update(void) {
 
 /* ======================================================================= NSView */
 @interface NSView () {
+    @package
     NSMutableArray *_subs, *_areas, *_cons;
     NSView *_super; NSWindow *_win;
     BOOL _backing; /* the layer is ours (makeBackingLayer) */
