@@ -264,8 +264,19 @@ void mw_draw_text_line(CGContextRef c, NSString *s, NSFont *f, CGColorRef col, C
     if (sc <= 0) return;
     MwText t = text_desc(f, [s UTF8String], sc);
     if (ui(UI_TEXT, U(&t), 0, 0, 0, 0) != 1 || !t.w || !t.h) return;
-    t.mask = malloc((size_t)t.w * t.h);
-    ui(UI_TEXT, U(&t), 0, 0, 0, 0);
+    uint64_t cap64 = (uint64_t)t.w * (uint64_t)t.h;
+    if (cap64 > (64ull << 20)) return;
+    t.mask = malloc((size_t)cap64);
+    if (!t.mask) return;
+    int64_t tr = ui(UI_TEXT, U(&t), cap64, 0, 0, 0);
+    if (tr == -2 && t.w && t.h && (uint64_t)t.w * (uint64_t)t.h <= (64ull << 20)) {
+        cap64 = (uint64_t)t.w * (uint64_t)t.h;
+        uint8_t *nb = realloc(t.mask, (size_t)cap64);
+        if (!nb) { free(t.mask); return; }
+        t.mask = nb;
+        tr = ui(UI_TEXT, U(&t), cap64, 0, 0, 0);
+    }
+    if (tr != 1 || !t.w || !t.h) { free(t.mask); return; }
     CGPoint d = CGPointApplyAffineTransform(p, m);
     CGRect r = CGRectMake(round(d.x) - t.pad, round(d.y) - t.descent, t.w, t.h);
     CGDataProviderRef dp = CGDataProviderCreateWithData(NULL, t.mask, (size_t)t.w * t.h, free_data);
@@ -294,13 +305,26 @@ static _MWGlyph *glyph_mask(NSFont *f, unichar g, CGFloat sc) {
     char u8[8] = {0}; NSString *ch = [NSString stringWithCharacters:&g length:1];
     strncpy(u8, [ch UTF8String] ?: "", 7);
     MwText t = text_desc(f, u8, sc);
-    if (g > ' ' && ui(UI_TEXT, U(&t), 0, 0, 0, 0) == 1 && t.w && t.h) {
-        t.mask = malloc((size_t)t.w * t.h);
-        ui(UI_TEXT, U(&t), 0, 0, 0, 0);
-        CGDataProviderRef dp = CGDataProviderCreateWithData(NULL, t.mask, (size_t)t.w * t.h, free_data);
-        m->img = CGImageCreate(t.w, t.h, 8, 8, t.w, NULL, kCGImageAlphaOnly, dp, NULL, false, 0);
-        CGDataProviderRelease(dp);
-        m->w = t.w; m->h = t.h; m->pad = t.pad; m->descent = t.descent;
+    if (g > ' ' && ui(UI_TEXT, U(&t), 0, 0, 0, 0) == 1 && t.w && t.h && (uint64_t)t.w * (uint64_t)t.h <= (64ull << 20)) {
+        uint64_t cap64 = (uint64_t)t.w * (uint64_t)t.h;
+        t.mask = malloc((size_t)cap64);
+        if (t.mask) {
+            int64_t tr = ui(UI_TEXT, U(&t), cap64, 0, 0, 0);
+            if (tr == -2 && t.w && t.h && (uint64_t)t.w * (uint64_t)t.h <= (64ull << 20)) {
+                cap64 = (uint64_t)t.w * (uint64_t)t.h;
+                uint8_t *nb = realloc(t.mask, (size_t)cap64);
+                if (nb) { t.mask = nb; tr = ui(UI_TEXT, U(&t), cap64, 0, 0, 0); }
+                else tr = 0;
+            }
+            if (tr == 1 && t.w && t.h) {
+                CGDataProviderRef dp = CGDataProviderCreateWithData(NULL, t.mask, (size_t)t.w * t.h, free_data);
+                m->img = CGImageCreate(t.w, t.h, 8, 8, t.w, NULL, kCGImageAlphaOnly, dp, NULL, false, 0);
+                CGDataProviderRelease(dp);
+                m->w = t.w; m->h = t.h; m->pad = t.pad; m->descent = t.descent;
+            } else {
+                free(t.mask);
+            }
+        }
     }
     if (!cache || [cache count] > 8000) { [cache release]; cache = [[NSMutableDictionary alloc] init]; }
     cache[k] = m;
