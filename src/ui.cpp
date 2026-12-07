@@ -800,7 +800,15 @@ static A ui_thread_op(Req *q) {
             else if (q->c == 1) ShowWindow(w->hwnd, IsWindowVisible(w->hwnd) ? SW_SHOWNOACTIVATE : SW_SHOWNA);
             else { ShowWindow(w->hwnd, SW_SHOW); SetForegroundWindow(w->hwnd); SetFocus(w->hwnd); }
             return 0;
-        case UI_W_CLOSE: if (GetCapture() == w->hwnd) ReleaseCapture(); DestroyWindow(w->hwnd); w->hwnd = nullptr; return 0;
+        case UI_W_CLOSE: {
+            if (GetCapture() == w->hwnd) ReleaseCapture();
+            DestroyWindow(w->hwnd);
+            w->hwnd = nullptr;
+            std::lock_guard<std::mutex> l(w->pmu);
+            std::vector<uint32_t>().swap(w->px);
+            w->pw = w->ph = 0;
+            return 0;
+        }
         case UI_W_MINIMIZE: ShowWindow(w->hwnd, q->c ? SW_MINIMIZE : SW_RESTORE); return 0;
         case UI_W_FULLSCREEN: set_fullscreen(w, q->c != 0); return 0;
         case UI_W_MIN_SIZE: w->minw = (int)q->c; w->minh = (int)q->d; return 0;
@@ -1258,12 +1266,24 @@ static A image_encode(const MwImage *img, A type, float quality, uint64_t *size)
     for (IUnknown *u : {(IUnknown *)src, (IUnknown *)props, (IUnknown *)fr, (IUnknown *)enc, (IUnknown *)st}) if (u) u->Release();
     return r;
 }
+/* Bounded retention for hidden/reusable windows: retain up to 2 MB (512K pixels) to avoid
+ * reallocation churn on small popovers/panels, while releasing oversized framebuffers on hide. */
+static constexpr size_t kHiddenRetainCapPixels = 524288;
 static A present(Win *w, const MwImage *img) {
     if (!w || !w->hwnd) return -1;
     {
         std::lock_guard<std::mutex> l(w->pmu);
-        if (!img) { w->pw = w->ph = 0; w->px.clear(); return 0; }
-        w->px.assign((const uint32_t *)img->pixels, (const uint32_t *)img->pixels + (size_t)img->w * img->h);
+        if (!img || !img->pixels || !img->w || !img->h) {
+            w->pw = w->ph = 0;
+            w->px.clear();
+            if (w->px.capacity() > kHiddenRetainCapPixels) std::vector<uint32_t>().swap(w->px);
+            return 0;
+        }
+        size_t need = (size_t)img->w * (size_t)img->h;
+        if (w->px.capacity() > kHiddenRetainCapPixels && w->px.capacity() > need * 4) {
+            std::vector<uint32_t>().swap(w->px);
+        }
+        w->px.assign((const uint32_t *)img->pixels, (const uint32_t *)img->pixels + need);
         w->pw = (int)img->w; w->ph = (int)img->h;
     }
     if (w->layered) PostMessageW(w->hwnd, WM_LAYERED_UPDATE, 0, 0); else InvalidateRect(w->hwnd, nullptr, FALSE);

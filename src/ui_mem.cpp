@@ -385,9 +385,10 @@ HCABI A hc_ui(A op, A a, A b, A c, A d, A e) {
         if (r > 0) tc_invalidate();
         return r;
     }
-    if (op == UI_WINDOW_SET && (b == UI_W_CLOSE || (b == UI_W_SHOW && c == 0))) {
+    if (op == UI_WINDOW_SET && b == UI_W_SHOW && c == 0) {
         A r = hc_ui_hotkey(op, a, b, c, d, e);
-        /* Release host pixel backing buffer for hidden/closed windows; showing always triggers a fresh render. */
+        /* Clear hidden/reusable window pixels (retaining <=2 MB capacity, freeing oversized buffers);
+         * UI_W_CLOSE releases backing storage unconditionally inside the host window destructor. */
         hc_ui_base(UI_PRESENT, a, 0, 0, 0, 0);
         return r;
     }
