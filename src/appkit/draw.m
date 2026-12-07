@@ -767,7 +767,7 @@ static void draw_symbol(CGContextRef c, NSString *name, CGRect r, NSColor *col) 
     CGContextRestoreGState(c);
 }
 
-@implementation NSImage { NSMutableArray *_reps; BOOL (^_handler)(NSRect); BOOL _hflipped; NSString *_symbol; }
+@implementation NSImage { NSMutableArray *_reps; BOOL (^_handler)(NSRect); BOOL _hflipped; NSString *_symbol; NSImageCacheMode _cacheMode; uint64_t _cacheGen; }
 static NSMutableDictionary *g_named;
 + (NSImage *)imageNamed:(NSString *)n {
     if (!n) return nil;
@@ -852,6 +852,12 @@ static NSMutableDictionary *g_named;
     [NSGraphicsContext setCurrentContext:[NSGraphicsContext graphicsContextWithBitmapImageRep:b]];
 }
 - (void)unlockFocus { [NSGraphicsContext restoreGraphicsState]; }
+- (NSImageCacheMode)cacheMode { return _cacheMode; }
+- (void)setCacheMode:(NSImageCacheMode)m { if (_cacheMode != m) { _cacheMode = m; _cacheGen++; } }
+- (void)recache { _cacheGen++; }
+- (uint64_t)_mwCacheGen { return _cacheGen; }
+- (void)setSize:(NSSize)s { if (!NSEqualSizes(_size, s)) { _size = s; _cacheGen++; } }
+- (void)setTemplate:(BOOL)t { if (_template != t) { _template = t; _cacheGen++; } }
 - (BOOL)_mwDrawHandlerIn:(NSRect)r {
     CGContextRef c = mw_cg();
     BOOL flipped = [[NSGraphicsContext currentContext] isFlipped];
