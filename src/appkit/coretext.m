@@ -15,7 +15,7 @@ K(kCTFontAttributeName, "NSFont") K(kCTForegroundColorAttributeName, "CTForegrou
 K(kCTForegroundColorFromContextAttributeName, "CTForegroundColorFromContext") K(kCTBackgroundColorAttributeName, "CTBackgroundColor")
 K(kCTParagraphStyleAttributeName, "NSParagraphStyle") K(kCTKernAttributeName, "NSKern") K(kCTTrackingAttributeName, "CTTracking")
 K(kCTUnderlineStyleAttributeName, "NSUnderline") K(kCTUnderlineColorAttributeName, "CTUnderlineColor") K(kCTStrokeWidthAttributeName, "NSStrokeWidth")
-K(kCTStrokeColorAttributeName, "NSStrokeColor") K(kCTLigatureAttributeName, "NSLigature") K(kCTSuperscriptAttributeName, "NSSuperScript")
+K(kCTStrokeColorAttributeName, "CTStrokeColor") K(kCTLigatureAttributeName, "NSLigature") K(kCTSuperscriptAttributeName, "NSSuperScript")
 K(kCTBaselineOffsetAttributeName, "CTBaselineOffset") K(kCTVerticalFormsAttributeName, "CTVerticalForms") K(kCTGlyphInfoAttributeName, "NSGlyphInfo")
 K(kCTLanguageAttributeName, "NSLanguage") K(kCTWritingDirectionAttributeName, "NSWritingDirection")
 K(kCTFontNameAttribute, "NSFontNameAttribute") K(kCTFontDisplayNameAttribute, "NSFontVisibleNameAttribute") K(kCTFontFamilyNameAttribute, "NSFontFamilyAttribute")
