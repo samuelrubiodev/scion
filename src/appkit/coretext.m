@@ -6,6 +6,8 @@
  * host's own shaping (kerning, ligatures, joined scripts) applies; its glyph positions are spread to match its width.
  * Lines are left to right (ponytail: no bidirectional reordering). */
 #import "internal.h"
+#include <pthread.h>
+#include <string.h>
 
 /* ======================================================================= attribute names */
 #define K(n, v) const CFStringRef n = (CFStringRef)@v;
@@ -13,7 +15,7 @@ K(kCTFontAttributeName, "NSFont") K(kCTForegroundColorAttributeName, "CTForegrou
 K(kCTForegroundColorFromContextAttributeName, "CTForegroundColorFromContext") K(kCTBackgroundColorAttributeName, "CTBackgroundColor")
 K(kCTParagraphStyleAttributeName, "NSParagraphStyle") K(kCTKernAttributeName, "NSKern") K(kCTTrackingAttributeName, "CTTracking")
 K(kCTUnderlineStyleAttributeName, "NSUnderline") K(kCTUnderlineColorAttributeName, "CTUnderlineColor") K(kCTStrokeWidthAttributeName, "NSStrokeWidth")
-K(kCTStrokeColorAttributeName, "CTStrokeColor") K(kCTLigatureAttributeName, "NSLigature") K(kCTSuperscriptAttributeName, "NSSuperScript")
+K(kCTStrokeColorAttributeName, "NSStrokeColor") K(kCTLigatureAttributeName, "NSLigature") K(kCTSuperscriptAttributeName, "NSSuperScript")
 K(kCTBaselineOffsetAttributeName, "CTBaselineOffset") K(kCTVerticalFormsAttributeName, "CTVerticalForms") K(kCTGlyphInfoAttributeName, "NSGlyphInfo")
 K(kCTLanguageAttributeName, "NSLanguage") K(kCTWritingDirectionAttributeName, "NSWritingDirection")
 K(kCTFontNameAttribute, "NSFontNameAttribute") K(kCTFontDisplayNameAttribute, "NSFontVisibleNameAttribute") K(kCTFontFamilyNameAttribute, "NSFontFamilyAttribute")
@@ -85,10 +87,14 @@ static NSParagraphStyle *para_at(NSAttributedString *s, NSUInteger i) {
 static CGFloat tab_interval(NSParagraphStyle *p) { return p.defaultTabInterval > 0 ? p.defaultTabInterval : 28; }
 
 /* the advance of each character: one host measurement per character and font, kept in lazy 1 KB sparse pages
- * (256 pages of 256 floats across BMP) per font, plus kerning */
+ * (256 pages of 256 atomic float-bit slots across BMP) per font, plus kerning.
+ * Thread-safe: static pthread_mutex_t guards table map & page allocation; pages are published with
+ * release/acquire and individual entries use relaxed atomic uint32_t bitcasts (sentinel 0xFFFFFFFFu). */
+#define MW_ADV_EMPTY_BITS 0xFFFFFFFFu
+
 @interface _MWAdvanceTable : NSObject {
     @public
-    float *pages[256];
+    uint32_t *pages[256];
 }
 @end
 @implementation _MWAdvanceTable
@@ -98,21 +104,29 @@ static CGFloat tab_interval(NSParagraphStyle *p) { return p.defaultTabInterval >
 }
 @end
 
-static NSLock *g_adv_lock;
+static pthread_mutex_t g_adv_mu = PTHREAD_MUTEX_INITIALIZER;
+static NSMutableDictionary *g_adv_tables;
+
+void mw_coretext_invalidate_advances(void) {
+    pthread_mutex_lock(&g_adv_mu);
+    /* Active callers retain their own _MWAdvanceTable snapshot until their autorelease pool drains,
+     * so removing entries from g_adv_tables never causes use-after-free. */
+    [g_adv_tables removeAllObjects];
+    pthread_mutex_unlock(&g_adv_mu);
+}
+
 static _MWAdvanceTable *advance_table(NSFont *f) {
-    static NSMutableDictionary *tables;
-    if (!g_adv_lock) g_adv_lock = [[NSLock alloc] init];
     NSString *k = [NSString stringWithFormat:@"%@\x1f%g\x1f%g", f.fontName, f.pointSize, f.weight];
-    [g_adv_lock lock];
-    if (!tables) tables = [[NSMutableDictionary alloc] init];
-    _MWAdvanceTable *t = tables[k];
+    pthread_mutex_lock(&g_adv_mu);
+    if (!g_adv_tables) g_adv_tables = [[NSMutableDictionary alloc] init];
+    _MWAdvanceTable *t = g_adv_tables[k];
     if (!t) {
         t = [[[_MWAdvanceTable alloc] init] autorelease];
-        if ([tables count] > 64) [tables removeAllObjects];
-        tables[k] = t;
+        if ([g_adv_tables count] > 64) [g_adv_tables removeAllObjects];
+        g_adv_tables[k] = t;
     }
     [t retain];
-    [g_adv_lock unlock];
+    pthread_mutex_unlock(&g_adv_mu);
     return [t autorelease];
 }
 static CGFloat char_advance(NSString *s, NSUInteger i, NSFont *f, CGFloat kern, CGFloat pen, NSParagraphStyle *p, _MWAdvanceTable *table) {
@@ -123,20 +137,34 @@ static CGFloat char_advance(NSString *s, NSUInteger i, NSFont *f, CGFloat kern, 
     if (CFStringIsSurrogateHighCharacter(c) && i + 1 < [s length]) return mw_text_width([s substringWithRange:NSMakeRange(i, 2)], f) + kern;
     if (table) {
         uint8_t hi = (uint8_t)(c >> 8), lo = (uint8_t)(c & 0xFF);
-        float *pg = __atomic_load_n(&table->pages[hi], __ATOMIC_ACQUIRE);
-        if (pg && pg[lo] >= 0) return pg[lo] + kern;
-        CGFloat w = mw_text_width([NSString stringWithCharacters:&c length:1], f);
-        [g_adv_lock lock];
-        pg = table->pages[hi];
-        if (!pg) {
-            pg = malloc(256 * sizeof(float));
-            if (pg) {
-                for (int j = 0; j < 256; j++) pg[j] = -1.0f;
-                __atomic_store_n(&table->pages[hi], pg, __ATOMIC_RELEASE);
+        uint32_t *pg = __atomic_load_n(&table->pages[hi], __ATOMIC_ACQUIRE);
+        if (pg) {
+            uint32_t bits = __atomic_load_n(&pg[lo], __ATOMIC_RELAXED);
+            if (bits != MW_ADV_EMPTY_BITS) {
+                float v;
+                memcpy(&v, &bits, sizeof v);
+                return (CGFloat)v + kern;
             }
         }
-        if (pg) pg[lo] = (float)w;
-        [g_adv_lock unlock];
+        CGFloat w = mw_text_width([NSString stringWithCharacters:&c length:1], f);
+        float fw = (float)w;
+        uint32_t bits;
+        memcpy(&bits, &fw, sizeof bits);
+        if (bits != MW_ADV_EMPTY_BITS) {
+            pthread_mutex_lock(&g_adv_mu);
+            pg = table->pages[hi];
+            if (!pg) {
+                pg = malloc(256 * sizeof(uint32_t));
+                if (pg) {
+                    for (int j = 0; j < 256; j++) pg[j] = MW_ADV_EMPTY_BITS;
+                    pg[lo] = bits;
+                    __atomic_store_n(&table->pages[hi], pg, __ATOMIC_RELEASE);
+                }
+            } else {
+                __atomic_store_n(&pg[lo], bits, __ATOMIC_RELAXED);
+            }
+            pthread_mutex_unlock(&g_adv_mu);
+        }
         return w + kern;
     }
     return mw_text_width([NSString stringWithCharacters:&c length:1], f) + kern;
@@ -776,6 +804,8 @@ static NSArray *register_file(NSURL *u, NSError **e) {
         if (!g_registered) g_registered = [[NSMutableArray alloc] init];
         for (NSString *p in ps) if ([p length] && ![g_registered containsObject:p]) [g_registered addObject:p];
     }
+    mw_draw_invalidate_text_caches();
+    mw_coretext_invalidate_advances();
     return ps;
 }
 bool CTFontManagerRegisterFontsForURL(CFURLRef u, CTFontManagerScope scope, CFErrorRef *err) {

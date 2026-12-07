@@ -3,6 +3,7 @@
 // descriptors and registering a font file (font.ttf next to the test, if tests/build.sh found one). Prints "CORETEXT OK".
 #import <AppKit/AppKit.h>
 #import <CoreText/CoreText.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <math.h>
 
@@ -286,6 +287,60 @@ static void textview(void) {
     CHECK(tv.selectedRange.location <= 2, "up: %lu", (unsigned long)tv.selectedRange.location);
 }
 
+
+/* AUD-08: Multithreaded CoreText sparse advance_table and concurrent font-registration invalidation */
+typedef struct {
+    int tid;
+    int bad;
+    double firstWidth;
+} CTWorkerCtx;
+
+static void *ct_mt_worker(void *arg) {
+    CTWorkerCtx *c = (CTWorkerCtx *)arg;
+    @autoreleasepool {
+        NSArray<NSString *> *samples = @[
+            @"Hello World 0123456789",
+            @"Español áéíóú ñÑ ¿¡",
+            @"Greek ΑΒΓΔΕ Ω∑π",
+            @"Mixed ABC áé Ω 12345"
+        ];
+        NSFont *f = [NSFont systemFontOfSize:13];
+        NSDictionary *attrs = @{NSFontAttributeName: f};
+        for (int iter = 0; iter < 40; iter++) {
+            @autoreleasepool {
+                NSString *s = samples[(c->tid + iter) % samples.count];
+                NSAttributedString *as = [[NSAttributedString alloc] initWithString:s attributes:attrs];
+                CTLineRef line = CTLineCreateWithAttributedString((__bridge CFAttributedStringRef)as);
+                double w = CTLineGetTypographicBounds(line, NULL, NULL, NULL);
+                CFRelease(line);
+                if (!(w > 10.0 && w < 10000.0)) c->bad++;
+                if (iter == 0 && (c->tid % 4) == 0) c->firstWidth = w;
+                if (c->tid == 0 && iter == 15) {
+                    NSString *fp = [[NSFileManager defaultManager] currentDirectoryPath];
+                    NSString *p = [fp stringByAppendingPathComponent:@"font.ttf"];
+                    if ([[NSFileManager defaultManager] fileExistsAtPath:p]) {
+                        CTFontManagerRegisterFontsForURL((__bridge CFURLRef)[NSURL fileURLWithPath:p], kCTFontManagerScopeProcess, NULL);
+                    }
+                }
+            }
+        }
+    }
+    return NULL;
+}
+
+static void mt_advances(void) {
+    pthread_t th[4];
+    CTWorkerCtx ctx[4];
+    memset(ctx, 0, sizeof ctx);
+    for (int i = 0; i < 4; i++) {
+        ctx[i].tid = i;
+        pthread_create(&th[i], NULL, ct_mt_worker, &ctx[i]);
+    }
+    for (int i = 0; i < 4; i++) pthread_join(th[i], NULL);
+    int totalBad = ctx[0].bad + ctx[1].bad + ctx[2].bad + ctx[3].bad;
+    CHECK(totalBad == 0, "multithreaded CoreText sparse advance_table + invalidation (bad=%d)", totalBad);
+}
+
 int main(void) {
     @autoreleasepool {
         attributed();
@@ -294,6 +349,7 @@ int main(void) {
         frames();
         drawing();
         fonts();
+        mt_advances();
         textview();
         printf(fails ? "CORETEXT FAILED (%d)\n" : "CORETEXT OK\n", fails);
     }
