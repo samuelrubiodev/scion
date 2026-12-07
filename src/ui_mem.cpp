@@ -94,13 +94,7 @@ static void tc_invalidate() {
 
 static size_t resolve_mask_cap(const MwText *t, A cap_arg) {
     if (!t || !t->mask) return 0;
-    if (cap_arg > 0) return (size_t)cap_arg;
-    /* Legacy fallback when caller omitted cap_arg: infer only if prior measure populated w*h safely. */
-    if (t->w > 0 && t->h > 0) {
-        uint64_t prod = (uint64_t)t->w * (uint64_t)t->h;
-        if (prod <= kMaxMaskBytes) return (size_t)prod;
-    }
-    return 0;
+    return (cap_arg > 0) ? (size_t)cap_arg : 0;
 }
 
 static A handle_text_cached(MwText *t, A cap_arg) {

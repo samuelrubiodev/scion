@@ -33,10 +33,11 @@ enum {
     UI_POPUP_MENU,       /* window id, x, y (client pixels), const MwMenuItem *items, count -> chosen item id, 0 = none */
     UI_TEST,             /* tests: what (1 next file dialog answer: paths or "" = cancel, 2 next popup answer: item id,
                             3 read back window b's pixels into MwImage *c -> 1, 4 click status item b with button c -> 1 if it
-                            exists, 5 status item b's icon into MwImage *c -> 1, 6 trigger hotkey b -> 1 if registered), value */
+                            exists, 5 status item b's icon into MwImage *c -> 1, 6 trigger hotkey b -> 1 if registered,
+                            7 real X11 pointer hit-test at screen (b, c) -> window id or 0, -2 if unsupported), value */
     UI_RAW_NEXT,         /* MwRaw *out, timeout_ns: raw keyboard/mouse input (GCKeyboard, GCMouse) while the app is in front */
     UI_RAW_INJECT,       /* const MwRaw*: a synthetic raw event (tests) */
-    UI_TEXT,             /* MwText*, b = mask_cap bytes (when mask != 0): measures (mask == 0) or renders into mask -> 1 ok, -2 buffer too small, 0 fail */
+    UI_TEXT,             /* MwText*, b = mask_cap bytes (required >0 when mask != 0; 0 rejected with -2): measures (mask == 0) or renders into mask -> 1 ok, -2 buffer too small, 0 fail */
     UI_IMAGE_DECODE,     /* const void *data, size, MwImage *out (pixels malloc'd by the host, UI_FREE) -> 1 ok */
     UI_IMAGE_ENCODE,     /* const MwImage*, type (UI_IMG_*), float quality, uint64_t *size out -> data (malloc'd, UI_FREE) | 0 */
     UI_PRESENT,          /* window id, const MwImage* (0: none): the window's client area shows these pixels (non-Metal windows) */
@@ -45,7 +46,7 @@ enum {
     UI_FONT_ADD,         /* const char *path (a TrueType/OpenType file or collection), char *names out, cap -> faces added (their
                             PostScript names, one per line, in names), -1: not a font file */
     UI_HOTKEY,           /* id (> 0), op (1 register, 0 unregister, 2 poll fired id), mac_keycode, ui_modifiers -> 1/id ok, 0 conflict/none, -1 invalid, -2 unsupported */
-    UI_KEYBOARD,         /* op (0 query active MwKeyLayoutInfo*, 1 translate MwKeyTranslate*) -> 1 ok, 0 fail/unavailable, -1 invalid */
+    UI_KEYBOARD,         /* op (0 query active MwKeyLayoutInfo*, 1 translate MwKeyTranslate*, 2 query ASCII-capable MwKeyLayoutInfo*) -> 1 ok, 0 fail/unavailable, -1 invalid */
     UI_MEM_STATS,        /* MwMemStats *out -> 1 ok, 0 unsupported */
     UI_OP_COUNT
 };

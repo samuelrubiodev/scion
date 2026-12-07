@@ -10,6 +10,7 @@
 #include "metal/mtlbridge.h"
 #include <SDL2/SDL.h>
 #include <SDL2/SDL_syswm.h>
+#include <dlfcn.h>
 #include <ft2build.h>
 #include FT_FREETYPE_H
 #include <fontconfig/fontconfig.h>
@@ -125,7 +126,7 @@ struct Win {
     uint32_t id;
     SDL_Window *sw = nullptr;
     uint32_t style = 0;
-    bool fullscreen = false, cursor_hidden = false, inside = false;
+    bool fullscreen = false, cursor_hidden = false, inside = false, ignores_mouse = false;
     int lastx = INT32_MIN, lasty = INT32_MIN, buttons = 0;
     int clicks = 0; uint64_t last_click = 0; int click_btn = -1, clickx = 0, clicky = 0;
     std::mutex pmu; std::vector<uint32_t> px; int pw = 0, ph = 0;   /* UI_PRESENT */
@@ -169,6 +170,172 @@ static void key(Win *w, uint8_t mac, uint32_t base, bool down, bool repeat) {
     key_chars(mac, base, e.modifiers, e.chars, e.chars_nomod);
     push(e);
 }
+
+
+/* ======================================================================= Coordinated X11 error handler (AUD-10) */
+namespace {
+struct X11ErrCapture {
+    Display *dpy = nullptr;
+    unsigned long first_serial = 0;
+    int err_code = 0;
+};
+static std::mutex g_x11_err_mu;
+static bool g_x11_err_installed = false;
+static int (*g_x11_prev_handler)(Display *, XErrorEvent *) = nullptr;
+static Display *g_x11_ui_dpy = nullptr;
+static std::vector<X11ErrCapture> g_x11_captures;
+
+static int scion_x11_coordinated_err_handler(Display *dpy, XErrorEvent *err) {
+    int (*chain)(Display *, XErrorEvent *) = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_x11_err_mu);
+        for (auto &cap : g_x11_captures) {
+            if (cap.dpy == dpy && err->serial >= cap.first_serial) {
+                if (cap.err_code == 0) cap.err_code = err->error_code;
+                return 0;
+            }
+        }
+        if (dpy && dpy == g_x11_ui_dpy) {
+            TRACE("X11 UI error: code=%d req=%d minor=%d res=0x%lx serial=%lu\n",
+                  (int)err->error_code, (int)err->request_code, (int)err->minor_code,
+                  (unsigned long)err->resourceid, (unsigned long)err->serial);
+            return 0;
+        }
+        chain = g_x11_prev_handler;
+    }
+    if (chain) return chain(dpy, err);
+    return 0;
+}
+} /* namespace */
+
+extern "C" void scion_x11_install_error_handler(Display *ui_dpy) {
+    std::lock_guard<std::mutex> lk(g_x11_err_mu);
+    if (ui_dpy) g_x11_ui_dpy = ui_dpy;
+    if (!g_x11_err_installed) {
+        g_x11_prev_handler = XSetErrorHandler(scion_x11_coordinated_err_handler);
+        g_x11_err_installed = true;
+    }
+}
+
+extern "C" unsigned long scion_x11_begin_error_capture(Display *dpy) {
+    scion_x11_install_error_handler(nullptr);
+    unsigned long serial = dpy ? NextRequest(dpy) : 0;
+    std::lock_guard<std::mutex> lk(g_x11_err_mu);
+    g_x11_captures.push_back({dpy, serial, 0});
+    return serial;
+}
+
+extern "C" int scion_x11_end_error_capture(Display *dpy, unsigned long serial) {
+    if (dpy) XSync(dpy, False);
+    std::lock_guard<std::mutex> lk(g_x11_err_mu);
+    int code = 0;
+    for (auto it = g_x11_captures.begin(); it != g_x11_captures.end(); ++it) {
+        if (it->dpy == dpy && it->first_serial == serial) {
+            code = it->err_code;
+            g_x11_captures.erase(it);
+            break;
+        }
+    }
+    return code;
+}
+
+/* ======================================================================= X11 XShape input pass-through (AUD-07) */
+namespace {
+constexpr int kXShapeSet = 0;
+constexpr int kXShapeInput = 2;
+constexpr int kXShapeUnsorted = 0;
+
+struct XShapeApi {
+    bool loaded = false;
+    bool available = false;
+    int (*query_ext)(Display *, int *, int *) = nullptr;
+    int (*query_ver)(Display *, int *, int *) = nullptr;
+    void (*combine_rects)(Display *, Window, int, int, int, XRectangle *, int, int, int) = nullptr;
+    void (*combine_mask)(Display *, Window, int, int, int, Pixmap, int) = nullptr;
+};
+
+static XShapeApi g_xshape;
+
+static bool xshape_ensure(Display *dpy) {
+    if (!dpy) return false;
+    if (!g_xshape.loaded) {
+        g_xshape.loaded = true;
+        void *lib = dlopen("libXext.so.6", RTLD_LAZY | RTLD_LOCAL);
+        if (!lib) lib = dlopen("libXext.so", RTLD_LAZY | RTLD_LOCAL);
+        if (lib) {
+            g_xshape.query_ext = (int (*)(Display *, int *, int *))dlsym(lib, "XShapeQueryExtension");
+            g_xshape.query_ver = (int (*)(Display *, int *, int *))dlsym(lib, "XShapeQueryVersion");
+            g_xshape.combine_rects = (void (*)(Display *, Window, int, int, int, XRectangle *, int, int, int))dlsym(lib, "XShapeCombineRectangles");
+            g_xshape.combine_mask = (void (*)(Display *, Window, int, int, int, Pixmap, int))dlsym(lib, "XShapeCombineMask");
+        }
+        if (g_xshape.query_ext && g_xshape.query_ver && g_xshape.combine_rects && g_xshape.combine_mask) {
+            int ev = 0, err = 0, maj = 0, min = 0;
+            if (g_xshape.query_ext(dpy, &ev, &err) && g_xshape.query_ver(dpy, &maj, &min) &&
+                (maj > 1 || (maj == 1 && min >= 1))) {
+                g_xshape.available = true;
+            }
+        }
+    }
+    return g_xshape.available;
+}
+
+/* UI thread only: applies or clears X11 ShapeInput region. Returns 0 on success, -1 if unavailable. */
+static int apply_x11_ignores_mouse(Win *w, bool on) {
+    if (!w || !w->sw) return -1;
+    SDL_SysWMinfo info;
+    SDL_VERSION(&info.version);
+    if (!SDL_GetWindowWMInfo(w->sw, &info) || info.subsystem != SDL_SYSWM_X11 ||
+        !info.info.x11.display || !info.info.x11.window) {
+        return -1;
+    }
+    Display *dpy = info.info.x11.display;
+    Window xwin = info.info.x11.window;
+    if (!xshape_ensure(dpy)) return -1;
+    if (on) {
+        g_xshape.combine_rects(dpy, xwin, kXShapeInput, 0, 0, nullptr, 0, kXShapeSet, kXShapeUnsorted);
+    } else {
+        g_xshape.combine_mask(dpy, xwin, kXShapeInput, 0, 0, None, kXShapeSet);
+    }
+    XSync(dpy, False);
+    return 0;
+}
+
+/* UI thread only: real X11 server hit-test at root coordinates (sx, sy) returning Scion Win::id or 0. */
+static A x11_hit_test_window_at(int sx, int sy) {
+    Display *dpy = nullptr;
+    std::vector<std::pair<Window, uint32_t>> xwins;
+    {
+        std::lock_guard<std::mutex> l(g_wmu);
+        for (Win *w : g_wins) {
+            if (!w || !w->sw) continue;
+            SDL_SysWMinfo info;
+            SDL_VERSION(&info.version);
+            if (SDL_GetWindowWMInfo(w->sw, &info) && info.subsystem == SDL_SYSWM_X11 &&
+                info.info.x11.display && info.info.x11.window) {
+                if (!dpy) dpy = info.info.x11.display;
+                xwins.push_back({info.info.x11.window, w->id});
+            }
+        }
+    }
+    if (!dpy) return -2;
+    Window root = DefaultRootWindow(dpy);
+    XWarpPointer(dpy, None, root, 0, 0, 0, 0, sx, sy);
+    XSync(dpy, False);
+    Window cur = root;
+    for (int depth = 0; depth < 16; depth++) {
+        Window rret = None, child = None;
+        int rx = 0, ry = 0, wx = 0, wy = 0;
+        unsigned int mask = 0;
+        if (!XQueryPointer(dpy, cur, &rret, &child, &rx, &ry, &wx, &wy, &mask) || child == None) break;
+        for (const auto &p : xwins) {
+            if (p.first == child) return (A)p.second;
+        }
+        cur = child;
+    }
+    return 0;
+}
+} /* namespace */
+
 static void redraw(Win *w) {   /* UI thread: the presented pixels into the window */
     if (!w || !w->sw) return;
     std::lock_guard<std::mutex> l(w->pmu);
@@ -238,7 +405,7 @@ static void handle(const SDL_Event &e) {
         switch (e.window.event) {
         case SDL_WINDOWEVENT_CLOSE: push(ev(w, UI_EV_CLOSE_REQUEST)); break;   /* the guest decides (windowShouldClose:) */
         case SDL_WINDOWEVENT_FOCUS_GAINED: case SDL_WINDOWEVENT_FOCUS_LOST: { MwEvent m = ev(w, UI_EV_FOCUS); m.a = e.window.event == SDL_WINDOWEVENT_FOCUS_GAINED; push(m); break; }
-        case SDL_WINDOWEVENT_SIZE_CHANGED: { MwEvent m = ev(w, UI_EV_RESIZE); m.x = e.window.data1; m.y = e.window.data2; m.a = 96; push(m); redraw(w); break; }
+        case SDL_WINDOWEVENT_SIZE_CHANGED: { MwEvent m = ev(w, UI_EV_RESIZE); m.x = e.window.data1; m.y = e.window.data2; m.a = 96; push(m); if (w->ignores_mouse) apply_x11_ignores_mouse(w, true); redraw(w); break; }
         case SDL_WINDOWEVENT_MOVED: push(ev(w, UI_EV_MOVE)); break;
         case SDL_WINDOWEVENT_MINIMIZED: { MwEvent m = ev(w, UI_EV_MINIMIZE); m.a = 1; push(m); break; }
         case SDL_WINDOWEVENT_RESTORED: { MwEvent m = ev(w, UI_EV_MINIMIZE); m.a = 0; push(m); break; }
@@ -301,13 +468,8 @@ static void ui_start() {
             SDL_SetHint(SDL_HINT_MOUSE_FOCUS_CLICKTHROUGH, "1");
             SDL_SetHint(SDL_HINT_VIDEO_X11_NET_WM_BYPASS_COMPOSITOR, "0");
             if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMECONTROLLER | SDL_INIT_EVENTS)) fprintf(stderr, "scion: SDL: %s\n", SDL_GetError());
-            /* Async X11 errors (e.g. BadWindow on X_SendEvent during rapid window teardown) must not call Xlib's
-             * default exit(1) handler on the detached UI thread, which would deadlock guest callers waiting in on_ui(). */
-            XSetErrorHandler([](Display *, XErrorEvent *err) -> int {
-                TRACE("X11 error: code=%d req=%d minor=%d res=0x%lx\n",
-                      (int)err->error_code, (int)err->request_code, (int)err->minor_code, (unsigned long)err->resourceid);
-                return 0;
-            });
+            /* Install coordinated process-wide X11 error handler chaining unrelated displays to SDL's handler. */
+            scion_x11_install_error_handler(nullptr);
             g_req_event = SDL_RegisterEvents(1);
             g_ui_thread = std::this_thread::get_id();
             { std::lock_guard<std::mutex> l(m); ready = true; cv.notify_all(); }
@@ -407,7 +569,7 @@ static A ui_thread_op(Req *q) {
         if (d->visible) SDL_ShowWindow(sw);
         /* the window must exist on the X server before another connection (Vulkan's) names it */
         SDL_SysWMinfo i; SDL_VERSION(&i.version);
-        if (SDL_GetWindowWMInfo(sw, &i) && i.subsystem == SDL_SYSWM_X11) { XSync(i.info.x11.display, False);
+        if (SDL_GetWindowWMInfo(sw, &i) && i.subsystem == SDL_SYSWM_X11) { scion_x11_install_error_handler(i.info.x11.display); XSync(i.info.x11.display, False);
         }
         return w->id;
     }
@@ -416,14 +578,14 @@ static A ui_thread_op(Req *q) {
         if (!w || !w->sw) return -1;
         switch (q->b) {
         case UI_W_TITLE: SDL_SetWindowTitle(w->sw, q->c ? (const char *)q->c : ""); return 0;
-        case UI_W_FRAME: SDL_SetWindowPosition(w->sw, (int)q->c, (int)q->d); SDL_SetWindowSize(w->sw, (int)(q->e & 0xFFFFFFFF), (int)(q->e >> 32)); return 0;
+        case UI_W_FRAME: SDL_SetWindowPosition(w->sw, (int)q->c, (int)q->d); SDL_SetWindowSize(w->sw, (int)(q->e & 0xFFFFFFFF), (int)(q->e >> 32)); if (w->ignores_mouse) apply_x11_ignores_mouse(w, true); return 0;
         case UI_W_SHOW:
             if (!q->c) SDL_HideWindow(w->sw);
-            else { SDL_ShowWindow(w->sw); if (q->c == 2) SDL_RaiseWindow(w->sw); redraw(w); }
+            else { SDL_ShowWindow(w->sw); if (q->c == 2) SDL_RaiseWindow(w->sw); if (w->ignores_mouse) apply_x11_ignores_mouse(w, true); redraw(w); }
             return 0;
         case UI_W_CLOSE: {
             SDL_Window *sw = nullptr;
-            { std::lock_guard<std::mutex> l(g_wmu); sw = w->sw; w->sw = nullptr; }
+            { std::lock_guard<std::mutex> l(g_wmu); sw = w->sw; w->sw = nullptr; w->ignores_mouse = false; }
             { std::lock_guard<std::mutex> l(w->pmu); std::vector<uint32_t>().swap(w->px); w->pw = w->ph = 0; }
             if (sw) {
                 SDL_SysWMinfo i; SDL_VERSION(&i.version);
@@ -450,7 +612,12 @@ static A ui_thread_op(Req *q) {
             return 0;
         case UI_W_CURSOR_HIDDEN: w->cursor_hidden = q->c != 0; return 0;
         case UI_W_TRANSPARENT: return 0;   /* ponytail: opaque */
-        case UI_W_IGNORES_MOUSE: return 0;
+        case UI_W_IGNORES_MOUSE: {
+            bool on = q->c != 0;
+            int r = apply_x11_ignores_mouse(w, on);
+            if (r == 0) w->ignores_mouse = on;
+            return r;
+        }
         }
         return -1;
     }
@@ -503,7 +670,8 @@ static A ui_thread_op(Req *q) {
         if (q->d) t.tip = (const char *)q->d;
         return 1;
     }
-    case UI_TEST: {   /* 4: click status item b with button c, 5: its icon into MwImage *c */
+    case UI_TEST: {   /* 4: click status item b with button c, 5: its icon into MwImage *c, 7: real X11 hit-test at (b, c) */
+        if (q->a == 7) return x11_hit_test_window_at((int)q->b, (int)q->c);
         auto it = g_trays.find((int)q->b);
         if (it == g_trays.end()) return 0;
         if (q->a == 4) { MwEvent e{}; e.type = UI_EV_STATUS; e.a = (uint32_t)q->b; e.button = (uint32_t)q->c; e.x = 0; e.y = 0; e.dx = 24; e.dy = 24; push(e); }
@@ -695,8 +863,6 @@ static A text_op(MwText *t, size_t mask_cap) {
     uint64_t h64 = (uint64_t)asc + (uint64_t)desc;
     if (w64 > 32768ull || h64 > 32768ull || w64 * h64 > (64ull << 20)) return 0;
     size_t cap = mask_cap;
-    if (t->mask && cap == 0 && t->w > 0 && t->h > 0 && (uint64_t)t->w * (uint64_t)t->h <= (64ull << 20))
-        cap = (size_t)t->w * (size_t)t->h;
     t->width = (float)width / 64; t->ascent = (float)asc; t->descent = (float)desc;
     t->pad = (uint32_t)pad; t->w = (uint32_t)w64; t->h = (uint32_t)h64;
     if (t->mask && w64 && h64) {
@@ -896,7 +1062,7 @@ HCABI A hc_ui(A op, A a, A b, A c, A d, A e) {
         return on_ui(UI_PRESENT, a);
     }
     case UI_TEST: {
-        if (a == 4 || a == 5) return on_ui(UI_TEST, a, b, c);
+        if (a == 4 || a == 5 || a == 7) return on_ui(UI_TEST, a, b, c);
         std::lock_guard<std::mutex> l(g_test_mu);
         if (a == 1) { g_test_dialog = b ? (const char *)b : ""; g_test_dialog_set = true; }
         else if (a == 2) g_test_popup = (int)b;
