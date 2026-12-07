@@ -188,9 +188,8 @@ static void mw_mem_prof_dump(const char *tag) {
     NSUInteger win_total = [g_windows_list() count], win_vis = 0;
     for (NSWindow *w in g_windows_list()) if (w.isVisible) win_vis++;
     fprintf(stderr,
-            "  [mem-prof-ui] wins(guest=%lu/%lu host=%u px=%.1fKB) dl=%lld\n",
-            (unsigned long)win_vis, (unsigned long)win_total, hm.host_win_count, to_kb(hm.host_win_px_bytes),
-            (long long)g_prof_dl_active);
+            "  [mem-prof-ui] wins(guest=%lu/%lu) dl=%lld\n",
+            (unsigned long)win_vis, (unsigned long)win_total, (long long)g_prof_dl_active);
     fflush(stderr);
     g_mp_prev_ws = hm.working_set;
     g_mp_prev_priv = hm.private_bytes;
@@ -438,9 +437,8 @@ void mw_perf_note_visibility(NSWindow *w, BOOL wasVisible, BOOL nowVisible) {
 }
 
 - (void)_mwPerfSetNeedsRender {
-    BOOL wasDirty = self.viewsNeedDisplay;
     [self _mwPerfSetNeedsRender];
-    if (mw_ui_prof_enabled() && !wasDirty && self.isVisible && self.viewsNeedDisplay && g_prof_dirty_ts == 0.0) {
+    if (mw_ui_prof_enabled() && self.isVisible && g_prof_dirty_ts == 0.0) {
         mw_perf_prof_ensure_started();
         g_prof_dirty_ts = CACurrentMediaTime();
     } else if (mw_mem_prof_enabled()) {
