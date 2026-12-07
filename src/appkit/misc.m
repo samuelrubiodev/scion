@@ -120,9 +120,22 @@ void NSSetFocusRingStyle(NSFocusRingPlacement p) { }
 /* ======================================================================= NSPopover: its content in a small borderless window */
 NSNotificationName const NSPopoverWillShowNotification = @"NSPopoverWillShowNotification", NSPopoverDidShowNotification = @"NSPopoverDidShowNotification",
     NSPopoverWillCloseNotification = @"NSPopoverWillCloseNotification", NSPopoverDidCloseNotification = @"NSPopoverDidCloseNotification";
+/* ponytail: NSPopover is hosted in a standalone NSPanel without a separate arrow chevron chrome region, so the content
+ * view already spans the full popover window area. hasFullSizeContent (macOS 14.0+) stores the property, supports KVC,
+ * and triggers layout/size refresh while visible; when arrow chrome is added in the future, it will control whether the
+ * content extends into the arrow region. */
 @implementation NSPopover { NSWindow *_win; }
 - (void)dealloc { if (_contentViewController) objc_setAssociatedObject(_contentViewController, "mw_popover", nil, OBJC_ASSOCIATION_ASSIGN); [_contentViewController release]; [_win close]; [_win release]; [super dealloc]; }
 - (BOOL)isShown { return _win.isVisible; }
+- (void)setHasFullSizeContent:(BOOL)f {
+    if (_hasFullSizeContent == f) return;
+    _hasFullSizeContent = f;
+    if (_win.isVisible) {
+        [self _mwContentSizeChanged];
+        [_win.contentView setNeedsLayout:YES];
+        [_win.contentView setNeedsDisplay:YES];
+    }
+}
 /* each dimension: the one set on the popover, else the controller's preferred size, else the view's fitting size */
 - (NSSize)contentSize {
     NSViewController *c = _contentViewController;
@@ -138,7 +151,9 @@ NSNotificationName const NSPopoverWillShowNotification = @"NSPopoverWillShowNoti
 }
 - (void)showRelativeToRect:(NSRect)r ofView:(NSView *)v preferredEdge:(NSRectEdge)e {
     NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
-    [nc postNotificationName:NSPopoverWillShowNotification object:self];
+    NSNotification *willShow = [NSNotification notificationWithName:NSPopoverWillShowNotification object:self];
+    if ([(id)_delegate respondsToSelector:@selector(popoverWillShow:)]) [_delegate popoverWillShow:willShow];
+    [nc postNotification:willShow];
     if (_contentViewController) objc_setAssociatedObject(_contentViewController, "mw_popover", self, OBJC_ASSOCIATION_ASSIGN);
     NSSize sz = [self contentSize];
     NSRect inWin = [v convertRect:r toView:nil], onScreen = [v.window convertRectToScreen:inWin];
@@ -150,7 +165,17 @@ NSNotificationName const NSPopoverWillShowNotification = @"NSPopoverWillShowNoti
     if ([(id)_delegate respondsToSelector:@selector(popoverDidShow:)]) [_delegate popoverDidShow:[NSNotification notificationWithName:NSPopoverDidShowNotification object:self]];
     [nc postNotificationName:NSPopoverDidShowNotification object:self];
 }
-- (void)close { if (!_win.isVisible) return; [[NSNotificationCenter defaultCenter] postNotificationName:NSPopoverWillCloseNotification object:self]; [_win orderOut:nil]; [[NSNotificationCenter defaultCenter] postNotificationName:NSPopoverDidCloseNotification object:self]; }
+- (void)close {
+    if (!_win.isVisible) return;
+    NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
+    NSNotification *willClose = [NSNotification notificationWithName:NSPopoverWillCloseNotification object:self];
+    if ([(id)_delegate respondsToSelector:@selector(popoverWillClose:)]) [_delegate popoverWillClose:willClose];
+    [nc postNotification:willClose];
+    [_win orderOut:nil];
+    NSNotification *didClose = [NSNotification notificationWithName:NSPopoverDidCloseNotification object:self];
+    if ([(id)_delegate respondsToSelector:@selector(popoverDidClose:)]) [_delegate popoverDidClose:didClose];
+    [nc postNotification:didClose];
+}
 - (void)performClose:(id)s { [self close]; }
 @end
 
