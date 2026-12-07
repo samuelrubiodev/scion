@@ -110,6 +110,7 @@ static const struct { const char *sel; NSString *const *name; } g_window_notes[]
 - (uint64_t)_mwHwnd { return _hwnd; }
 /* reads the host window's geometry; returns YES if the content size changed */
 - (BOOL)_mwRefresh {
+    if (_closed) return NO;
     MwWindowInfo i;
     if (ui(UI_WINDOW_INFO, _wid, U(&i), 0, 0, 0) < 0) return NO;
     _isKey = i.key != 0; _isVisible = i.visible != 0; _isFS = i.fullscreen != 0;
@@ -291,7 +292,7 @@ static void set_size_limit(NSWindow *w, uint32_t wid, int what, NSSize s, CGFloa
 - (NSInteger)windowNumber { return _wid; }
 - (BOOL)isKeyWindow { return _isKey; }
 - (BOOL)isMainWindow { return _isKey; }
-- (BOOL)isVisible { return _isVisible && !_closed; }
+- (BOOL)isVisible { return _isVisible; }
 - (BOOL)isMiniaturized { return _isMini; }
 - (BOOL)isZoomed { return !NSIsEmptyRect(_unzoomed); }
 - (BOOL)canBecomeKeyWindow { return (_styleMask & NSWindowStyleMaskTitled) || [self isKindOfClass:[NSPanel class]]; }
