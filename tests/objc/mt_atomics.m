@@ -211,11 +211,143 @@ static void test_gcd_overcommit(void) {
     CHECK(afterRes == 0 && afterRan == 1, "post-overcommit dispatch_async failed");
 }
 
+/* ---- 4. @synchronized safety: contention, recursion, handoff/dealloc race, ABA, stability ---- */
+extern int objc_sync_enter(id);
+extern int objc_sync_exit(id);
+struct ScionObjcMemStats {
+    uint64_t obj_alloc, obj_dealloc;
+    int64_t obj_live;
+    uint64_t rc_live, rc_cap, rc_bytes;
+    uint64_t assoc_live, assoc_cap, assoc_bytes;
+    uint64_t weak_live, weak_cap, weak_bytes;
+    uint64_t synclock_count;
+    uint64_t pool_pushes, pool_pops, pool_drained, pool_cur_depth, pool_max_depth, pool_buf_bytes;
+};
+extern void _scion_objc_mem_stats(struct ScionObjcMemStats *out);
+
+@interface _SyncHandoffCtx : NSObject {
+@public
+    pthread_mutex_t slot_mu;
+    NSObject *slot;
+    int done;
+    int64_t ops;
+}
+@end
+@implementation _SyncHandoffCtx
+- (instancetype)init {
+    if ((self = [super init])) {
+        pthread_mutex_init(&slot_mu, NULL);
+    }
+    return self;
+}
+- (void)dealloc {
+    pthread_mutex_destroy(&slot_mu);
+}
+@end
+
+static void *sync_handoff_consumer(void *arg) {
+    _SyncHandoffCtx *ctx = (__bridge _SyncHandoffCtx *)arg;
+    @autoreleasepool {
+        for (;;) {
+            NSObject *local = nil;
+            pthread_mutex_lock(&ctx->slot_mu);
+            local = ctx->slot;
+            int done = ctx->done;
+            pthread_mutex_unlock(&ctx->slot_mu);
+            if (local) {
+                @synchronized (local) {
+                    @synchronized (local) {
+                        __atomic_fetch_add(&ctx->ops, 1, __ATOMIC_RELAXED);
+                    }
+                }
+                local = nil;
+            } else if (done) {
+                break;
+            } else {
+                sched_yield();
+            }
+        }
+    }
+    return NULL;
+}
+
+static void *sync_ephemeral_worker(void *arg) {
+    (void)arg;
+    @autoreleasepool {
+        for (int i = 0; i < 3000; i++) {
+            @autoreleasepool {
+                NSObject *o = [[NSObject alloc] init];
+                @synchronized (o) {
+                    @synchronized (o) {
+                        (void)o;
+                    }
+                }
+                o = nil;
+            }
+        }
+    }
+    return NULL;
+}
+
+static void test_synchronized_lifecycle(void) {
+    struct ScionObjcMemStats st0, st1;
+    _scion_objc_mem_stats(&st0);
+
+    /* Unmatched exit must return -1 and not leak a synclock entry */
+    @autoreleasepool {
+        NSObject *unowned = [[NSObject alloc] init];
+        int r = objc_sync_exit(unowned);
+        CHECK(r == -1, "unmatched objc_sync_exit expected -1 got %d", r);
+        unowned = nil;
+    }
+
+    /* Handoff stress: producer swaps freshly allocated objects while 3 consumers concurrently
+     * retain, recursively @synchronized, exit, and drop the last reference (racing exit vs dealloc). */
+    _SyncHandoffCtx *hctx = [[_SyncHandoffCtx alloc] init];
+
+    pthread_t cons[3];
+    for (int i = 0; i < 3; i++) {
+        CHECK(pthread_create(&cons[i], NULL, sync_handoff_consumer, (__bridge void *)hctx) == 0, "pthread_create handoff %d", i);
+    }
+    for (int i = 0; i < 2000; i++) {
+        @autoreleasepool {
+            NSObject *fresh = [[NSObject alloc] init];
+            @synchronized (fresh) {
+                pthread_mutex_lock(&hctx->slot_mu);
+                hctx->slot = fresh;
+                pthread_mutex_unlock(&hctx->slot_mu);
+            }
+            /* Release producer's strong ref while consumers may still be synchronizing on fresh */
+            fresh = nil;
+            if ((i & 31) == 0) sched_yield();
+        }
+    }
+    pthread_mutex_lock(&hctx->slot_mu);
+    hctx->slot = nil;
+    hctx->done = 1;
+    pthread_mutex_unlock(&hctx->slot_mu);
+    for (int i = 0; i < 3; i++) pthread_join(cons[i], NULL);
+    CHECK(hctx->ops > 0, "sync handoff consumers performed 0 ops");
+
+    /* Rapid alloc/sync/dealloc across 4 threads (address reuse / ABA + synclock table stability) */
+    pthread_t eph[4];
+    for (int i = 0; i < 4; i++) {
+        CHECK(pthread_create(&eph[i], NULL, sync_ephemeral_worker, NULL) == 0, "pthread_create eph %d", i);
+    }
+    for (int i = 0; i < 4; i++) pthread_join(eph[i], NULL);
+
+    _scion_objc_mem_stats(&st1);
+    CHECK(st1.synclock_count <= st0.synclock_count,
+          "synclock_count leaked: before=%llu after=%llu",
+          (unsigned long long)st0.synclock_count, (unsigned long long)st1.synclock_count);
+}
+
 int main(void) {
     @autoreleasepool {
         test_c11_atomics();
         test_objc_multithreaded();
         test_gcd_overcommit();
+        test_synchronized_lifecycle();
         if (g_fail) {
             fprintf(stderr, "MT ATOMICS FAILED (%d)\n", g_fail);
             return 1;

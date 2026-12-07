@@ -17,7 +17,7 @@ void *memset(void *, int, size_t); void *memcpy(void *, const void *, size_t); s
 int strcmp(const char *, const char *); int strncmp(const char *, const char *, size_t);
 long write(int, const void *, size_t); void abort(void);
 typedef uint64_t pthread_mutex_t[8];
-int pthread_mutex_lock(void *); int pthread_mutex_unlock(void *);
+int pthread_mutex_init(void *, const void *); int pthread_mutex_destroy(void *); int pthread_mutex_lock(void *); int pthread_mutex_unlock(void *);
 void *pthread_self(void);
 int pthread_key_create(unsigned long *, void (*)(void *)); int pthread_setspecific(unsigned long, const void *); void *pthread_getspecific(unsigned long);
 void *_Block_copy(const void *); void _Block_release(const void *);
@@ -687,42 +687,110 @@ void objc_copyCppObjectAtomic(void *dst, const void *src, void (*cp)(void *, con
 void objc_enumerationMutation(id o) { die2("collection mutated while being enumerated", 0); }
 void objc_setEnumerationMutationHandler(void (*h)(id)) {}
 
-/* @synchronized: recursive locks keyed by object (O(1) ptrmap, cleaned on dealloc) */
-struct synclock { id obj; void *owner; int depth; pthread_mutex_t m; };
+/* @synchronized: recursive locks keyed by object (O(1) ptrmap, refcounted + detached on dealloc).
+ * Lock ordering: synclock.m -> synclist_lock (synclist_lock is always a leaf lock).
+ * A synclock is destroyed only when detached from sync_tab AND refs == 0, preventing UAF on waiters
+ * or concurrent unlockers and preventing ABA when an object is deallocated while synchronized. */
+struct synclock {
+    id obj;
+    void *owner;                    /* atomic relaxed for fast self-check; written only under m */
+    int depth;                      /* accessed only by owner while holding m */
+    int refs;                       /* active enter/exit users; protected by synclist_lock */
+    int attached;                   /* 1 while in sync_tab, 0 once detached; protected by synclist_lock */
+    struct synclock *next_detached; /* detached list for objects deallocated while still locked */
+    pthread_mutex_t m;
+};
 static pthread_mutex_t synclist_lock;
 static struct ptrmap sync_tab;
-static struct synclock *sync_for(id o) {
-    pthread_mutex_lock(&synclist_lock);
-    uintptr_t *v = pm_slot(&sync_tab, (uintptr_t)o, 1);
-    struct synclock *s = (struct synclock *)*v;
-    if (!s) { s = calloc(1, sizeof *s); s->obj = o; *v = (uintptr_t)s; }
-    pthread_mutex_unlock(&synclist_lock);
-    return s;
+static size_t sync_tab_n;
+static struct synclock *sync_detached;
+
+static void sync_unlink_detached_locked(struct synclock *s) {
+    struct synclock **pp = &sync_detached;
+    while (*pp) {
+        if (*pp == s) { *pp = s->next_detached; s->next_detached = 0; return; }
+        pp = &(*pp)->next_detached;
+    }
 }
 static void sync_remove(id o) {
-    if (!__atomic_load_n(&sync_tab.n, __ATOMIC_RELAXED)) return;
+    if (!o || !__atomic_load_n(&sync_tab_n, __ATOMIC_ACQUIRE)) return;
+    struct synclock *to_free = 0;
     pthread_mutex_lock(&synclist_lock);
     uintptr_t *v = pm_slot(&sync_tab, (uintptr_t)o, 0);
     if (v) {
         struct synclock *s = (struct synclock *)*v;
-        if (s && s->depth == 0 && !s->owner) {
-            pm_del(&sync_tab, (uintptr_t)o);
-            free(s);
+        pm_del(&sync_tab, (uintptr_t)o);
+        __atomic_store_n(&sync_tab_n, sync_tab.n, __ATOMIC_RELEASE);
+        if (s) {
+            s->attached = 0;
+            if (s->refs == 0) {
+                to_free = s;
+            } else {
+                s->next_detached = sync_detached;
+                sync_detached = s;
+            }
         }
     }
     pthread_mutex_unlock(&synclist_lock);
+    if (to_free) { pthread_mutex_destroy(&to_free->m); free(to_free); }
 }
 int objc_sync_enter(id o) {
     if (!o) return 0;
-    struct synclock *s = sync_for(o); void *me = pthread_self();
-    if (s->owner == me) { s->depth++; return 0; }
-    pthread_mutex_lock(&s->m); s->owner = me; s->depth = 1; return 0;
+    void *me = pthread_self();
+    pthread_mutex_lock(&synclist_lock);
+    uintptr_t *v = pm_slot(&sync_tab, (uintptr_t)o, 1);
+    struct synclock *s = (struct synclock *)*v;
+    if (!s) {
+        s = calloc(1, sizeof *s);
+        pthread_mutex_init(&s->m, 0);
+        s->obj = o;
+        s->attached = 1;
+        *v = (uintptr_t)s;
+        __atomic_store_n(&sync_tab_n, sync_tab.n, __ATOMIC_RELEASE);
+    }
+    s->refs++;
+    pthread_mutex_unlock(&synclist_lock);
+    if (__atomic_load_n(&s->owner, __ATOMIC_RELAXED) == me) { s->depth++; return 0; }
+    pthread_mutex_lock(&s->m);
+    __atomic_store_n(&s->owner, me, __ATOMIC_RELAXED);
+    s->depth = 1;
+    return 0;
 }
 int objc_sync_exit(id o) {
     if (!o) return 0;
-    struct synclock *s = sync_for(o);
-    if (s->owner != pthread_self()) return -1;
-    if (--s->depth == 0) { s->owner = 0; pthread_mutex_unlock(&s->m); }
+    void *me = pthread_self();
+    pthread_mutex_lock(&synclist_lock);
+    struct synclock *s = 0;
+    uintptr_t *v = pm_slot(&sync_tab, (uintptr_t)o, 0);
+    if (v) {
+        struct synclock *cand = (struct synclock *)*v;
+        if (cand && __atomic_load_n(&cand->owner, __ATOMIC_RELAXED) == me) s = cand;
+    }
+    if (!s) {
+        for (struct synclock *d = sync_detached; d; d = d->next_detached) {
+            if (d->obj == o && __atomic_load_n(&d->owner, __ATOMIC_RELAXED) == me) { s = d; break; }
+        }
+    }
+    if (!s) {
+        pthread_mutex_unlock(&synclist_lock);
+        return -1;
+    }
+    pthread_mutex_unlock(&synclist_lock);
+
+    if (--s->depth == 0) {
+        __atomic_store_n(&s->owner, 0, __ATOMIC_RELAXED);
+        pthread_mutex_unlock(&s->m);
+    }
+
+    struct synclock *to_free = 0;
+    pthread_mutex_lock(&synclist_lock);
+    s->refs--;
+    if (!s->attached && s->refs == 0) {
+        sync_unlink_detached_locked(s);
+        to_free = s;
+    }
+    pthread_mutex_unlock(&synclist_lock);
+    if (to_free) { pthread_mutex_destroy(&to_free->m); free(to_free); }
     return 0;
 }
 
@@ -1144,7 +1212,9 @@ void _scion_objc_mem_stats(struct ScionObjcMemStats *out) {
     }
     pthread_mutex_unlock(&weaklock);
     pthread_mutex_lock(&synclist_lock);
-    out->synclock_count = sync_tab.n;
+    uint64_t detached_n = 0;
+    for (struct synclock *d = sync_detached; d; d = d->next_detached) detached_n++;
+    out->synclock_count = sync_tab.n + detached_n;
     pthread_mutex_unlock(&synclist_lock);
     struct pool *p = pthread_getspecific(pool_key);
     out->pool_pushes = __atomic_load_n(&g_pool_pushes, __ATOMIC_RELAXED);
