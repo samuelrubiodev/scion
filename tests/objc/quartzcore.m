@@ -8,7 +8,16 @@
 #include <stdio.h>
 
 static int fails;
-#define CHECK(...) do { if (__VA_ARGS__) printf("ok   %s\n", #__VA_ARGS__); else { printf("FAIL %s (line %d)\n", #__VA_ARGS__, __LINE__); fails++; } } while (0)
+static NSMutableArray<NSString *> *g_fail_msgs;
+#define CHECK(...) do { \
+    if (__VA_ARGS__) printf("ok   %s\n", #__VA_ARGS__); \
+    else { \
+        NSString *_fm = [NSString stringWithFormat:@"%s (line %d)", #__VA_ARGS__, __LINE__]; \
+        printf("FAIL %s\n", _fm.UTF8String); \
+        [g_fail_msgs addObject:_fm]; \
+        fails++; \
+    } \
+} while (0)
 
 @interface LayerWatcher : NSObject
 @property int changes;
@@ -155,6 +164,7 @@ static int fails;
 
 int main(void) {
     @autoreleasepool {
+        g_fail_msgs = [NSMutableArray array];
         /* CALayer.cornerCurve */
         CHECK([kCACornerCurveCircular isEqualToString:@"circular"]);
         CHECK([kCACornerCurveContinuous isEqualToString:@"continuous"]);
@@ -370,6 +380,10 @@ int main(void) {
         [dl addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
         [[NSRunLoop mainRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.15]];
         CHECK(dlc.ticks == 2);
+        /* Close the AppKit test window and drain residual X11 events so _scion_ui_pump()
+         * cannot deliver unrelated window events during the AUD-11 RunLoop-wakeup checks. */
+        [win close];
+        [[NSRunLoop mainRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.03]];
 
         /* AUD-03: Canonical Uniform Type Identifiers (UTTypeGIF, UTTypeBMP, conformance & extensions) */
         CHECK([UTTypePNG.identifier isEqualToString:@"public.png"]);
@@ -570,6 +584,9 @@ int main(void) {
             CFRunLoopObserverInvalidate(obs);
         }
 
+        if (fails) {
+            for (NSString *fm in g_fail_msgs) printf("FAIL_SUMMARY: %s\n", fm.UTF8String);
+        }
         printf(fails ? "QUARTZCORE FAIL (%d)\n" : "QUARTZCORE OK\n", fails);
     }
     return fails != 0;
