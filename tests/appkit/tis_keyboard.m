@@ -137,6 +137,44 @@ int main(void) {
         err = UCKeyTranslate(bytes, 0x3B /* Control modifier */, 0, 0, kbdType, 1, &dead, 8, &len, ch);
         CHECK(err == 0 && len == 0, "modifier-only key 0x3B produces empty string (len=%lu)", len);
 
+        /* AUD-05: kUCKeyActionDisplay / kUCKeyTranslateNoDeadKeysMask must never return literal space for non-Space keys
+         * and must not pollute host dead-key state; if active host layout has dead keys, verify both spacing and composition. */
+        {
+            const uint16_t probeKeys[] = { 0x27 /* Quote/Acute */, 0x21 /* LBracket/Grave */, 0x32 /* Grave/Tilde */, 0x18 /* Equal */ };
+            int foundDead = 0;
+            for (size_t k = 0; k < sizeof(probeKeys) / sizeof(probeKeys[0]); k++) {
+                uint16_t kc = probeKeys[k];
+                uint32_t dDisp = 0; unsigned long lDisp = 0; uint16_t cDisp[8] = {0};
+                int eDisp = UCKeyTranslate(bytes, kc, 3 /* kUCKeyActionDisplay */, 0, kbdType, 1 /* NoDeadKeys */, &dDisp, 8, &lDisp, cDisp);
+                CHECK(eDisp == 0 && dDisp == 0 && !(lDisp == 1 && cDisp[0] == ' '),
+                      "display/no_dead on key 0x%02x does not return literal space (err=%d len=%lu ch=0x%x)",
+                      kc, eDisp, lDisp, lDisp ? cDisp[0] : 0);
+
+                uint32_t dState = 0; unsigned long lState = 0; uint16_t cState[8] = {0};
+                int eState = UCKeyTranslate(bytes, kc, 0 /* Down */, 0, kbdType, 0 /* allow dead */, &dState, 8, &lState, cState);
+                if (eState == 0 && lState == 0 && dState != 0) {
+                    foundDead++;
+                    /* NoDeadKeys on this real dead key must return non-space spacing diacritic */
+                    uint32_t dNo = 0; unsigned long lNo = 0; uint16_t cNo[8] = {0};
+                    int eNo = UCKeyTranslate(bytes, kc, 0, 0, kbdType, 1, &dNo, 8, &lNo, cNo);
+                    CHECK(eNo == 0 && dNo == 0 && lNo >= 1 && cNo[0] != ' ',
+                          "dead key 0x%02x with NoDeadKeys returns spacing diacritic (len=%lu ch=0x%x)",
+                          kc, lNo, lNo ? cNo[0] : 0);
+                    /* Composing dead key with physical A (0x00) must reset dead_state and emit >=1 char */
+                    unsigned long lComp = 0; uint16_t cComp[8] = {0};
+                    int eComp = UCKeyTranslate(bytes, 0x00, 0, 0, kbdType, 0, &dState, 8, &lComp, cComp);
+                    CHECK(eComp == 0 && dState == 0 && lComp >= 1,
+                          "dead key 0x%02x + A composes cleanly (len=%lu ch=0x%x)", kc, lComp, lComp ? cComp[0] : 0);
+                }
+            }
+            /* Verify normal key translation is unpolluted after dead/display queries */
+            uint32_t dAfter = 0; unsigned long lAfter = 0; uint16_t cAfter[8] = {0};
+            int eAfter = UCKeyTranslate(bytes, 0x00, 0, 0, kbdType, 0, &dAfter, 8, &lAfter, cAfter);
+            CHECK(eAfter == 0 && dAfter == 0 && lAfter == 1 && cAfter[0] == lowerA,
+                  "key 0x00 translation remains unpolluted after display/dead queries (ch=0x%x deadKeysProbed=%d)",
+                  lAfter ? cAfter[0] : 0, foundDead);
+        }
+
         printf("[5] TIS reference lifecycle and cache stability\n");
         for (int i = 0; i < 50; i++) {
             void *tmp = TISCopyCurrentKeyboardLayoutInputSource();

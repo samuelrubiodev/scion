@@ -260,6 +260,20 @@ static bool hk_ensure_thread() {
     return g_hk_hwnd != nullptr;
 }
 
+static HKL win_active_hkl() {
+    /* Query the foreground window's thread HKL so runtime keyboard layout switches
+     * (Win+Space / taskbar) are observed even from a headless guest thread. */
+    HWND fg = GetForegroundWindow();
+    if (fg) {
+        DWORD tid = GetWindowThreadProcessId(fg, nullptr);
+        if (tid) {
+            HKL hkl = GetKeyboardLayout(tid);
+            if (hkl) return hkl;
+        }
+    }
+    return GetKeyboardLayout(0);
+}
+
 static A handle_hotkey_op(A a, A b, A c, A d) {
     uint32_t id = static_cast<uint32_t>(a);
     int op = static_cast<int>(b);
@@ -290,7 +304,7 @@ static A handle_hotkey_op(A a, A b, A c, A d) {
 
     if (op == 1) {
         if (id == 0) return -1;
-        HKL hkl = GetKeyboardLayout(0);
+        HKL hkl = win_active_hkl();
         UINT vk = mac_to_vk_for_hkl(mac_key, hkl);
         if (vk == 0) return -1;
         {
@@ -343,7 +357,7 @@ static A handle_keyboard_op(A op, A ptr) {
         MwKeyLayoutInfo *out = reinterpret_cast<MwKeyLayoutInfo *>(ptr);
         if (!out) return -1;
         memset(out, 0, sizeof(*out));
-        HKL hkl = GetKeyboardLayout(0);
+        HKL hkl = win_active_hkl();
         if (!hkl) return 0;
 
         WORD langid = LOWORD(reinterpret_cast<uintptr_t>(hkl));
@@ -402,7 +416,7 @@ static A handle_keyboard_op(A op, A ptr) {
         if (!req) return -1;
         req->out_len = 0;
 
-        HKL hkl = req->layout_id ? reinterpret_cast<HKL>(static_cast<uintptr_t>(req->layout_id)) : GetKeyboardLayout(0);
+        HKL hkl = req->layout_id ? reinterpret_cast<HKL>(static_cast<uintptr_t>(req->layout_id)) : win_active_hkl();
         if (!hkl) return 0;
 
         uint32_t sc = mac_to_scancode(req->mac_keycode);
@@ -415,45 +429,55 @@ static A handle_keyboard_op(A op, A ptr) {
         BYTE ks[256];
         win_fill_keystate(ks, req->carbon_mods);
         bool no_dead = ((req->options & 1u) != 0) || (req->key_action == 3);
-        UINT flags = no_dead ? 0x04u : 0u; /* flag 4 preserves kernel dead-key state on Win10+ */
-
         WCHAR buf[8] = {0};
-        /* If caller passed an active dead_state from a prior dead key, replay it first */
-        if (!no_dead && req->dead_state != 0) {
-            uint32_t d_vk = req->dead_state & 0xFFFFu;
-            uint32_t d_sc = (req->dead_state >> 16) & 0xFFu;
-            uint32_t d_mods = (req->dead_state >> 24) & 0xFFu;
-            BYTE d_ks[256];
-            win_fill_keystate(d_ks, d_mods);
-            WCHAR tmp[4] = {0};
-            ToUnicodeEx(d_vk, d_sc, d_ks, tmp, 4, 0, hkl);
-            req->dead_state = 0;
-        }
 
-        int n = ToUnicodeEx(vk, sc, ks, buf, 8, flags, hkl);
-        if (n == -1) {
-            /* Dead key pressed */
-            if (no_dead) {
-                /* Flush dead key with space to get its spacing symbol without mutating dead_state */
-                WCHAR sp[8] = {0};
-                BYTE empty_ks[256] = {0};
-                int sn = ToUnicodeEx(VK_SPACE, 0x39, empty_ks, sp, 8, 0, hkl);
-                if (sn > 0) {
-                    req->out_len = (sn > 8) ? 8u : static_cast<uint32_t>(sn);
-                    for (uint32_t i = 0; i < req->out_len; i++) req->out_utf16[i] = sp[i];
+        if (no_dead || req->dead_state == 0) {
+            /* Flag 0x04 (Win10 1607+) translates without mutating the kernel dead-key buffer.
+             * For dead keys, ToUnicodeEx returns -1 and places the spacing diacritic in buf[0]. */
+            int n = ToUnicodeEx(vk, sc, ks, buf, 8, 0x04u, hkl);
+            if (n == -1) {
+                if (no_dead) {
+                    if (buf[0] != 0) {
+                        req->out_len = 1;
+                        req->out_utf16[0] = buf[0];
+                    }
+                    req->dead_state = 0;
+                } else {
+                    req->dead_state = (vk & 0xFFFFu) | ((sc & 0xFFu) << 16) | ((req->carbon_mods & 0xFFu) << 24);
+                    req->out_len = 0;
                 }
-                req->dead_state = 0;
-            } else {
-                /* Clear kernel buffer so other threads/apps aren't polluted, and save in req->dead_state */
-                WCHAR dummy[4] = {0};
-                BYTE empty_ks[256] = {0};
-                ToUnicodeEx(VK_SPACE, 0x39, empty_ks, dummy, 4, 0, hkl);
-                req->dead_state = (vk & 0xFFFFu) | ((sc & 0xFFu) << 16) | ((req->carbon_mods & 0xFFu) << 24);
-                req->out_len = 0;
+                return 1;
             }
+            if (n > 0) {
+                req->out_len = (n > 8) ? 8u : static_cast<uint32_t>(n);
+                for (uint32_t i = 0; i < req->out_len; i++) req->out_utf16[i] = buf[i];
+            }
+            req->dead_state = 0;
             return 1;
         }
 
+        /* Stateful dead-key composition (!no_dead && req->dead_state != 0):
+         * Serialize the 2-step replay + compose sequence and always leave kernel dead-key state clear. */
+        static std::mutex g_dead_mu;
+        std::lock_guard<std::mutex> dlk(g_dead_mu);
+        uint32_t d_vk = req->dead_state & 0xFFFFu;
+        uint32_t d_sc = (req->dead_state >> 16) & 0xFFu;
+        uint32_t d_mods = (req->dead_state >> 24) & 0xFFu;
+        BYTE d_ks[256];
+        win_fill_keystate(d_ks, d_mods);
+        WCHAR tmp[4] = {0};
+        ToUnicodeEx(d_vk, d_sc, d_ks, tmp, 4, 0, hkl);
+        req->dead_state = 0;
+
+        int n = ToUnicodeEx(vk, sc, ks, buf, 8, 0, hkl);
+        if (n == -1) {
+            WCHAR dummy[4] = {0};
+            BYTE empty_ks[256] = {0};
+            ToUnicodeEx(VK_SPACE, 0x39, empty_ks, dummy, 4, 0, hkl);
+            req->dead_state = (vk & 0xFFFFu) | ((sc & 0xFFu) << 16) | ((req->carbon_mods & 0xFFu) << 24);
+            req->out_len = 0;
+            return 1;
+        }
         if (n > 0) {
             req->out_len = (n > 8) ? 8u : static_cast<uint32_t>(n);
             for (uint32_t i = 0; i < req->out_len; i++) req->out_utf16[i] = buf[i];
