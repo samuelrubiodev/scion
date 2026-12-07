@@ -270,7 +270,7 @@ int main(void) {
                     NSWindow *lw = [[NSWindow alloc] initWithContentRect:NSMakeRect(20, 20, 800, 600)
                                                                styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskClosable)
                                                                  backing:NSBackingStoreBuffered defer:NO];
-                    lw.releasedWhenClosed = YES;
+                    lw.releasedWhenClosed = NO;
                     [lw makeKeyAndOrderFront:nil];
                     [lw display];
                     NSInteger wid = lw.windowNumber;

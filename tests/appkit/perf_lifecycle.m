@@ -602,6 +602,7 @@ int main(void) {
             NSWindow *rw = [[NSWindow alloc] initWithContentRect:NSMakeRect(40, 40, 200, 200)
                                                        styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable
                                                          backing:NSBackingStoreBuffered defer:NO];
+            rw.releasedWhenClosed = NO;
             [rw orderFront:nil];
 
             /* 1. Callback removes its own tracking area: must not fire mouseMoved/mouseExited or UAF */
@@ -619,9 +620,11 @@ int main(void) {
             [rw.contentView addSubview:selfRem];
             selfTA = nil; /* owned only by selfRem._areas */
 
-            [rw sendEvent:mk_move(rw, NSMakePoint(50, 50))];
-            [rw sendEvent:mk_move(rw, NSMakePoint(150, 150))];
-            [rw orderOut:nil];
+            @autoreleasepool {
+                [rw sendEvent:mk_move(rw, NSMakePoint(50, 50))];
+                [rw sendEvent:mk_move(rw, NSMakePoint(150, 150))];
+                [rw orderOut:nil];
+            }
             CHECK(selfRem.enters == 1 && selfRem.moves == 0 && selfRem.exits == 0 && weakSelfTA == nil,
                   "self-removing tracking area does not fire move/exit or leak (en=%ld mv=%ld ex=%ld alive=%d)",
                   (long)selfRem.enters, (long)selfRem.moves, (long)selfRem.exits, weakSelfTA != nil);

@@ -370,6 +370,7 @@ int main(void) {
                                                   styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskClosable)
                                                     backing:NSBackingStoreBuffered
                                                       defer:NO];
+        w.releasedWhenClosed = NO;
         test_button_cell_rendering(w);
         test_tis_and_uckeytranslate();
         test_local_monitor_and_bindings(w);
