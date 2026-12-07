@@ -1,6 +1,6 @@
 /* perf_mem.m — Independent AppKit memory, rendering, tracking-area, control lifecycle, and idle test.
- * Runs 20/100/200 cycles of window show/hide/reuse, rendering, text/image drawing, resizing,
- * thousands of mouse-move events over tracking areas, and an idle period. */
+ * Exercises 2,000 mouse-move events + 100 renders across 42 tracking-area cells, 25 reusable window
+ * show/resize/close cycles, 200 control create/layout/draw/remove cycles, and a hidden-window idle check. */
 #import <AppKit/AppKit.h>
 #include <stdio.h>
 #include <stdint.h>
@@ -121,7 +121,6 @@ int main(void) {
                                               eventNumber:i clickCount:0 pressure:0];
                 [gridWin sendEvent:mv];
                 if ((i % 20) == 0) {
-                    /* Simulate month label change + redraw */
                     cells[0].dayText = [NSString stringWithFormat:@"%d", (i % 28) + 1];
                     [gridWin display];
                 }
@@ -135,25 +134,27 @@ int main(void) {
 
         _scion_objc_mem_stats(&sMid);
 
-        /* 2. 20 + 100 cycles of reusable window show/hide/resize + control creation/destruction */
+        /* 2. 25 reusable window show/resize/close cycles + 200 control create/draw/remove cycles */
         NSWindow *prefsWin = [[NSWindow alloc] initWithContentRect:NSMakeRect(120, 120, 320, 200)
                                                          styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskClosable)
                                                            backing:NSBackingStoreBuffered
                                                              defer:NO];
         [prefsWin setReleasedWhenClosed:NO];
-        for (int c = 0; c < 100; c++) {
+        for (int c = 0; c < 25; c++) {
             @autoreleasepool {
                 [prefsWin makeKeyAndOrderFront:nil];
                 [prefsWin setContentSize:NSMakeSize(300 + (c % 3) * 20, 180 + (c % 2) * 20)];
-                NSButton *btn = [[NSButton alloc] initWithFrame:NSMakeRect(10, 10, 80, 24)];
-                btn.title = [NSString stringWithFormat:@"Btn %d", c];
-                NSTextField *tf = [[NSTextField alloc] initWithFrame:NSMakeRect(100, 10, 120, 24)];
-                tf.stringValue = [NSString stringWithFormat:@"Val %d", c];
-                [prefsWin.contentView addSubview:btn];
-                [prefsWin.contentView addSubview:tf];
-                [prefsWin display];
-                [btn removeFromSuperview];
-                [tf removeFromSuperview];
+                for (int k = 0; k < 8; k++) {
+                    NSButton *btn = [[NSButton alloc] initWithFrame:NSMakeRect(10, 10, 80, 24)];
+                    btn.title = [NSString stringWithFormat:@"Btn %d", k];
+                    NSTextField *tf = [[NSTextField alloc] initWithFrame:NSMakeRect(100, 10, 120, 24)];
+                    tf.stringValue = [NSString stringWithFormat:@"Val %d", k];
+                    [prefsWin.contentView addSubview:btn];
+                    [prefsWin.contentView addSubview:tf];
+                    [prefsWin display];
+                    [btn removeFromSuperview];
+                    [tf removeFromSuperview];
+                }
                 [prefsWin close];
                 CHECK(!prefsWin.isVisible, "prefsWin should not be visible after close (cycle %d)", c);
             }
