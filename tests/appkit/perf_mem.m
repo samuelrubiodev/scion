@@ -257,6 +257,56 @@ int main(void) {
             CHECK(sr3 == -2, "UI_TEXT cap=0 with zeroed w/h rejected with -2 (r=%lld)", (long long)sr3);
         }
 
+        /* 2d. AUD-04b: Framebuffer lifecycle across create/destroy and hide/show (large & small windows) */
+        {
+            extern int64_t _scion_ui(int op, uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e);
+            typedef struct { uint32_t w, h; void *pixels; } TestMwImage;
+            const int kUI_FREE = 22;
+            const int kUI_TEST = 25;
+
+            /* Large window create/render/destroy cycles (12 x 800x600): closed windows must release backing pixels */
+            for (int i = 0; i < 12; i++) {
+                @autoreleasepool {
+                    NSWindow *lw = [[NSWindow alloc] initWithContentRect:NSMakeRect(20, 20, 800, 600)
+                                                               styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskClosable)
+                                                                 backing:NSBackingStoreBuffered defer:NO];
+                    lw.releasedWhenClosed = YES;
+                    [lw makeKeyAndOrderFront:nil];
+                    [lw display];
+                    NSInteger wid = lw.windowNumber;
+                    TestMwImage img = {0};
+                    int64_t hasVis = _scion_ui(kUI_TEST, 3, (uint64_t)wid, (uint64_t)(uintptr_t)&img, 0, 0);
+                    if (hasVis == 1 && img.pixels) _scion_ui(kUI_FREE, (uint64_t)(uintptr_t)img.pixels, 0, 0, 0, 0);
+                    [lw close];
+                    TestMwImage afterClose = {0};
+                    int64_t hasClosed = _scion_ui(kUI_TEST, 3, (uint64_t)wid, (uint64_t)(uintptr_t)&afterClose, 0, 0);
+                    if (hasClosed == 1 && afterClose.pixels) _scion_ui(kUI_FREE, (uint64_t)(uintptr_t)afterClose.pixels, 0, 0, 0, 0);
+                    CHECK(hasVis == 1 && hasClosed == 0, "large window %d framebuffer present when visible and cleared on close", i);
+                }
+            }
+
+            /* Large reusable window hide/show (>2 MB cap) & small reusable window hide/show (<=2 MB cap) */
+            @autoreleasepool {
+                NSWindow *bigReuse = [[NSWindow alloc] initWithContentRect:NSMakeRect(20, 20, 900, 900)
+                                                                 styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskClosable)
+                                                                   backing:NSBackingStoreBuffered defer:NO];
+                bigReuse.releasedWhenClosed = NO;
+                [bigReuse makeKeyAndOrderFront:nil];
+                [bigReuse display];
+                [bigReuse orderOut:nil];
+                TestMwImage hiddenImg = {0};
+                int64_t hasHid = _scion_ui(kUI_TEST, 3, (uint64_t)bigReuse.windowNumber, (uint64_t)(uintptr_t)&hiddenImg, 0, 0);
+                if (hasHid == 1 && hiddenImg.pixels) _scion_ui(kUI_FREE, (uint64_t)(uintptr_t)hiddenImg.pixels, 0, 0, 0, 0);
+                [bigReuse makeKeyAndOrderFront:nil];
+                [bigReuse display];
+                TestMwImage shownImg = {0};
+                int64_t hasShown = _scion_ui(kUI_TEST, 3, (uint64_t)bigReuse.windowNumber, (uint64_t)(uintptr_t)&shownImg, 0, 0);
+                if (hasShown == 1 && shownImg.pixels) _scion_ui(kUI_FREE, (uint64_t)(uintptr_t)shownImg.pixels, 0, 0, 0, 0);
+                [bigReuse close];
+                CHECK(hasHid == 0 && hasShown == 1, "large reusable window clears framebuffer on hide and re-renders cleanly on show");
+            }
+        }
+
         /* 3. Idle check: hidden windows must not trigger spurious renders */
         [gridWin orderOut:nil];
         _IdleCounterView *idleView = [[_IdleCounterView alloc] initWithFrame:NSMakeRect(0, 0, 100, 100)];

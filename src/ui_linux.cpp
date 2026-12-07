@@ -424,7 +424,7 @@ static A ui_thread_op(Req *q) {
         case UI_W_CLOSE: {
             SDL_Window *sw = nullptr;
             { std::lock_guard<std::mutex> l(g_wmu); sw = w->sw; w->sw = nullptr; }
-            { std::lock_guard<std::mutex> l(w->pmu); w->px.clear(); w->px.shrink_to_fit(); w->pw = w->ph = 0; }
+            { std::lock_guard<std::mutex> l(w->pmu); std::vector<uint32_t>().swap(w->px); w->pw = w->ph = 0; }
             if (sw) {
                 SDL_SysWMinfo i; SDL_VERSION(&i.version);
                 if (SDL_GetWindowWMInfo(sw, &i) && i.subsystem == SDL_SYSWM_X11) XSync(i.info.x11.display, False);
@@ -876,12 +876,22 @@ HCABI A hc_ui(A op, A a, A b, A c, A d, A e) {
     case UI_IMAGE_DECODE: return image_decode((const void *)a, b, (MwImage *)c);
     case UI_IMAGE_ENCODE: { float q; memcpy(&q, &c, sizeof q); return image_encode((const MwImage *)a, b, q, (uint64_t *)d); }
     case UI_PRESENT: {
+        static constexpr size_t kHiddenRetainCapPixels = 524288; /* 2 MB bounded hidden retention */
         Win *w = win_by_id((uint32_t)a);
         if (!w) return -1;
         { std::lock_guard<std::mutex> l(w->pmu);
           const MwImage *img = (const MwImage *)b;
-          if (!img) { w->pw = w->ph = 0; w->px.clear(); return 0; }
-          w->px.assign((const uint32_t *)img->pixels, (const uint32_t *)img->pixels + (size_t)img->w * img->h);
+          if (!img || !img->pixels || !img->w || !img->h) {
+              w->pw = w->ph = 0;
+              w->px.clear();
+              if (w->px.capacity() > kHiddenRetainCapPixels) std::vector<uint32_t>().swap(w->px);
+              return 0;
+          }
+          size_t need = (size_t)img->w * (size_t)img->h;
+          if (w->px.capacity() > kHiddenRetainCapPixels && w->px.capacity() > need * 4) {
+              std::vector<uint32_t>().swap(w->px);
+          }
+          w->px.assign((const uint32_t *)img->pixels, (const uint32_t *)img->pixels + need);
           w->pw = (int)img->w; w->ph = (int)img->h; }
         return on_ui(UI_PRESENT, a);
     }
