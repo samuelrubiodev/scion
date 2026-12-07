@@ -484,11 +484,21 @@ int main(void) {
             [rl runMode:customMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.08]];
             CHECK(t1.ticks == 0 && rlWakeups == w0);
 
-            /* 2. Resume fires ticks with valid timestamp/duration/targetTimestamp and real RunLoop wakeups */
+            /* Bounded observable-condition pump: returns as soon as cond() holds (absorbs CI scheduler jitter) */
+            BOOL (^waitFor)(NSString *, double, BOOL (^)(void)) = ^BOOL(NSString *m, double maxSec, BOOL (^cond)(void)) {
+                CFTimeInterval deadline = CACurrentMediaTime() + maxSec;
+                while (!cond() && CACurrentMediaTime() < deadline) {
+                    [rl runMode:m beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.02]];
+                }
+                return cond();
+            };
+
+            /* 2. Resume fires ticks with monotonic timestamp/duration/targetTimestamp and real RunLoop wakeups */
             dl1.paused = NO;
-            [rl runMode:customMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.06]];
-            [rl runMode:customMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.06]];
-            CHECK(t1.ticks >= 2 && rlWakeups >= w0 + 2 && t1.lastTs > 0.0 &&
+            CHECK(waitFor(customMode, 0.35, ^BOOL { return t1.ticks >= 1; }));
+            CFTimeInterval ts1 = t1.lastTs;
+            CHECK(waitFor(customMode, 0.35, ^BOOL { return t1.ticks >= 2; }));
+            CHECK(t1.ticks >= 2 && rlWakeups >= w0 + 2 && ts1 > 0.0 && t1.lastTs >= ts1 &&
                   fabs(t1.lastDur - (1.0 / 60.0)) < 0.002 &&
                   fabs(t1.lastTargetTs - (t1.lastTs + t1.lastDur)) < 1e-9);
 
@@ -506,17 +516,20 @@ int main(void) {
             dl1.preferredFrameRateRange = rng;
             CHECK(fabs(dl1.duration - (1.0 / 25.0)) < 1e-6);
             dl1.paused = NO;
-            [rl runMode:customMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.06]];
+            CHECK(waitFor(customMode, 0.35, ^BOOL { return t1.ticks > ticksAtPause; }));
             CHECK(t1.ticks > ticksAtPause && fabs(t1.lastDur - (1.0 / 25.0)) < 1e-6);
 
-            /* 5. Multi-mode add + single-mode remove preserves the remaining mode (does NOT invalidate) */
+            /* 5. Multi-mode add must NOT duplicate callbacks, and removing one mode preserves the other */
             [dl1 addToRunLoop:rl forMode:modeB];
+            int ticksBeforeMulti = t1.ticks;
+            CHECK(waitFor(customMode, 0.35, ^BOOL { return t1.ticks > ticksBeforeMulti; }));
+            CHECK(t1.ticks == ticksBeforeMulti + 1);
             [dl1 removeFromRunLoop:rl forMode:customMode];
             int ticksBeforeRem = t1.ticks;
             int wRem = rlWakeups;
-            [rl runMode:customMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.06]];
+            [rl runMode:customMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.08]];
             CHECK(t1.ticks == ticksBeforeRem && rlWakeups == wRem);
-            [rl runMode:modeB beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.06]];
+            CHECK(waitFor(modeB, 0.35, ^BOOL { return t1.ticks > ticksBeforeRem; }));
             CHECK(t1.ticks > ticksBeforeRem && rlWakeups > wRem);
 
             /* 6. State changes inside callback: pause inside callback stops further ticks & wakeups */
@@ -525,9 +538,9 @@ int main(void) {
                 cbCount++;
                 dl.paused = YES;
             };
-            [rl runMode:modeB beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.06]];
+            CHECK(waitFor(modeB, 0.35, ^BOOL { return cbCount >= 1; }));
             int wCbPause = rlWakeups;
-            [rl runMode:modeB beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.06]];
+            [rl runMode:modeB beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.08]];
             CHECK(cbCount == 1 && rlWakeups == wCbPause);
             t1.onTick = nil;
             [dl1 invalidate];
@@ -535,14 +548,15 @@ int main(void) {
             /* 7. Invalidate inside callback releases target cleanly and ignores subsequent add/resume */
             __weak _AUD11DLTarget *weakT2 = nil;
             CADisplayLink *dl2 = nil;
+            __block BOOL didInval = NO;
             @autoreleasepool {
                 _AUD11DLTarget *t2 = [[_AUD11DLTarget alloc] init];
                 weakT2 = t2;
                 dl2 = [CADisplayLink displayLinkWithTarget:t2 selector:@selector(step:)];
                 dl2.preferredFramesPerSecond = 60;
-                t2.onTick = ^(CADisplayLink *dl) { [dl invalidate]; };
+                t2.onTick = ^(CADisplayLink *dl) { didInval = YES; [dl invalidate]; };
                 [dl2 addToRunLoop:rl forMode:modeB];
-                [rl runMode:modeB beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.06]];
+                CHECK(waitFor(modeB, 0.35, ^BOOL { return didInval; }));
                 t2 = nil;
             }
             CHECK(weakT2 == nil);
