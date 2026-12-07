@@ -3,6 +3,7 @@
  * stand-ins, and the window compositor: every view of a window is drawn into one bitmap (drawRect:, layer background,
  * corners and border), which the host shows, or which is blended over the window's CAMetalLayer when it has one. */
 #import "internal.h"
+#include <pthread.h>
 #import <QuartzCore/CAMetalLayer.h>
 #include <stdlib.h>
 #include <string.h>
@@ -197,19 +198,40 @@ static MwText text_desc(NSFont *f, const char *utf8, CGFloat scale) {
     t.flags = f.isFixedPitch ? UI_TEXT_MONO : 0;
     return t;
 }
-/* width, ascent, descent in points at the primary screen's scale (cached: layout asks for the same strings often) */
+/* width, ascent, descent in points at the primary screen's scale (thread-safe cache, invalidated on UI_FONT_ADD) */
+static pthread_mutex_t g_text_cache_mu = PTHREAD_MUTEX_INITIALIZER;
+static NSMutableDictionary *g_measure_cache;
+static NSMutableDictionary *g_glyph_cache;
+static uint64_t g_text_cache_gen = 0;
+
+void mw_draw_invalidate_text_caches(void) {
+    pthread_mutex_lock(&g_text_cache_mu);
+    [g_measure_cache removeAllObjects];
+    [g_glyph_cache removeAllObjects];
+    g_text_cache_gen++;
+    pthread_mutex_unlock(&g_text_cache_mu);
+}
+
 static void measure(NSString *s, NSFont *f, CGFloat out[3]) {
-    static NSMutableDictionary *cache;
     f = font_or_default(f);
     NSString *k = [NSString stringWithFormat:@"%@\x1f%g\x1f%u\x1f%@", f.fontName, f.pointSize, css_weight(f), s];
-    NSArray *hit = cache[k];
-    if (hit) { for (int i = 0; i < 3; i++) out[i] = [hit[i] doubleValue]; return; }
+    pthread_mutex_lock(&g_text_cache_mu);
+    uint64_t gen = g_text_cache_gen;
+    NSArray *hit = [g_measure_cache[k] retain];
+    pthread_mutex_unlock(&g_text_cache_mu);
+    if (hit) { for (int i = 0; i < 3; i++) out[i] = [hit[i] doubleValue]; [hit release]; return; }
     CGFloat sc = mw_scale0();
     MwText t = text_desc(f, [s UTF8String], sc);
     if (ui(UI_TEXT, U(&t), 0, 0, 0, 0) != 1) { out[0] = [s length] * f.pointSize * 0.55; out[1] = f.pointSize * 0.95; out[2] = f.pointSize * 0.25; }
     else { out[0] = t.width / sc; out[1] = t.ascent / sc; out[2] = t.descent / sc; }
-    if (!cache || [cache count] > 4000) { [cache release]; cache = [[NSMutableDictionary alloc] init]; }
-    cache[k] = @[@(out[0]), @(out[1]), @(out[2])];
+    NSArray *val = @[@(out[0]), @(out[1]), @(out[2])];
+    pthread_mutex_lock(&g_text_cache_mu);
+    if (g_text_cache_gen == gen) {
+        if (!g_measure_cache) g_measure_cache = [[NSMutableDictionary alloc] init];
+        else if ([g_measure_cache count] > 4000) [g_measure_cache removeAllObjects];
+        g_measure_cache[k] = val;
+    }
+    pthread_mutex_unlock(&g_text_cache_mu);
 }
 static CGFloat width_of(NSString *s, NSFont *f) { CGFloat m[3]; measure(s, f, m); return m[0]; }
 void mw_font_metrics(NSFont *f, CGFloat *ascent, CGFloat *descent) {
@@ -297,10 +319,12 @@ void *_mwCGContextFont(CGContextRef c); void _mwCGContextSetFont(CGContextRef c,
 @interface _MWGlyph : NSObject { @public CGImageRef img; uint32_t w, h, pad; float descent; } @end
 @implementation _MWGlyph - (void)dealloc { CGImageRelease(img); [super dealloc]; } @end
 static _MWGlyph *glyph_mask(NSFont *f, unichar g, CGFloat sc) {
-    static NSMutableDictionary *cache;
     NSString *k = [NSString stringWithFormat:@"%@\x1f%g\x1f%u", f.fontName, f.pointSize * sc, (unsigned)g];
-    _MWGlyph *m = cache[k];
-    if (m) return m;
+    pthread_mutex_lock(&g_text_cache_mu);
+    uint64_t gen = g_text_cache_gen;
+    _MWGlyph *m = [g_glyph_cache[k] retain];
+    pthread_mutex_unlock(&g_text_cache_mu);
+    if (m) return [m autorelease];
     m = [[[_MWGlyph alloc] init] autorelease];
     char u8[8] = {0}; NSString *ch = [NSString stringWithCharacters:&g length:1];
     strncpy(u8, [ch UTF8String] ?: "", 7);
@@ -326,8 +350,13 @@ static _MWGlyph *glyph_mask(NSFont *f, unichar g, CGFloat sc) {
             }
         }
     }
-    if (!cache || [cache count] > 8000) { [cache release]; cache = [[NSMutableDictionary alloc] init]; }
-    cache[k] = m;
+    pthread_mutex_lock(&g_text_cache_mu);
+    if (g_text_cache_gen == gen) {
+        if (!g_glyph_cache) g_glyph_cache = [[NSMutableDictionary alloc] init];
+        else if ([g_glyph_cache count] > 8000) [g_glyph_cache removeAllObjects];
+        g_glyph_cache[k] = m;
+    }
+    pthread_mutex_unlock(&g_text_cache_mu);
     return m;
 }
 static void draw_glyphs(CGContextRef c, NSFont *f, const CGGlyph *gl, const CGPoint *pos, size_t n) {

@@ -65,6 +65,8 @@ void mw_font_metrics(NSFont *f, CGFloat *ascent, CGFloat *descent);
 static inline NSTextAlignment mw_alignment(NSInteger v) { return v == 1 ? NSTextAlignmentRight : v == 2 ? NSTextAlignmentCenter : (NSTextAlignment)v; }
 static inline uint8_t mw_ct_alignment(NSTextAlignment a) { return a == NSTextAlignmentRight ? 1 : a == NSTextAlignmentCenter ? 2 : (uint8_t)a; }
 CGFloat mw_text_width(NSString *s, NSFont *f);            /* one line, points */
+void mw_draw_invalidate_text_caches(void);
+void mw_coretext_invalidate_advances(void);
 /* one line, its baseline's left end at p (user space), upright, in col (NULL: the context's fill color) */
 void mw_draw_text_line(CGContextRef c, NSString *s, NSFont *f, CGColorRef col, CGPoint p);
 /* coretext.m: attributed strings, laid out with their runs and paragraph styles (r: top-left in flipped views) */
