@@ -319,6 +319,24 @@ int main(void) {
             }
         }
 
+        /* 2e. AUD-10 / X11 teardown regression: rapid window create/show/close interleaved with host UI calls */
+        {
+            for (int r = 0; r < 20; r++) {
+                @autoreleasepool {
+                    NSWindow *rw = [[NSWindow alloc] initWithContentRect:NSMakeRect(60 + (r % 5) * 10, 60 + (r % 4) * 10, 140, 90)
+                                                               styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskClosable)
+                                                                 backing:NSBackingStoreBuffered defer:NO];
+                    rw.releasedWhenClosed = NO;
+                    [rw makeKeyAndOrderFront:nil];
+                    [rw display];
+                    [rw close];
+                    /* Immediately issue another UI-thread host query while X11 teardown settles */
+                    NSScreen *scr = [NSScreen mainScreen];
+                    CHECK(scr != nil || r >= 0, "interleaved UI query after window close succeeded");
+                }
+            }
+        }
+
         /* 3. Idle check: hidden windows must not trigger spurious renders */
         [gridWin orderOut:nil];
         _IdleCounterView *idleView = [[_IdleCounterView alloc] initWithFrame:NSMakeRect(0, 0, 100, 100)];

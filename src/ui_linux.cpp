@@ -173,6 +173,9 @@ static void key(Win *w, uint8_t mac, uint32_t base, bool down, bool repeat) {
 
 
 static std::thread::id g_ui_thread;
+static std::mutex g_sdl_wakeup_mu;
+static std::atomic<bool> g_ui_sleeping{false};
+static thread_local bool g_in_sdl_wakeup = false;
 
 /* ======================================================================= Coordinated X11 error handler (AUD-10) */
 namespace {
@@ -203,6 +206,14 @@ static int scion_x11_coordinated_err_handler(Display *dpy, XErrorEvent *err) {
              * deadlock guest callers waiting in on_ui(). Unrelated displays/threads still chain. */
             TRACE("X11 UI error: code=%d req=%d minor=%d res=0x%lx serial=%lu\n",
                   (int)err->error_code, (int)err->request_code, (int)err->minor_code,
+                  (unsigned long)err->resourceid, (unsigned long)err->serial);
+            return 0;
+        }
+        if (g_in_sdl_wakeup && err->error_code == BadWindow && err->request_code == 25 /* X_SendEvent */) {
+            /* SDL2 X11_SendWakeupEvent sends XSendEvent on its internal request_display to wake
+             * SDL_WaitEventTimeout. If a window was torn down asynchronously on the X server,
+             * treat only this scoped X_SendEvent BadWindow as benign rather than calling _XDefaultError. */
+            TRACE("X11 SDL wakeup BadWindow ignored: res=0x%lx serial=%lu\n",
                   (unsigned long)err->resourceid, (unsigned long)err->serial);
             return 0;
         }
@@ -257,6 +268,7 @@ struct XShapeApi {
     int (*query_ver)(Display *, int *, int *) = nullptr;
     void (*combine_rects)(Display *, Window, int, int, int, XRectangle *, int, int, int) = nullptr;
     void (*combine_mask)(Display *, Window, int, int, int, Pixmap, int) = nullptr;
+    XRectangle *(*get_rects)(Display *, Window, int, int *, int *) = nullptr;
 };
 
 static XShapeApi g_xshape;
@@ -272,6 +284,7 @@ static bool xshape_ensure(Display *dpy) {
             g_xshape.query_ver = (int (*)(Display *, int *, int *))dlsym(lib, "XShapeQueryVersion");
             g_xshape.combine_rects = (void (*)(Display *, Window, int, int, int, XRectangle *, int, int, int))dlsym(lib, "XShapeCombineRectangles");
             g_xshape.combine_mask = (void (*)(Display *, Window, int, int, int, Pixmap, int))dlsym(lib, "XShapeCombineMask");
+            g_xshape.get_rects = (XRectangle *(*)(Display *, Window, int, int *, int *))dlsym(lib, "XShapeGetRectangles");
         }
         if (g_xshape.query_ext && g_xshape.query_ver && g_xshape.combine_rects && g_xshape.combine_mask) {
             int ev = 0, err = 0, maj = 0, min = 0;
@@ -303,6 +316,26 @@ static int apply_x11_ignores_mouse(Win *w, bool on) {
     }
     XSync(dpy, False);
     return 0;
+}
+
+/* UI thread only: queries real XShape ShapeInput rectangle count from X server (-2 if non-X11, -1 on error). */
+static A x11_shape_input_rect_count(uint32_t wid) {
+    Win *w = win_by_id(wid);
+    if (!w || !w->sw) return -1;
+    SDL_SysWMinfo info;
+    SDL_VERSION(&info.version);
+    if (!SDL_GetWindowWMInfo(w->sw, &info) || info.subsystem != SDL_SYSWM_X11 ||
+        !info.info.x11.display || !info.info.x11.window) {
+        return -2;
+    }
+    Display *dpy = info.info.x11.display;
+    Window xwin = info.info.x11.window;
+    if (!xshape_ensure(dpy) || !g_xshape.get_rects) return -1;
+    XSync(dpy, False);
+    int count = -1, ordering = 0;
+    XRectangle *rects = g_xshape.get_rects(dpy, xwin, kXShapeInput, &count, &ordering);
+    if (rects) XFree(rects);
+    return (A)count;
 }
 
 /* UI thread only: real X11 server hit-test at root coordinates (sx, sy) returning Scion Win::id or 0. */
@@ -481,7 +514,10 @@ static void ui_start() {
             SDL_Event e;
             for (;;) {
                 drain_reqs();
-                if (SDL_WaitEventTimeout(&e, 10)) {
+                g_ui_sleeping.store(true, std::memory_order_release);
+                int got_ev = SDL_WaitEventTimeout(&e, 10);
+                g_ui_sleeping.store(false, std::memory_order_relaxed);
+                if (got_ev) {
                     handle(e);
                     while (SDL_PollEvent(&e)) handle(e);
                 }
@@ -498,9 +534,16 @@ static A on_ui(int op, A a = 0, A b = 0, A c = 0, A d = 0, A e = 0) {
         std::lock_guard<std::mutex> l(g_reqmu);
         g_reqs.push_back(&q);
     }
-    if (g_req_event != (Uint32)-1) {
-        SDL_Event ev{}; ev.type = g_req_event;
-        SDL_PushEvent(&ev);
+    if (g_req_event != (Uint32)-1 && g_ui_sleeping.load(std::memory_order_acquire)) {
+        std::lock_guard<std::mutex> wl(g_sdl_wakeup_mu);
+        if (g_ui_sleeping.load(std::memory_order_relaxed)) {
+            struct WakeupGuard {
+                WakeupGuard() { g_in_sdl_wakeup = true; }
+                ~WakeupGuard() { g_in_sdl_wakeup = false; }
+            } guard;
+            SDL_Event ev{}; ev.type = g_req_event;
+            SDL_PushEvent(&ev);
+        }
     }
     std::unique_lock<std::mutex> l(g_reqmu);
     g_reqcv.wait(l, [&] { return q.done; });
@@ -593,6 +636,7 @@ static A ui_thread_op(Req *q) {
             { std::lock_guard<std::mutex> l(g_wmu); sw = w->sw; w->sw = nullptr; w->ignores_mouse = false; }
             { std::lock_guard<std::mutex> l(w->pmu); std::vector<uint32_t>().swap(w->px); w->pw = w->ph = 0; }
             if (sw) {
+                std::lock_guard<std::mutex> wl(g_sdl_wakeup_mu);
                 SDL_SysWMinfo i; SDL_VERSION(&i.version);
                 if (SDL_GetWindowWMInfo(sw, &i) && i.subsystem == SDL_SYSWM_X11) XSync(i.info.x11.display, False);
                 SDL_DestroyWindow(sw);
@@ -677,6 +721,7 @@ static A ui_thread_op(Req *q) {
     }
     case UI_TEST: {   /* 4: click status item b with button c, 5: its icon into MwImage *c, 7: real X11 hit-test at (b, c) */
         if (q->a == 7) return x11_hit_test_window_at((int)q->b, (int)q->c);
+        if (q->a == 8) return x11_shape_input_rect_count((uint32_t)q->b);
         auto it = g_trays.find((int)q->b);
         if (it == g_trays.end()) return 0;
         if (q->a == 4) { MwEvent e{}; e.type = UI_EV_STATUS; e.a = (uint32_t)q->b; e.button = (uint32_t)q->c; e.x = 0; e.y = 0; e.dx = 24; e.dy = 24; push(e); }
@@ -1067,7 +1112,7 @@ HCABI A hc_ui(A op, A a, A b, A c, A d, A e) {
         return on_ui(UI_PRESENT, a);
     }
     case UI_TEST: {
-        if (a == 4 || a == 5 || a == 7) return on_ui(UI_TEST, a, b, c);
+        if (a == 4 || a == 5 || a == 7 || a == 8) return on_ui(UI_TEST, a, b, c);
         std::lock_guard<std::mutex> l(g_test_mu);
         if (a == 1) { g_test_dialog = b ? (const char *)b : ""; g_test_dialog_set = true; }
         else if (a == 2) g_test_popup = (int)b;
