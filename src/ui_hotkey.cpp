@@ -244,7 +244,23 @@ static DWORD WINAPI hk_thread_proc(LPVOID) {
 }
 
 static void hk_cleanup() {
-    if (g_hk_hwnd) PostMessageW(g_hk_hwnd, WM_HK_QUIT, 0, 0);
+    HWND hw = nullptr;
+    HANDLE th = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_hk_init_mu);
+        hw = g_hk_hwnd;
+        th = g_hk_thread;
+        g_hk_thread = nullptr;
+    }
+    if (hw) PostMessageW(hw, WM_HK_QUIT, 0, 0);
+    if (th) {
+        WaitForSingleObject(th, 2000);
+        CloseHandle(th);
+    }
+    if (g_hk_ready) {
+        CloseHandle(g_hk_ready);
+        g_hk_ready = nullptr;
+    }
 }
 
 static bool hk_ensure_thread() {
@@ -352,7 +368,11 @@ static void win_fill_keystate(BYTE ks[256], uint32_t carbon_mods) {
     }
 }
 
+static std::mutex g_win_kbd_mu;
+
 static A handle_keyboard_op(A op, A ptr) {
+    /* Serialize Win32/Wine keyboard layout & ToUnicodeEx queries across guest threads. */
+    std::lock_guard<std::mutex> klk(g_win_kbd_mu);
     if (op == 0 || op == 2) {
         MwKeyLayoutInfo *out = reinterpret_cast<MwKeyLayoutInfo *>(ptr);
         if (!out) return -1;
@@ -479,8 +499,7 @@ static A handle_keyboard_op(A op, A ptr) {
 
         /* Stateful dead-key composition (!no_dead && req->dead_state != 0):
          * Serialize the 2-step replay + compose sequence and always leave kernel dead-key state clear. */
-        static std::mutex g_dead_mu;
-        std::lock_guard<std::mutex> dlk(g_dead_mu);
+        /* Already serialized by g_win_kbd_mu above. */
         uint32_t d_vk = req->dead_state & 0xFFFFu;
         uint32_t d_sc = (req->dead_state >> 16) & 0xFFu;
         uint32_t d_mods = (req->dead_state >> 24) & 0xFFu;
@@ -786,6 +805,7 @@ static std::mutex g_x11_hk_init_mu;
 static Display *g_x11_hk_dpy = nullptr;
 static int g_x11_wake_pipe[2] = {-1, -1};
 static std::atomic<bool> g_x11_hk_running{false};
+static std::thread g_x11_hk_thread;
 
 
 static uint32_t ui_mods_to_x11(uint32_t m) {
@@ -841,6 +861,10 @@ static void x11_hk_thread_fn() {
 static void x11_hk_cleanup() {
     g_x11_hk_running.store(false);
     if (g_x11_wake_pipe[1] >= 0) { char c = 1; (void)write(g_x11_wake_pipe[1], &c, 1); }
+    if (g_x11_hk_thread.joinable()) g_x11_hk_thread.join();
+    if (g_x11_wake_pipe[0] >= 0) { close(g_x11_wake_pipe[0]); g_x11_wake_pipe[0] = -1; }
+    if (g_x11_wake_pipe[1] >= 0) { close(g_x11_wake_pipe[1]); g_x11_wake_pipe[1] = -1; }
+    if (g_x11_hk_dpy) { XCloseDisplay(g_x11_hk_dpy); g_x11_hk_dpy = nullptr; }
 }
 
 static bool x11_hk_ensure_thread() {
@@ -852,7 +876,7 @@ static bool x11_hk_ensure_thread() {
     if (!g_x11_hk_dpy) return false;
     if (pipe(g_x11_wake_pipe) != 0) { XCloseDisplay(g_x11_hk_dpy); g_x11_hk_dpy = nullptr; return false; }
     g_x11_hk_running.store(true);
-    std::thread(x11_hk_thread_fn).detach();
+    g_x11_hk_thread = std::thread(x11_hk_thread_fn);
     atexit(x11_hk_cleanup);
     return true;
 }
