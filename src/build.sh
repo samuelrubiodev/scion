@@ -38,6 +38,7 @@ APPKIT="app window menu widgets cg cgdraw draw coretext layout nib document scro
 # ---- 1. objects
 for a in x86_64 arm64; do
   G="-target $a-apple-macos11 -O2 -fno-stack-protector"
+  [ "$a" = arm64 ] && G="$G -march=armv8-a -mno-lse -mno-rcpc"
   for f in libsystem dispatch libc; do job clang $G -ffreestanding -std=c11 $W -Wno-deprecated-non-prototype -c $f.c -o $T/${f}_$a.o; done
   job clang $G -isysroot ../sdk/darwin -std=c11 $W -c libc_ext.c -o $T/libc_ext_$a.o
   job clang $G -isysroot ../sdk/darwin -std=c11 $W -Wno-deprecated-declarations -c stubs.c -o $T/stubs_$a.o
@@ -51,10 +52,8 @@ for a in x86_64 arm64; do
   done
   for f in Metal MetalFX; do job clang $G $KIT $OBJC -c metal/$f.m -o $T/mtl_${f}_$a.o; done
   for f in $APPKIT; do
-    extra=
-    [ "$f" = draw ] && extra="-Dmw_draw_text_line=mw_draw_text_line_uncached"
     job clang $G $KIT -Wno-atomic-property-with-user-defined-accessor -Wno-objc-missing-super-calls -Wno-deprecated-declarations \
-      $OBJC $extra -c appkit/$f.m -o $T/ak_${f}_$a.o
+      $OBJC -c appkit/$f.m -o $T/ak_${f}_$a.o
   done
   job clang $G $KIT -Wno-atomic-property-with-user-defined-accessor $OBJC -c gamecontroller/gc.m -o $T/gc_$a.o
   job clang $G -isysroot ../sdk/darwin -isystem ../sdk/include -fblocks $W -Wno-four-char-constants -c audio/audiotoolbox.c -o $T/at_$a.o
