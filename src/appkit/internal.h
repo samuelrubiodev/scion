@@ -55,9 +55,22 @@ void mw_ui_prof_inval(int kind); /* 0=display 1=layer 2=layout 3=suppressed 4=up
 void mw_ui_prof_event(int kind); /* 0=move 1=coalesced 2=enter 3=exit 4=click */
 /* opt-in UI lifecycle/layout diagnostics (SCION_UI_DIAG=1; zero overhead when off) */
 int mw_ui_diag_enabled(void);
+int mw_kb_diag_enabled(void);
+void mw_kb_diag_log_event(NSWindow *w, NSEvent *e);
+void mw_ctrl_prof_tick(int kind); /* 0=dh_raster 1=dh_hit 2=seg_bind_push */
+void mw_slider_bind_cell(NSSlider *s, NSSliderCell *cell);
 /* opt-in memory & CPU profiler (SCION_MEM_PROF=1; zero overhead when off) */
 int mw_mem_prof_enabled(void);
 void mw_perf_note_visibility(NSWindow *w, BOOL wasVisible, BOOL nowVisible);
+void mw_perf_note_tracking_update(void);
+void mw_perf_note_layout_skip(void);
+double mw_perf_layout_begin(void);
+void mw_perf_layout_end(double t0);
+void mw_perf_note_needs_render(NSWindow *w);
+double mw_perf_event_begin(void);
+void mw_perf_event_end(NSWindow *w, double t0);
+double mw_perf_render_begin(void);
+void mw_perf_render_end(NSWindow *w, double t0);
 NSSize mw_text_size(NSString *s, NSFont *f);             /* points; one line per '\n' */
 NSSize mw_text_size_wrapped(NSString *s, NSFont *f, CGFloat maxWidth);
 void mw_font_metrics(NSFont *f, CGFloat *ascent, CGFloat *descent);
@@ -89,8 +102,8 @@ void mw_fill_round(NSRect r, CGFloat radius, NSColor *c);
 void mw_stroke_round(NSRect r, CGFloat radius, CGFloat width, NSColor *c);
 void mw_solve_layout(NSView *root);                      /* layout.m: Auto Layout for the subtree */
 NSSize mw_fitting_size(NSView *root);                    /* layout.m: non-mutating Auto Layout fitting size */
-NSViewController *mw_view_controller_for_view(NSView *v); /* perf_compat.m: owning NSViewController of v (if any) */
-void mw_binding_push(id control, NSString *binding, id value); /* prefs_compat.m: push control edits to bound model */
+NSViewController *mw_view_controller_for_view(NSView *v); /* perf.m: owning NSViewController of v (if any) */
+void mw_binding_push(id control, NSString *binding, id value); /* misc.m: push control edits to bound model */
 void mw_cache_display(NSView *v, NSRect r, NSBitmapImageRep *rep);
 NSMenuItem *mw_popup_choose(NSMenu *m, NSWindow *w, NSPoint p); /* menu.m: the chosen item (its action not performed) */
 
@@ -116,6 +129,24 @@ typedef NS_ENUM(NSUInteger, NSTickMarkPosition) {
 @interface NSImage (MWInternal)
 - (NSString *)_mwSymbol;
 @end
+/* tooltip.m explicit lifecycle hooks (zero swizzles) */
+void mw_tooltip_note_set_tooltip(NSView *v, BOOL had, BOOL has);
+void mw_tooltip_view_invalidated(NSView *v);
+void mw_tooltip_view_dealloc(NSView *v);
+void mw_tooltip_window_pre_event(NSWindow *w, NSEvent *e);
+void mw_tooltip_window_post_event(NSWindow *w, NSEvent *e);
+void mw_tooltip_window_hidden(NSWindow *w);
+
+/* toolbar.m explicit host helpers */
+CGFloat mw_toolbar_height_for_window(NSWindow *w);
+NSView *mw_window_host_view(NSWindow *w, BOOL create);
+void mw_window_sync_toolbar_host(NSWindow *w);
+BOOL mw_window_handle_toolbar_event(NSWindow *w, NSEvent *e);
+
+@interface NSEvent (MWToolbarAdjust)
+- (void)_mwAdjustForToolbarHeight:(CGFloat)tbh;
+@end
+
 @interface NSWindow (MWInternal)
 - (uint32_t)_mwId;
 - (uint64_t)_mwHwnd;
@@ -124,9 +155,14 @@ typedef NS_ENUM(NSUInteger, NSTickMarkPosition) {
 - (void)_mwSetNeedsRender;
 - (BOOL)_mwIsRendering;
 - (CGFloat)_mwToolbarHeight;
+- (void)_mwSyncToolbarHost;
 - (CADisplayLink *)displayLinkWithTarget:(id)target selector:(SEL)selector;
 @end
 @interface NSLayoutConstraint (MWInternal) - (void)_mwSetActiveFlag:(BOOL)a; @end
+@interface NSSegmentedControl (MWInternal)
+- (NSString *)toolTipForSegment:(NSInteger)s;
+- (NSMenu *)menuForSegment:(NSInteger)s;
+@end
 @interface NSTextField (MWInternal)
 - (void)_mwSetWraps:(BOOL)w;
 - (NSTextFieldBezelStyle)bezelStyle;
