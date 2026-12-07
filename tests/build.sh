@@ -54,13 +54,13 @@ prog cxx cpp/cxx.cpp "$CXX" "$L/libc++.1.dylib"
 prog threads cpp/threads.cpp "$CXX" "$L/libc++.1.dylib"
 # Objective-C: the runtime without Foundation, Foundation, exceptions, regex, AppKit pieces
 prog runtime objc/runtime.m "$OBJC -fobjc-arc" "$L/libobjc.A.dylib"
-for t in foundation foundation2 exceptions regex invocations urlsession task; do prog $t objc/$t.m "$OBJC -fobjc-arc" "$L/Foundation.dylib $L/libobjc.A.dylib"; done
+for t in foundation foundation2 exceptions regex invocations urlsession task mem_lifecycle; do prog $t objc/$t.m "$OBJC -fobjc-arc" "$L/Foundation.dylib $L/libobjc.A.dylib"; done
 for t in autolayout asset_catalog; do prog ${t}2 objc/$t.m "$OBJC -fobjc-arc" "$FW"; done
 prog quartzcore objc/quartzcore.m "$OBJC -fobjc-arc" "$FW"
 prog events_locale objc/events_locale.m "$OBJC -fobjc-arc" "$FW"
 for t in status_item table_views; do prog $t objc/$t.m "$OBJC -fno-objc-arc" "$FW"; done
 # AppKit, GameController (ARC, like real apps)
-for t in appkit dialogs drawing controls perf_lifecycle shortcuts tooltips tis_keyboard autolayout coretext; do prog $t appkit/$t.m "$OBJC -fobjc-arc" "$FW"; done
+for t in appkit dialogs drawing controls perf_lifecycle shortcuts tooltips tis_keyboard perf_mem autolayout coretext; do prog $t appkit/$t.m "$OBJC -fobjc-arc" "$FW"; done
 # a font file for the CoreText test to register (any TrueType/OpenType font fontconfig knows; skipped without one)
 f=$(fc-match -f '%{file}' 'DejaVu Sans:bold' 2>/dev/null) && case $f in *.ttf|*.otf) cp "$f" $O/font.ttf;; esac
 for t in gamepad keyboard; do prog $t gamepad/$t.m "$OBJC -fobjc-arc" "$FW"; done
