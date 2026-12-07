@@ -38,7 +38,7 @@ APPKIT="app window menu widgets cg cgdraw draw coretext layout nib document scro
 # ---- 1. objects
 for a in x86_64 arm64; do
   G="-target $a-apple-macos11 -O2 -fno-stack-protector"
-  [ "$a" = arm64 ] && G="$G -march=armv8-a -mno-lse -mno-rcpc"
+  [ "$a" = arm64 ] && G="$G -march=armv8-a+nolse+norcpc"
   for f in libsystem dispatch libc; do job clang $G -ffreestanding -std=c11 $W -Wno-deprecated-non-prototype -c $f.c -o $T/${f}_$a.o; done
   job clang $G -isysroot ../sdk/darwin -std=c11 $W -c libc_ext.c -o $T/libc_ext_$a.o
   job clang $G -isysroot ../sdk/darwin -std=c11 $W -Wno-deprecated-declarations -c stubs.c -o $T/stubs_$a.o

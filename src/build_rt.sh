@@ -13,7 +13,7 @@ cc1() { # arch src obj flags...
   [ -f "$o" ] && [ "$o" -nt "$s" ] && return 0
   case $s in *.cpp) C=clang++;; *) C=clang;; esac
   AFLAGS=
-  case "$a:$s" in arm64:*.S) ;; arm64:*) AFLAGS="-march=armv8-a -mno-lse -mno-rcpc";; esac
+  case "$a:$s" in arm64:*.S) ;; arm64:*) AFLAGS="-march=armv8-a+nolse+norcpc";; esac
   $C -target $a-apple-macos11 $AFLAGS -isysroot $SDK -O2 -fno-stack-protector -funwind-tables -DNDEBUG "$@" -c $s -o $o
 }
 for a in x86_64 arm64; do
