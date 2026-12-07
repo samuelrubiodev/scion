@@ -84,36 +84,62 @@ static NSParagraphStyle *para_at(NSAttributedString *s, NSUInteger i) {
 }
 static CGFloat tab_interval(NSParagraphStyle *p) { return p.defaultTabInterval > 0 ? p.defaultTabInterval : 28; }
 
-/* the advance of each character: one host measurement per character and font, kept in a table per font (BMP), plus
- * kerning */
-static float *advance_table(NSFont *f) {
-    static NSMutableDictionary *tables;
-    static NSLock *lock;
-    if (!lock) lock = [[NSLock alloc] init];
-    NSString *k = [NSString stringWithFormat:@"%@\x1f%g\x1f%g", f.fontName, f.pointSize, f.weight];
-    [lock lock];
-    if (!tables) tables = [[NSMutableDictionary alloc] init];
-    NSMutableData *d = tables[k];
-    if (!d) {
-        d = [NSMutableData dataWithLength:65536 * sizeof(float)];
-        float *t = [d mutableBytes];
-        for (int i = 0; i < 65536; i++) t[i] = -1;
-        if ([tables count] > 64) [tables removeAllObjects];
-        tables[k] = d;
-    }
-    [lock unlock];
-    return [d mutableBytes];
+/* the advance of each character: one host measurement per character and font, kept in lazy 1 KB sparse pages
+ * (256 pages of 256 floats across BMP) per font, plus kerning */
+@interface _MWAdvanceTable : NSObject {
+    @public
+    float *pages[256];
 }
-static CGFloat char_advance(NSString *s, NSUInteger i, NSFont *f, CGFloat kern, CGFloat pen, NSParagraphStyle *p, float *table) {
+@end
+@implementation _MWAdvanceTable
+- (void)dealloc {
+    for (int i = 0; i < 256; i++) free(pages[i]);
+    [super dealloc];
+}
+@end
+
+static NSLock *g_adv_lock;
+static _MWAdvanceTable *advance_table(NSFont *f) {
+    static NSMutableDictionary *tables;
+    if (!g_adv_lock) g_adv_lock = [[NSLock alloc] init];
+    NSString *k = [NSString stringWithFormat:@"%@\x1f%g\x1f%g", f.fontName, f.pointSize, f.weight];
+    [g_adv_lock lock];
+    if (!tables) tables = [[NSMutableDictionary alloc] init];
+    _MWAdvanceTable *t = tables[k];
+    if (!t) {
+        t = [[[_MWAdvanceTable alloc] init] autorelease];
+        if ([tables count] > 64) [tables removeAllObjects];
+        tables[k] = t;
+    }
+    [t retain];
+    [g_adv_lock unlock];
+    return [t autorelease];
+}
+static CGFloat char_advance(NSString *s, NSUInteger i, NSFont *f, CGFloat kern, CGFloat pen, NSParagraphStyle *p, _MWAdvanceTable *table) {
     unichar c = [s characterAtIndex:i];
     if (is_newline(c)) return 0;
     if (c == '\t') { CGFloat t = tab_interval(p); return (floor(pen / t) + 1) * t - pen; }
     if (CFStringIsSurrogateLowCharacter(c) && i > 0 && CFStringIsSurrogateHighCharacter([s characterAtIndex:i - 1])) return 0;
     if (CFStringIsSurrogateHighCharacter(c) && i + 1 < [s length]) return mw_text_width([s substringWithRange:NSMakeRange(i, 2)], f) + kern;
-    if (table && table[c] >= 0) return table[c] + kern;
-    CGFloat w = mw_text_width([NSString stringWithCharacters:&c length:1], f);
-    if (table) table[c] = (float)w;
-    return w + kern;
+    if (table) {
+        uint8_t hi = (uint8_t)(c >> 8), lo = (uint8_t)(c & 0xFF);
+        float *pg = __atomic_load_n(&table->pages[hi], __ATOMIC_ACQUIRE);
+        if (pg && pg[lo] >= 0) return pg[lo] + kern;
+        CGFloat w = mw_text_width([NSString stringWithCharacters:&c length:1], f);
+        [g_adv_lock lock];
+        pg = table->pages[hi];
+        if (!pg) {
+            pg = malloc(256 * sizeof(float));
+            if (pg) {
+                for (int j = 0; j < 256; j++) pg[j] = -1.0f;
+                __atomic_store_n(&table->pages[hi], pg, __ATOMIC_RELEASE);
+            }
+        }
+        if (pg) pg[lo] = (float)w;
+        [g_adv_lock unlock];
+        return w + kern;
+    }
+    return mw_text_width([NSString stringWithCharacters:&c length:1], f) + kern;
 }
 
 /* a run of characters [r] with attributes a, starting at pen x within its line */
@@ -128,7 +154,7 @@ static _MWCTRun *make_run(NSAttributedString *as, NSRange r, NSDictionary *a, CG
     NSParagraphStyle *p = para_at(as, r.location);
     NSMutableString *text = [NSMutableString string];
     BOOL tabs = NO;
-    float *table = advance_table(run->font);
+    _MWAdvanceTable *table = advance_table(run->font);
     for (NSUInteger k = 0; k < r.length; k++) {
         NSUInteger i = r.location + k;
         unichar c = [s characterAtIndex:i];
@@ -194,7 +220,7 @@ static CFIndex suggest_break(NSAttributedString *as, CFIndex start, double width
     NSString *s = as.string;
     CFIndex n = (CFIndex)[s length], last = -1;
     CGFloat pen = 0;
-    NSRange ar = NSMakeRange(0, 0); NSDictionary *a = nil; NSFont *f = nil; CGFloat kern = 0; float *table = NULL;
+    NSRange ar = NSMakeRange(0, 0); NSDictionary *a = nil; NSFont *f = nil; CGFloat kern = 0; _MWAdvanceTable *table = nil;
     NSParagraphStyle *p = para_at(as, (NSUInteger)start);
     for (CFIndex i = start; i < n; i++) {
         unichar c = [s characterAtIndex:(NSUInteger)i];
