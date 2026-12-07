@@ -610,7 +610,7 @@ int main(void) {
             pvc.view = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 140, 90)];
             pop.contentViewController = pvc;
             pop.contentSize = NSMakeSize(140, 90);
-            [pop showRelativeToRect:NSMakeRect(10, 10, 20, 20) ofView:win.contentView preferredEdge:NSRectEdgeMinY];
+            [pop showRelativeToRect:NSMakeRect(10, 10, 20, 20) ofView:win.contentView preferredEdge:NSMinYEdge];
             CHECK(pop.isShown && pdel.willShows == 1 && pdel.didShows == 1,
                   "NSPopover shows and notifies delegate (shown=%d will=%ld did=%ld)",
                   pop.isShown, (long)pdel.willShows, (long)pdel.didShows);
