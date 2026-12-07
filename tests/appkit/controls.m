@@ -614,9 +614,15 @@ int main(void) {
             CHECK(pop.isShown && pdel.willShows == 1 && pdel.didShows == 1,
                   "NSPopover shows and notifies delegate (shown=%d will=%ld did=%ld)",
                   pop.isShown, (long)pdel.willShows, (long)pdel.didShows);
+            CHECK((pvc.view.window.styleMask & NSWindowStyleMaskFullSizeContentView) == 0,
+                  "NSPopover panel omits NSWindowStyleMaskFullSizeContentView when hasFullSizeContent=NO");
             pop.hasFullSizeContent = YES;
-            CHECK(pop.isShown && pop.hasFullSizeContent == YES,
-                  "toggling hasFullSizeContent while shown keeps popover valid");
+            CHECK(pop.isShown && pop.hasFullSizeContent == YES &&
+                  (pvc.view.window.styleMask & NSWindowStyleMaskFullSizeContentView) != 0,
+                  "toggling hasFullSizeContent=YES applies NSWindowStyleMaskFullSizeContentView on backing panel");
+            pop.hasFullSizeContent = NO;
+            CHECK((pvc.view.window.styleMask & NSWindowStyleMaskFullSizeContentView) == 0,
+                  "toggling hasFullSizeContent=NO clears NSWindowStyleMaskFullSizeContentView on backing panel");
             [pop close];
             CHECK(!pop.isShown && pdel.willCloses == 1 && pdel.didCloses == 1,
                   "NSPopover closes and notifies delegate (shown=%d will=%ld did=%ld)",

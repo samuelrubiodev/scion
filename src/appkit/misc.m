@@ -120,16 +120,25 @@ void NSSetFocusRingStyle(NSFocusRingPlacement p) { }
 /* ======================================================================= NSPopover: its content in a small borderless window */
 NSNotificationName const NSPopoverWillShowNotification = @"NSPopoverWillShowNotification", NSPopoverDidShowNotification = @"NSPopoverDidShowNotification",
     NSPopoverWillCloseNotification = @"NSPopoverWillCloseNotification", NSPopoverDidCloseNotification = @"NSPopoverDidCloseNotification";
-/* ponytail: NSPopover is hosted in a standalone NSPanel without a separate arrow chevron chrome region, so the content
- * view already spans the full popover window area. hasFullSizeContent (macOS 14.0+) stores the property, supports KVC,
- * and triggers layout/size refresh while visible; when arrow chrome is added in the future, it will control whether the
- * content extends into the arrow region. */
+/* ponytail: NSPopover is hosted in a standalone NSPanel without a separate arrow chevron chrome region yet.
+ * hasFullSizeContent (macOS 14.0+) toggles NSWindowStyleMaskFullSizeContentView on the backing panel (both on show
+ * and dynamically while visible) and refreshes content layout/size; when popover arrow chrome is added in the future,
+ * this flag will also control whether content extends into the arrow region. */
 @implementation NSPopover { NSWindow *_win; }
 - (void)dealloc { if (_contentViewController) objc_setAssociatedObject(_contentViewController, "mw_popover", nil, OBJC_ASSOCIATION_ASSIGN); [_contentViewController release]; [_win close]; [_win release]; [super dealloc]; }
 - (BOOL)isShown { return _win.isVisible; }
+- (void)_mwApplyFullSizeContentStyle {
+    if (!_win) return;
+    NSWindowStyleMask m = _win.styleMask;
+    NSWindowStyleMask next = _hasFullSizeContent
+        ? (m | NSWindowStyleMaskFullSizeContentView)
+        : (m & ~NSWindowStyleMaskFullSizeContentView);
+    if (next != m) _win.styleMask = next;
+}
 - (void)setHasFullSizeContent:(BOOL)f {
     if (_hasFullSizeContent == f) return;
     _hasFullSizeContent = f;
+    [self _mwApplyFullSizeContentStyle];
     if (_win.isVisible) {
         [self _mwContentSizeChanged];
         [_win.contentView setNeedsLayout:YES];
@@ -158,7 +167,13 @@ NSNotificationName const NSPopoverWillShowNotification = @"NSPopoverWillShowNoti
     NSSize sz = [self contentSize];
     NSRect inWin = [v convertRect:r toView:nil], onScreen = [v.window convertRectToScreen:inWin];
     NSRect f = NSMakeRect(NSMidX(onScreen) - sz.width / 2, NSMinY(onScreen) - sz.height - 4, sz.width, sz.height);
-    if (!_win) { _win = [[NSPanel alloc] initWithContentRect:f styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable backing:NSBackingStoreBuffered defer:NO]; _win.releasedWhenClosed = NO; }
+    if (!_win) {
+        NSWindowStyleMask sm = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | (_hasFullSizeContent ? NSWindowStyleMaskFullSizeContentView : 0);
+        _win = [[NSPanel alloc] initWithContentRect:f styleMask:sm backing:NSBackingStoreBuffered defer:NO];
+        _win.releasedWhenClosed = NO;
+    } else {
+        [self _mwApplyFullSizeContentStyle];
+    }
     _win.contentViewController = _contentViewController;   /* (this sizes the window to the view: the frame comes after) */
     [_win setFrame:[_win frameRectForContentRect:f] display:NO];
     [_win makeKeyAndOrderFront:nil];
