@@ -177,7 +177,7 @@ const CFStringRef kUTTagClassFilenameExtension = CFSTR("public.filename-extensio
 const CFStringRef kUTTypeItem = CFSTR("public.item"), kUTTypeData = CFSTR("public.data"), kUTTypeContent = CFSTR("public.content"),
     kUTTypeText = CFSTR("public.text"), kUTTypePlainText = CFSTR("public.plain-text"), kUTTypeUTF8PlainText = CFSTR("public.utf8-plain-text"),
     kUTTypeURL = CFSTR("public.url"), kUTTypeFileURL = CFSTR("public.file-url"), kUTTypeImage = CFSTR("public.image"),
-    kUTTypePNG = CFSTR("public.png"), kUTTypeJPEG = CFSTR("public.jpeg"), kUTTypeTIFF = CFSTR("public.tiff"), kUTTypePDF = CFSTR("com.adobe.pdf"),
+    kUTTypePNG = CFSTR("public.png"), kUTTypeJPEG = CFSTR("public.jpeg"), kUTTypeTIFF = CFSTR("public.tiff"), kUTTypeGIF = CFSTR("com.compuserve.gif"), kUTTypeBMP = CFSTR("com.microsoft.bmp"), kUTTypePDF = CFSTR("com.adobe.pdf"),
     kUTTypeFolder = CFSTR("public.folder"), kUTTypeDirectory = CFSTR("public.directory"), kUTTypeVolume = CFSTR("public.volume"),
     kUTTypePackage = CFSTR("com.apple.package"), kUTTypeBundle = CFSTR("com.apple.bundle"), kUTTypeApplication = CFSTR("com.apple.application"),
     kUTTypeApplicationBundle = CFSTR("com.apple.application-bundle"), kUTTypeExecutable = CFSTR("public.executable"),
@@ -192,7 +192,7 @@ Boolean UTTypeConformsTo(CFStringRef a, CFStringRef b) {
     static NSDictionary *parent;
     if (!parent) parent = [@{@"public.plain-text": @"public.text", @"public.utf8-plain-text": @"public.plain-text", @"public.text": @"public.data",
         @"public.source-code": @"public.plain-text", @"public.json": @"public.text", @"public.xml": @"public.text", @"public.png": @"public.image",
-        @"public.jpeg": @"public.image", @"public.tiff": @"public.image", @"public.image": @"public.data", @"com.adobe.pdf": @"public.data",
+        @"public.jpeg": @"public.image", @"public.tiff": @"public.image", @"com.compuserve.gif": @"public.image", @"com.microsoft.bmp": @"public.image", @"public.image": @"public.data", @"com.adobe.pdf": @"public.data",
         @"public.folder": @"public.directory", @"com.apple.package": @"public.directory", @"com.apple.bundle": @"public.directory",
         @"com.apple.application-bundle": @"com.apple.application", @"com.apple.application": @"com.apple.bundle", @"public.archive": @"public.data",
         @"public.disk-image": @"public.archive", @"public.executable": @"public.data", @"public.file-url": @"public.url", @"public.url": @"public.data"} retain];
@@ -202,7 +202,7 @@ Boolean UTTypeConformsTo(CFStringRef a, CFStringRef b) {
 CFStringRef UTTypeCreatePreferredIdentifierForTag(CFStringRef tagClass, CFStringRef tag, CFStringRef conforming) {
     static NSDictionary *ext;
     if (!ext) ext = [@{@"txt": @"public.plain-text", @"text": @"public.plain-text", @"png": @"public.png", @"jpg": @"public.jpeg", @"jpeg": @"public.jpeg",
-        @"tif": @"public.tiff", @"tiff": @"public.tiff", @"pdf": @"com.adobe.pdf", @"json": @"public.json", @"xml": @"public.xml", @"app": @"com.apple.application-bundle"} retain];
+        @"tif": @"public.tiff", @"tiff": @"public.tiff", @"gif": @"com.compuserve.gif", @"bmp": @"com.microsoft.bmp", @"pdf": @"com.adobe.pdf", @"json": @"public.json", @"xml": @"public.xml", @"app": @"com.apple.application-bundle"} retain];
     NSString *u = ext[[(NSString *)tag lowercaseString]];
     return (CFStringRef)[(u ?: [@"dyn.ah62d4rv4ge8" stringByAppendingString:(NSString *)tag]) copy];
 }

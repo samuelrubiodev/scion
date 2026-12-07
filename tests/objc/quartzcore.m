@@ -3,6 +3,7 @@
  * and NSColor systemFill colors. Prints "QUARTZCORE OK". */
 #import <AppKit/AppKit.h>
 #import <QuartzCore/QuartzCore.h>
+#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #include <math.h>
 #include <stdio.h>
 
@@ -353,6 +354,34 @@ int main(void) {
         [dl addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
         [[NSRunLoop mainRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.15]];
         CHECK(dlc.ticks == 2);
+
+        /* AUD-03: Canonical Uniform Type Identifiers (UTTypeGIF, UTTypeBMP, conformance & extensions) */
+        CHECK([UTTypePNG.identifier isEqualToString:@"public.png"]);
+        CHECK([UTTypeJPEG.identifier isEqualToString:@"public.jpeg"]);
+        CHECK([UTTypeTIFF.identifier isEqualToString:@"public.tiff"]);
+        CHECK([UTTypeGIF.identifier isEqualToString:@"com.compuserve.gif"]);
+        CHECK([UTTypeBMP.identifier isEqualToString:@"com.microsoft.bmp"]);
+        CHECK([UTTypeImage.identifier isEqualToString:@"public.image"]);
+        CHECK([UTTypeData.identifier isEqualToString:@"public.data"]);
+        CHECK([UTTypeGIF.preferredFilenameExtension isEqualToString:@"gif"]);
+        CHECK([UTTypeBMP.preferredFilenameExtension isEqualToString:@"bmp"]);
+        CHECK([UTTypeGIF isEqual:[UTType typeWithFilenameExtension:@"gif"]]);
+        CHECK([UTTypeBMP isEqual:[UTType typeWithFilenameExtension:@"bmp"]]);
+        CHECK(![UTTypeGIF isEqual:[UTType typeWithIdentifier:@"public.gif"]]);
+        CHECK(![UTTypeBMP isEqual:[UTType typeWithIdentifier:@"public.bmp"]]);
+        CHECK([UTTypeGIF conformsToType:UTTypeImage] && [UTTypeGIF conformsToType:UTTypeData]);
+        CHECK([UTTypeBMP conformsToType:UTTypeImage] && [UTTypeBMP conformsToType:UTTypeData]);
+        CHECK(![UTTypeGIF conformsToType:UTTypePNG]);
+        {
+            extern Boolean UTTypeConformsTo(CFStringRef, CFStringRef);
+            extern CFStringRef UTTypeCreatePreferredIdentifierForTag(CFStringRef, CFStringRef, CFStringRef);
+            CHECK(UTTypeConformsTo((CFStringRef)@"com.compuserve.gif", (CFStringRef)@"public.image"));
+            CHECK(UTTypeConformsTo((CFStringRef)@"com.microsoft.bmp", (CFStringRef)@"public.image"));
+            CFStringRef gifTag = UTTypeCreatePreferredIdentifierForTag(CFSTR("public.filename-extension"), CFSTR("gif"), NULL);
+            CFStringRef bmpTag = UTTypeCreatePreferredIdentifierForTag(CFSTR("public.filename-extension"), CFSTR("bmp"), NULL);
+            CHECK([(NSString *)CFBridgingRelease(gifTag) isEqualToString:@"com.compuserve.gif"]);
+            CHECK([(NSString *)CFBridgingRelease(bmpTag) isEqualToString:@"com.microsoft.bmp"]);
+        }
 
         printf(fails ? "QUARTZCORE FAIL (%d)\n" : "QUARTZCORE OK\n", fails);
     }

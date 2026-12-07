@@ -1102,8 +1102,8 @@ static NSDictionary *mw_ut_ext(void) {
 @implementation UTType { NSString *_id; }
 + (void)load {
     UTTypePNG = [[UTType typeWithIdentifier:@"public.png"] retain]; UTTypeJPEG = [[UTType typeWithIdentifier:@"public.jpeg"] retain];
-    UTTypeTIFF = [[UTType typeWithIdentifier:@"public.tiff"] retain]; UTTypeGIF = [[UTType typeWithIdentifier:@"public.gif"] retain];
-    UTTypeBMP = [[UTType typeWithIdentifier:@"public.bmp"] retain]; UTTypeImage = [[UTType typeWithIdentifier:@"public.image"] retain];
+    UTTypeTIFF = [[UTType typeWithIdentifier:@"public.tiff"] retain]; UTTypeGIF = [[UTType typeWithIdentifier:@"com.compuserve.gif"] retain];
+    UTTypeBMP = [[UTType typeWithIdentifier:@"com.microsoft.bmp"] retain]; UTTypeImage = [[UTType typeWithIdentifier:@"public.image"] retain];
     UTTypeData = [[UTType typeWithIdentifier:@"public.data"] retain];
 }
 + (instancetype)typeWithIdentifier:(NSString *)i { UTType *t = [[self new] autorelease]; t->_id = [i copy]; return t; }
@@ -1116,6 +1116,7 @@ static NSDictionary *mw_ut_ext(void) {
 - (id)copyWithZone:(NSZone *)z { return [self retain]; }
 - (NSString *)identifier { return _id; }
 - (NSString *)preferredFilenameExtension { NSString *e = mw_ut_ext()[_id]; return e.length ? e : nil; }
+- (BOOL)conformsToType:(UTType *)type { extern Boolean UTTypeConformsTo(CFStringRef, CFStringRef); return type && UTTypeConformsTo((CFStringRef)_id, (CFStringRef)type->_id); }
 - (BOOL)isEqual:(id)o { return [o isKindOfClass:[UTType class]] && [_id isEqual:((UTType *)o)->_id]; }
 - (NSUInteger)hash { return _id.hash; }
 - (NSString *)description { return _id; }

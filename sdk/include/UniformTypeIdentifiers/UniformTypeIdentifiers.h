@@ -6,5 +6,6 @@
 + (instancetype)typeWithFilenameExtension:(NSString *)extension;
 @property(readonly) NSString *identifier;
 @property(readonly) NSString *preferredFilenameExtension;
+- (BOOL)conformsToType:(UTType *)type;
 @end
 extern UTType *UTTypePNG, *UTTypeJPEG, *UTTypeTIFF, *UTTypeGIF, *UTTypeBMP, *UTTypeImage, *UTTypeData; /* set when AppKit loads */
