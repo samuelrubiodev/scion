@@ -348,6 +348,23 @@ int main(void) {
         test_objc_multithreaded();
         test_gcd_overcommit();
         test_synchronized_lifecycle();
+        /* AUD-09: Verify TIS constants and functions work in a Foundation-only binary (no AppKit linked) */
+        {
+            extern const void *kTISPropertyUnicodeKeyLayoutData;
+            extern const void *kTISPropertyInputSourceIsASCIICapable;
+            extern void *TISCopyCurrentASCIICapableKeyboardLayoutInputSource(void);
+            extern void *TISGetInputSourceProperty(void *src, const void *key);
+            extern void CFRelease(const void *cf);
+            CHECK(kTISPropertyUnicodeKeyLayoutData != NULL && kTISPropertyInputSourceIsASCIICapable != NULL,
+                  "AUD-09: kTISProperty* initialized in Foundation without AppKit");
+            void *src = TISCopyCurrentASCIICapableKeyboardLayoutInputSource();
+            if (src) {
+                void *data = TISGetInputSourceProperty(src, kTISPropertyUnicodeKeyLayoutData);
+                CHECK(data != NULL, "AUD-09: TIS layout data accessible without AppKit");
+                CFRelease(src);
+            }
+        }
+
         if (g_fail) {
             fprintf(stderr, "MT ATOMICS FAILED (%d)\n", g_fail);
             return 1;

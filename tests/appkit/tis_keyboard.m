@@ -7,6 +7,7 @@
 #include <stdlib.h>
 #include <stdint.h>
 #include <string.h>
+#include <pthread.h>
 
 extern void *TISCopyCurrentKeyboardInputSource(void);
 extern void *TISCopyCurrentKeyboardLayoutInputSource(void);
@@ -43,6 +44,71 @@ static NSMutableArray<NSString *> *fail_msgs;
     else { printf("  FAIL: %s\n", _m.UTF8String); [fail_msgs addObject:_m]; fails++; } \
     fflush(stdout); \
 } while (0)
+
+typedef struct { uint32_t eventClass; uint32_t eventKind; } TestETS;
+typedef int (*TestHandlerFn)(void *next, void *ev, void *user);
+extern int InstallEventHandler(void *target, TestHandlerFn handler, unsigned long n, const TestETS *types, void *user, void **out);
+extern int RemoveEventHandler(void *h);
+extern int GetEventParameter(void *e, uint32_t name, uint32_t type, uint32_t *outType, unsigned long size, unsigned long *outSize, void *out);
+extern uint32_t _scion_hotkey_host_id(void *ref);
+extern void _scion_dispatch_hotkey(uint32_t host_id);
+
+typedef struct {
+    void *handler_ref;
+    void *hk_ref;
+    int hits;
+    int param_null_err;
+    int param_bad_name_err;
+    int param_bad_type_err;
+    int param_query_err;
+    unsigned long param_query_size;
+    int param_small_err;
+    int param_small_canary_ok;
+    int unreg_in_cb_err;
+    int rem_in_cb_err;
+} ReentrantHKCtx;
+
+static int reentrant_hk_cb(void *next, void *ev, void *user) {
+    (void)next;
+    ReentrantHKCtx *ctx = (ReentrantHKCtx *)user;
+    ctx->hits++;
+    ctx->param_null_err = GetEventParameter(NULL, 0x2D2D2D2Du, 0x686B6964u, NULL, 8, NULL, NULL);
+    ctx->param_bad_name_err = GetEventParameter(ev, 0x58585858u, 0x686B6964u, NULL, 8, NULL, NULL);
+    ctx->param_bad_type_err = GetEventParameter(ev, 0x2D2D2D2Du, 0x58585858u, NULL, 8, NULL, NULL);
+    unsigned long qsz = 0;
+    ctx->param_query_err = GetEventParameter(ev, 0x2D2D2D2Du, 0x686B6964u, NULL, 0, &qsz, NULL);
+    ctx->param_query_size = qsz;
+
+    uint8_t tiny[8];
+    memset(tiny, 0xC3, sizeof(tiny));
+    ctx->param_small_err = GetEventParameter(ev, 0x2D2D2D2Du, 0x686B6964u, NULL, 2, &qsz, tiny);
+    ctx->param_small_canary_ok = 1;
+    for (int i = 0; i < 8; i++) if (tiny[i] != 0xC3) ctx->param_small_canary_ok = 0;
+
+    /* Reentrant unregister + remove handler inside callback must NOT deadlock */
+    if (ctx->hk_ref) { ctx->unreg_in_cb_err = UnregisterEventHotKey(ctx->hk_ref); ctx->hk_ref = NULL; }
+    if (ctx->handler_ref) { ctx->rem_in_cb_err = RemoveEventHandler(ctx->handler_ref); ctx->handler_ref = NULL; }
+    return 0;
+}
+
+static void *tis_mt_worker(void *arg) {
+    int *ok = (int *)arg;
+    *ok = 1;
+    for (int i = 0; i < 80; i++) {
+        void *s1 = TISCopyCurrentKeyboardInputSource();
+        void *s2 = TISCopyCurrentASCIICapableKeyboardLayoutInputSource();
+        if (!s1 || !s2) { *ok = 0; if (s1) CFRelease(s1); if (s2) CFRelease(s2); break; }
+        void *d2 = TISGetInputSourceProperty(s2, kTISPropertyUnicodeKeyLayoutData);
+        const uint8_t *ptr = d2 ? CFDataGetBytePtr(d2) : NULL;
+        if (!ptr) { *ok = 0; CFRelease(s1); CFRelease(s2); break; }
+        uint32_t dead = 0; unsigned long len = 0; uint16_t out[4] = {0};
+        if (UCKeyTranslate(ptr, 0x00, 0, 0, 0, 1, &dead, 4, &len, out) != 0 || len != 1) *ok = 0;
+        CFRelease(s1);
+        CFRelease(s2);
+        if (!*ok) break;
+    }
+    return NULL;
+}
 
 int main(void) {
     @autoreleasepool {
@@ -203,6 +269,52 @@ int main(void) {
         if (hkRef) {
             int unregErr = UnregisterEventHotKey(hkRef);
             CHECK(unregErr == 0, "UnregisterEventHotKey succeeded (err=%d)", unregErr);
+        }
+
+        /* AUD-09: Concurrent 4-thread TIS + UCKeyTranslate stress */
+        {
+            pthread_t th[4];
+            int wok[4] = {0, 0, 0, 0};
+            for (int i = 0; i < 4; i++) pthread_create(&th[i], NULL, tis_mt_worker, &wok[i]);
+            for (int i = 0; i < 4; i++) pthread_join(th[i], NULL);
+            CHECK(wok[0] && wok[1] && wok[2] && wok[3],
+                  "AUD-09: 4-thread concurrent TIS + UCKeyTranslate completed cleanly (%d,%d,%d,%d)",
+                  wok[0], wok[1], wok[2], wok[3]);
+        }
+
+        /* AUD-09: Carbon HotKey reentrant callback + GetEventParameter boundary & negative checks */
+        {
+            ReentrantHKCtx rctx;
+            memset(&rctx, 0, sizeof(rctx));
+            rctx.unreg_in_cb_err = -1;
+            rctx.rem_in_cb_err = -1;
+            TestETS spec = { 0x6B657962u /* 'keyb' */, 5u };
+            int ierr = InstallEventHandler(GetEventDispatcherTarget(), reentrant_hk_cb, 1, &spec, &rctx, &rctx.handler_ref);
+            CHECK(ierr == 0 && rctx.handler_ref != NULL, "AUD-09: InstallEventHandler succeeded");
+#if defined(__aarch64__)
+            const uint32_t reKey = 0x67u; /* F11 */
+#else
+            const uint32_t reKey = 0x6Fu; /* F12 */
+#endif
+            TestHKID rhkid = { 0x41554439u /* 'AUD9' */, 9u };
+            int rerr = RegisterEventHotKey(reKey, (1u << 12) | (1u << 9), rhkid, GetEventDispatcherTarget(), 0, &rctx.hk_ref);
+            if (rerr == 0 && rctx.hk_ref) {
+                uint32_t hid = _scion_hotkey_host_id(rctx.hk_ref);
+                _scion_dispatch_hotkey(hid);
+                CHECK(rctx.hits == 1 && rctx.unreg_in_cb_err == 0 && rctx.rem_in_cb_err == 0,
+                      "AUD-09: reentrant UnregisterEventHotKey & RemoveEventHandler inside callback succeeded without deadlock");
+                CHECK(rctx.param_null_err == -50 && rctx.param_bad_name_err == -9870 && rctx.param_bad_type_err == -9870,
+                      "AUD-09: GetEventParameter rejects NULL/invalid name/invalid type (%d,%d,%d)",
+                      rctx.param_null_err, rctx.param_bad_name_err, rctx.param_bad_type_err);
+                CHECK(rctx.param_query_err == 0 && rctx.param_query_size == sizeof(TestHKID),
+                      "AUD-09: GetEventParameter size query returns 0 and exact size (%lu)", rctx.param_query_size);
+                CHECK(rctx.param_small_err == -50 && rctx.param_small_canary_ok,
+                      "AUD-09: GetEventParameter rejects insufficient buffer without writing canary (err=%d ok=%d)",
+                      rctx.param_small_err, rctx.param_small_canary_ok);
+            } else {
+                if (rctx.handler_ref) RemoveEventHandler(rctx.handler_ref);
+                CHECK(0, "AUD-09: RegisterEventHotKey for reentrancy test failed (err=%d)", rerr);
+            }
         }
 
         if (fails == 0) {

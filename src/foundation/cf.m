@@ -270,3 +270,128 @@ CFIndex CFDataGetLength(CFDataRef d) { return d ? (CFIndex)[(NSData *)d length] 
 void CFDataGetBytes(CFDataRef d, CFRange r, uint8_t *buf) {
     if (d && buf && r.length > 0) [(NSData *)d getBytes:buf range:ns_range(r)];
 }
+
+/* ---------------- Text Input Sources (TIS) host bridge in Foundation (independent of AppKit, AUD-09) ---------------- */
+#include "../uibridge.h"
+#include <pthread.h>
+
+extern int64_t _scion_ui(int op, uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e);
+typedef void *(*MwTisCreateFn)(int kind);
+typedef void *(*MwTisPropFn)(void *src, const void *key);
+extern void _scion_register_tis_hooks(MwTisCreateFn create_fn, MwTisPropFn prop_fn, const void *const *keys, int nkeys);
+
+#define MW_CF_UCKL_MAGIC 0x53434B4Cu /* 'SCKL' */
+typedef struct {
+    uint16_t keyLayoutHeaderFormat;
+    uint16_t keyLayoutDataVersion;
+    uint32_t keyLayoutFeatureInfoOffset;
+    uint32_t keyboardTypeCount;
+    uint32_t scion_magic;
+    uint64_t layout_id;
+    uint32_t kbd_type;
+    uint32_t is_ascii_capable;
+    char source_id[128];
+} MwCFUCKeyboardLayoutBlob;
+
+@interface _MWTISInputSource : NSObject {
+@public
+    uint64_t _layoutId;
+    uint32_t _kbdType;
+    BOOL _isASCIICapable;
+    NSString *_sourceID;
+    NSString *_localizedName;
+    NSData *_layoutData;
+}
+@end
+
+@implementation _MWTISInputSource
+- (instancetype)initWithHostInfo:(const MwKeyLayoutInfo *)info {
+    if ((self = [super init])) {
+        _layoutId = info->layout_id;
+        _kbdType = info->kbd_type;
+        _isASCIICapable = info->is_ascii_capable != 0;
+        _sourceID = [[NSString alloc] initWithUTF8String:info->source_id[0] ? info->source_id : "org.scion.keylayout.unknown"];
+        _localizedName = [[NSString alloc] initWithUTF8String:info->localized_name[0] ? info->localized_name : "Unknown"];
+
+        MwCFUCKeyboardLayoutBlob blob;
+        memset(&blob, 0, sizeof(blob));
+        blob.keyLayoutHeaderFormat = 0x0002u;
+        blob.keyLayoutDataVersion = 0;
+        blob.keyLayoutFeatureInfoOffset = 0;
+        blob.keyboardTypeCount = 1;
+        blob.scion_magic = MW_CF_UCKL_MAGIC;
+        blob.layout_id = info->layout_id;
+        blob.kbd_type = info->kbd_type;
+        blob.is_ascii_capable = info->is_ascii_capable;
+        memcpy(blob.source_id, info->source_id, sizeof(blob.source_id));
+        _layoutData = [[NSData alloc] initWithBytes:&blob length:sizeof(blob)];
+    }
+    return self;
+}
+- (void)dealloc {
+    [_sourceID release];
+    [_localizedName release];
+    [_layoutData release];
+    [super dealloc];
+}
+@end
+
+static pthread_mutex_t g_tis_mu = PTHREAD_MUTEX_INITIALIZER;
+static _MWTISInputSource *g_cached_tis;
+static _MWTISInputSource *g_cached_ascii_tis;
+
+static void *mw_cf_tis_create_cb(int kind) {
+    MwKeyLayoutInfo info;
+    memset(&info, 0, sizeof(info));
+    uint64_t op = (kind == 2) ? 2ull : 0ull; /* op=2 queries real ASCII-capable host layout */
+    if (_scion_ui(UI_KEYBOARD, op, (uint64_t)(uintptr_t)&info, 0, 0, 0) != 1 || info.layout_id == 0) {
+        return NULL;
+    }
+    pthread_mutex_lock(&g_tis_mu);
+    _MWTISInputSource **slot = (kind == 2) ? &g_cached_ascii_tis : &g_cached_tis;
+    if (!*slot || (*slot)->_layoutId != info.layout_id) {
+        _MWTISInputSource *fresh = [[_MWTISInputSource alloc] initWithHostInfo:&info];
+        [*slot release];
+        *slot = fresh;
+    }
+    void *ret = (void *)[*slot retain];
+    pthread_mutex_unlock(&g_tis_mu);
+    return ret; /* CF Copy rule: caller releases with CFRelease */
+}
+
+static void *mw_cf_tis_prop_cb(void *src, const void *key) {
+    if (!src || !key) return NULL;
+    id obj = (id)src;
+    if (![obj isKindOfClass:[_MWTISInputSource class]]) return NULL;
+    _MWTISInputSource *tis = (_MWTISInputSource *)obj;
+
+    id kobj = (id)key;
+    if (![kobj isKindOfClass:[NSString class]]) return NULL;
+    NSString *ks = (NSString *)kobj;
+
+    if ([ks isEqualToString:@"TISPropertyUnicodeKeyLayoutData"]) return (void *)tis->_layoutData;
+    if ([ks isEqualToString:@"TISPropertyInputSourceID"]) return (void *)tis->_sourceID;
+    if ([ks isEqualToString:@"TISPropertyLocalizedName"]) return (void *)tis->_localizedName;
+    if ([ks isEqualToString:@"TISPropertyInputSourceCategory"]) return (void *)@"TISCategoryKeyboardInputSource";
+    if ([ks isEqualToString:@"TISPropertyInputSourceType"]) return (void *)@"TISTypeKeyboardLayout";
+    if ([ks isEqualToString:@"TISPropertyInputSourceIsASCIICapable"]) return (void *)(tis->_isASCIICapable ? kCFBooleanTrue : kCFBooleanFalse);
+    if ([ks isEqualToString:@"TISPropertyInputSourceIsEnabled"]) return (void *)kCFBooleanTrue;
+    if ([ks isEqualToString:@"TISPropertyInputSourceIsSelected"]) return (void *)kCFBooleanTrue;
+    return NULL;
+}
+
+@interface _MWTISFoundationBootstrap : NSObject @end
+@implementation _MWTISFoundationBootstrap
++ (void)load {
+    static const void *tis_keys[8];
+    tis_keys[0] = (const void *)@"TISPropertyUnicodeKeyLayoutData";
+    tis_keys[1] = (const void *)@"TISPropertyInputSourceID";
+    tis_keys[2] = (const void *)@"TISPropertyLocalizedName";
+    tis_keys[3] = (const void *)@"TISPropertyInputSourceCategory";
+    tis_keys[4] = (const void *)@"TISPropertyInputSourceType";
+    tis_keys[5] = (const void *)@"TISPropertyInputSourceIsASCIICapable";
+    tis_keys[6] = (const void *)@"TISPropertyInputSourceIsEnabled";
+    tis_keys[7] = (const void *)@"TISPropertyInputSourceIsSelected";
+    _scion_register_tis_hooks(mw_cf_tis_create_cb, mw_cf_tis_prop_cb, tis_keys, 8);
+}
+@end
