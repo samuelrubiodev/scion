@@ -963,7 +963,15 @@ typedef NS_ENUM(NSInteger, NSImageSymbolScale) {
 + (instancetype)configurationPreferringMulticolor;
 - (instancetype)configurationByApplyingConfiguration:(NSImageSymbolConfiguration *)configuration;
 @end
+typedef NS_ENUM(NSUInteger, NSImageCacheMode) {
+    NSImageCacheDefault = 0,
+    NSImageCacheAlways = 1,
+    NSImageCacheBySize = 2,
+    NSImageCacheNever = 3,
+};
 @interface NSImage : NSObject <NSCopying>
+@property NSImageCacheMode cacheMode;
+- (void)recache;
 + (nullable NSImage *)imageNamed:(NSString *)n;
 + (nullable NSImage *)imageWithSystemSymbolName:(NSString *)n accessibilityDescription:(nullable NSString *)d;
 + (NSImage *)imageWithSize:(NSSize)s flipped:(BOOL)f drawingHandler:(BOOL (^)(NSRect r))h;
@@ -1257,10 +1265,10 @@ typedef NS_OPTIONS(NSUInteger, NSGradientDrawingOptions) { NSGradientDrawsBefore
 @end
 typedef NS_ENUM(NSInteger, NSPopoverBehavior) { NSPopoverBehaviorApplicationDefined = 0, NSPopoverBehaviorTransient = 1, NSPopoverBehaviorSemitransient = 2 };
 APPKIT_EXTERN NSNotificationName const NSPopoverWillShowNotification, NSPopoverDidShowNotification, NSPopoverWillCloseNotification, NSPopoverDidCloseNotification;
-@protocol NSPopoverDelegate <NSObject> @optional - (void)popoverDidShow:(NSNotification *)n; - (void)popoverDidClose:(NSNotification *)n; @end
+@protocol NSPopoverDelegate <NSObject> @optional - (void)popoverWillShow:(NSNotification *)n; - (void)popoverDidShow:(NSNotification *)n; - (void)popoverWillClose:(NSNotification *)n; - (void)popoverDidClose:(NSNotification *)n; @end
 @interface NSPopover : NSResponder
 @property(nullable, retain) NSViewController *contentViewController; @property NSSize contentSize; @property NSPopoverBehavior behavior;
-@property BOOL animates; @property(assign) id<NSPopoverDelegate> delegate; @property(retain) id appearance;
+@property BOOL animates; @property BOOL hasFullSizeContent; @property(assign) id<NSPopoverDelegate> delegate; @property(retain) id appearance;
 @property(readonly, getter=isShown) BOOL shown; @property NSRect positioningRect;
 - (void)showRelativeToRect:(NSRect)r ofView:(nullable NSView *)v preferredEdge:(NSRectEdge)e; - (void)close; - (IBAction)performClose:(nullable id)s;
 @end
