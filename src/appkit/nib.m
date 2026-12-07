@@ -224,11 +224,49 @@ static NSColor *named_color(NSString *name) { /* catalog colors: the NSColor cla
 - (id)_mwNib:(NSString *)k { return _nib[k]; }
 @end
 @implementation NSButtonCell
+- (instancetype)init {
+    if ((self = [super init])) {
+        self.bordered = YES;
+        self.bezelStyle = NSBezelStyleRounded;
+    }
+    return self;
+}
 - (void)dealloc { [_alternateTitle release]; [_alternateImage release]; [_backgroundColor release]; [_attributedTitle release]; [_attributedAlternateTitle release]; [_sound release]; [super dealloc]; }
 - (void)setButtonType:(NSButtonType)t { }
+- (NSSize)cellSizeForBounds:(NSRect)r {
+    NSSize s = [super cellSizeForBounds:r];
+    if (self.isBordered && !self.isTransparent) {
+        if (s.width < 28.0) s.width = 28.0;
+        if (s.height < 21.0) s.height = 21.0;
+        else s.height += 4.0;
+    }
+    return s;
+}
 - (void)drawBezelWithFrame:(NSRect)f inView:(NSView *)v {
     if (self.isTransparent || !self.isBordered) return;
-    mw_fill_round(NSInsetRect(f, 1, 1), 5, self.isHighlighted ? [NSColor colorWithWhite:0.5 alpha:0.45] : [NSColor colorWithWhite:0.5 alpha:0.25]);
+    CGFloat radius = 5.0;
+    if (self.bezelStyle == NSBezelStyleRegularSquare) radius = 3.0;
+    else if (self.bezelStyle == NSBezelStyleRoundRect) radius = 5.0;
+
+    NSRect pill = NSInsetRect(f, 1.0, 1.0);
+    if (pill.size.width <= 0 || pill.size.height <= 0) return;
+
+    BOOL active = self.isHighlighted || self.state == NSControlStateValueOn;
+    NSColor *fill;
+    if (!self.isEnabled) {
+        fill = [NSColor colorWithWhite:0.5 alpha:0.14];
+    } else if (active) {
+        fill = [NSColor colorWithWhite:0.5 alpha:0.42];
+    } else {
+        fill = [NSColor colorWithWhite:0.5 alpha:0.25];
+    }
+    mw_fill_round(pill, radius, fill);
+
+    if (self.isEnabled && active) {
+        mw_stroke_round(NSInsetRect(pill, 0.5, 0.5), radius, 1.5, [NSColor controlAccentColor]);
+    } else if (self.isEnabled) {
+        mw_stroke_round(NSInsetRect(pill, 0.5, 0.5), radius, 1.0, [NSColor colorWithWhite:1.0 alpha:0.14]);
+    }
 }
 - (void)drawImage:(NSImage *)i withFrame:(NSRect)f inView:(NSView *)v { mw_draw_image(i, f, nil, self.isEnabled ? 1 : 0.5); }
 /* ponytail: NSButtonCell attributed title rendering delegates to mw_attr_draw (CoreText), supporting per-run font,
@@ -284,21 +322,87 @@ static NSColor *named_color(NSString *name) { /* catalog colors: the NSColor cla
 @end
 @implementation NSTextFieldCell
 - (void)dealloc { [_textColor release]; [_backgroundColor release]; [_placeholderString release]; [_placeholderAttributedString release]; [_allowedInputSourceLocales release]; [super dealloc]; }
+- (void)setBezelStyle:(NSInteger)style {
+    _bezelStyle = style;
+    NSView *cv = [self controlView];
+    if (cv) {
+        [cv invalidateIntrinsicContentSize];
+        cv.needsDisplay = YES;
+    }
+}
 - (void)setWantsNotificationForMarkedText:(BOOL)f {}
 - (void)drawWithFrame:(NSRect)f inView:(NSView *)v {
     if (self.drawsBackground && self.backgroundColor) { [self.backgroundColor set]; NSRectFill(f); }
     [self drawInteriorWithFrame:f inView:v];
 }
 @end
+
+static NSPopUpButton *mw_pb_view(NSPopUpButtonCell *c) {
+    NSView *v = c.controlView;
+    return [v isKindOfClass:[NSPopUpButton class]] ? (NSPopUpButton *)v : nil;
+}
 @implementation NSPopUpButtonCell
+@synthesize autoenablesItems = _autoenablesItems, pullsDown = _pullsDown;
 - (instancetype)initTextCell:(NSString *)s pullsDown:(BOOL)p { if ((self = [self initTextCell:s])) self.pullsDown = p; return self; }
+- (NSMenu *)menu { NSPopUpButton *b = mw_pb_view(self); return b ? b.menu : [super menu]; }
+- (void)setMenu:(NSMenu *)m { NSPopUpButton *b = mw_pb_view(self); if (b) b.menu = m; else [super setMenu:m]; }
+- (BOOL)autoenablesItems { NSPopUpButton *b = mw_pb_view(self); return b ? b.autoenablesItems : _autoenablesItems; }
+- (void)setAutoenablesItems:(BOOL)f { _autoenablesItems = f; NSPopUpButton *b = mw_pb_view(self); if (b) b.autoenablesItems = f; }
+- (BOOL)pullsDown { NSPopUpButton *b = mw_pb_view(self); return b ? b.pullsDown : _pullsDown; }
+- (void)setPullsDown:(BOOL)f { _pullsDown = f; NSPopUpButton *b = mw_pb_view(self); if (b) b.pullsDown = f; }
+- (NSInteger)numberOfItems { NSPopUpButton *b = mw_pb_view(self); return b ? b.numberOfItems : self.menu.numberOfItems; }
+- (NSArray *)itemArray { NSPopUpButton *b = mw_pb_view(self); return b ? b.itemArray : self.menu.itemArray; }
+- (NSMenuItem *)selectedItem { NSPopUpButton *b = mw_pb_view(self); return b ? b.selectedItem : nil; }
+- (NSInteger)indexOfSelectedItem { NSPopUpButton *b = mw_pb_view(self); return b ? b.indexOfSelectedItem : -1; }
+- (NSString *)titleOfSelectedItem { NSPopUpButton *b = mw_pb_view(self); return b ? b.titleOfSelectedItem : nil; }
+- (NSMenuItem *)itemAtIndex:(NSInteger)i { NSPopUpButton *b = mw_pb_view(self); return b ? [b itemAtIndex:i] : [self.menu itemAtIndex:i]; }
+- (void)selectItem:(NSMenuItem *)i { NSPopUpButton *b = mw_pb_view(self); if (b) [b selectItem:i]; }
+- (void)selectItemAtIndex:(NSInteger)i { NSPopUpButton *b = mw_pb_view(self); if (b) [b selectItemAtIndex:i]; }
+- (void)selectItemWithTitle:(NSString *)t { NSPopUpButton *b = mw_pb_view(self); if (b) [b selectItemWithTitle:t]; }
+- (BOOL)selectItemWithTag:(NSInteger)t { NSPopUpButton *b = mw_pb_view(self); return b ? [b selectItemWithTag:t] : NO; }
 @end
+
 @implementation NSSearchFieldCell @end
 @implementation NSSecureTextFieldCell @end
 @implementation NSTableHeaderCell @end
-@implementation NSSegmentedCell @end
+
+static NSSegmentedControl *mw_seg_view(NSSegmentedCell *c) {
+    NSView *v = c.controlView;
+    return [v isKindOfClass:[NSSegmentedControl class]] ? (NSSegmentedControl *)v : nil;
+}
+@implementation NSSegmentedCell {
+    NSInteger _cellSegCount;
+    NSInteger _cellSelSeg;
+    NSSegmentSwitchTracking _cellTrackMode;
+}
+- (instancetype)init { if ((self = [super init])) { _cellSelSeg = -1; } return self; }
+- (NSInteger)segmentCount { NSSegmentedControl *v = mw_seg_view(self); return v ? v.segmentCount : _cellSegCount; }
+- (void)setSegmentCount:(NSInteger)n { _cellSegCount = n; NSSegmentedControl *v = mw_seg_view(self); if (v) v.segmentCount = n; }
+- (NSInteger)selectedSegment { NSSegmentedControl *v = mw_seg_view(self); return v ? v.selectedSegment : _cellSelSeg; }
+- (void)setSelectedSegment:(NSInteger)s { _cellSelSeg = s; NSSegmentedControl *v = mw_seg_view(self); if (v) v.selectedSegment = s; }
+- (NSSegmentSwitchTracking)trackingMode { NSSegmentedControl *v = mw_seg_view(self); return v ? v.trackingMode : _cellTrackMode; }
+- (void)setTrackingMode:(NSSegmentSwitchTracking)m { _cellTrackMode = m; NSSegmentedControl *v = mw_seg_view(self); if (v) v.trackingMode = m; }
+- (void)setSelected:(BOOL)f forSegment:(NSInteger)s { NSSegmentedControl *v = mw_seg_view(self); if (v) [v setSelected:f forSegment:s]; }
+- (BOOL)isSelectedForSegment:(NSInteger)s { NSSegmentedControl *v = mw_seg_view(self); return v ? [v isSelectedForSegment:s] : (s == self.selectedSegment); }
+- (void)setEnabled:(BOOL)e forSegment:(NSInteger)s { NSSegmentedControl *v = mw_seg_view(self); if (v) [v setEnabled:e forSegment:s]; }
+- (BOOL)isEnabledForSegment:(NSInteger)s { NSSegmentedControl *v = mw_seg_view(self); return v ? [v isEnabledForSegment:s] : YES; }
+- (void)setLabel:(NSString *)l forSegment:(NSInteger)s { NSSegmentedControl *v = mw_seg_view(self); if (v) [v setLabel:l forSegment:s]; }
+- (NSString *)labelForSegment:(NSInteger)s { NSSegmentedControl *v = mw_seg_view(self); return v ? [v labelForSegment:s] : nil; }
+- (void)setImage:(NSImage *)i forSegment:(NSInteger)s { NSSegmentedControl *v = mw_seg_view(self); if (v) [v setImage:i forSegment:s]; }
+- (NSImage *)imageForSegment:(NSInteger)s { NSSegmentedControl *v = mw_seg_view(self); return v ? [v imageForSegment:s] : nil; }
+- (void)setWidth:(CGFloat)w forSegment:(NSInteger)s { NSSegmentedControl *v = mw_seg_view(self); if (v) [v setWidth:w forSegment:s]; }
+- (CGFloat)widthForSegment:(NSInteger)s { NSSegmentedControl *v = mw_seg_view(self); return v ? [v widthForSegment:s] : 0; }
+- (void)setTag:(NSInteger)t forSegment:(NSInteger)s { NSSegmentedControl *v = mw_seg_view(self); if (v) [v setTag:t forSegment:s]; }
+- (NSInteger)tagForSegment:(NSInteger)s { NSSegmentedControl *v = mw_seg_view(self); return v ? [v tagForSegment:s] : 0; }
+- (BOOL)selectSegmentWithTag:(NSInteger)t { NSSegmentedControl *v = mw_seg_view(self); return v ? [v selectSegmentWithTag:t] : NO; }
+- (void)setToolTip:(NSString *)t forSegment:(NSInteger)s { NSSegmentedControl *v = mw_seg_view(self); if (v) [v setToolTip:t forSegment:s]; }
+- (NSString *)toolTipForSegment:(NSInteger)s { NSSegmentedControl *v = mw_seg_view(self); return v ? [v toolTipForSegment:s] : nil; }
+- (void)setMenu:(NSMenu *)m forSegment:(NSInteger)s { NSSegmentedControl *v = mw_seg_view(self); if (v) [v setMenu:m forSegment:s]; }
+- (NSMenu *)menuForSegment:(NSInteger)s { NSSegmentedControl *v = mw_seg_view(self); return v ? [v menuForSegment:s] : nil; }
+@end
+
 @implementation NSImageCell @end
-@implementation NSSliderCell @end
+/* NSSliderCell is implemented in slider.m */
 @implementation NSComboBoxCell @end
 @interface NSLevelIndicatorCell : NSActionCell @end @implementation NSLevelIndicatorCell @end
 @interface NSStepperCell : NSActionCell @end @implementation NSStepperCell @end

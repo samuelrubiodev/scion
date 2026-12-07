@@ -60,7 +60,7 @@ prog quartzcore objc/quartzcore.m "$OBJC -fobjc-arc" "$FW"
 prog events_locale objc/events_locale.m "$OBJC -fobjc-arc" "$FW"
 for t in status_item table_views; do prog $t objc/$t.m "$OBJC -fno-objc-arc" "$FW"; done
 # AppKit, GameController (ARC, like real apps)
-for t in appkit dialogs drawing controls perf_lifecycle shortcuts tooltips tis_keyboard perf_mem autolayout coretext; do prog $t appkit/$t.m "$OBJC -fobjc-arc" "$FW"; done
+for t in appkit dialogs drawing controls perf_lifecycle shortcuts tooltips tis_keyboard perf_mem autolayout coretext framework_integration; do prog $t appkit/$t.m "$OBJC -fobjc-arc" "$FW"; done
 # a font file for the CoreText test to register (any TrueType/OpenType font fontconfig knows; skipped without one)
 f=$(fc-match -f '%{file}' 'DejaVu Sans:bold' 2>/dev/null) && case $f in *.ttf|*.otf) cp "$f" $O/font.ttf;; esac
 for t in gamepad keyboard; do prog $t gamepad/$t.m "$OBJC -fobjc-arc" "$FW"; done

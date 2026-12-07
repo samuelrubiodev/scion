@@ -125,8 +125,10 @@ static BOOL mode_matches(NSSet *modes, NSString *m) {
 - (void)performInModes:(NSArray *)modes block:(void (^)(void))b { [self performBlock:b]; }
 - (void)_signal { pthread_mutex_lock(&_m); _woken = YES; pthread_cond_signal(&_cv); pthread_mutex_unlock(&_m); }
 - (void)_wake { [self _signal]; if (_isMain && _scion_main_wake) _scion_main_wake(); }
+extern void _scion_drain_hotkeys(void);
 /* one pass: perform blocks, fire due timers, drain the main queue. Returns the number of things handled. */
 - (int)_pass {
+    _scion_drain_hotkeys();
     int n = 0;
     NSTimeInterval t = now();
     NSArray *blocks = nil;

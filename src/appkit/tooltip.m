@@ -19,24 +19,9 @@ typedef NSInteger NSToolTipTag;
 - (NSString *)view:(NSView *)view stringForToolTip:(NSToolTipTag)tag point:(NSPoint)point userData:(void *)data;
 @end
 
-@interface NSWindow (MWToolTipShowDecl)
-- (void)_mwShow:(int)how;
-@end
-
 id objc_storeWeak(id *loc, id obj);
 id objc_loadWeakRetained(id *loc);
 void objc_destroyWeak(id *loc);
-
-static void mw_tt_swizzle(Class cls, SEL orig, SEL repl) {
-    Method ma = class_getInstanceMethod(cls, orig);
-    Method mb = class_getInstanceMethod(cls, repl);
-    if (!ma || !mb) return;
-    if (class_addMethod(cls, orig, method_getImplementation(mb), method_getTypeEncoding(mb))) {
-        class_replaceMethod(cls, repl, method_getImplementation(ma), method_getTypeEncoding(ma));
-    } else {
-        method_exchangeImplementations(ma, mb);
-    }
-}
 
 /* ======================================================================= Tooltip entry */
 @interface _MWToolTipRect : NSObject {
@@ -314,7 +299,7 @@ static void mw_tooltip_mouse_moved(NSWindow *w, NSEvent *e, BOOL exited) {
     [[NSRunLoop mainRunLoop] addTimer:g_tip_timer forMode:NSRunLoopCommonModes];
 }
 
-static void mw_tooltip_window_hidden(NSWindow *w) {
+void mw_tooltip_window_hidden(NSWindow *w) {
     if (!w || w == g_tip_win) return;
     if (!g_tip_timer && !g_active_tip_text && !g_cur_tip_view) return;
     NSView *cur = (NSView *)objc_loadWeakRetained(&g_cur_tip_view);
@@ -323,7 +308,7 @@ static void mw_tooltip_window_hidden(NSWindow *w) {
     if (match) mw_tooltip_clear_current();
 }
 
-static void mw_tooltip_view_invalidated(NSView *v) {
+void mw_tooltip_view_invalidated(NSView *v) {
     if (!v || (!g_tip_timer && !g_active_tip_text && !g_cur_tip_view_id)) return;
     uint64_t vid = mw_tooltip_view_id(v, NO);
     if (vid && vid == g_cur_tip_view_id) {
@@ -336,7 +321,7 @@ static void mw_tooltip_view_invalidated(NSView *v) {
     if (match) mw_tooltip_clear_current();
 }
 
-static void mw_tooltip_view_dealloc(NSView *v) {
+void mw_tooltip_view_dealloc(NSView *v) {
     if (!v) return;
     uint64_t vid = mw_tooltip_view_id(v, NO);
     if ([v.toolTip length] > 0 && g_tip_reg_count > 0) g_tip_reg_count--;
@@ -406,95 +391,37 @@ static void mw_tooltip_view_dealloc(NSView *v) {
     }
 }
 
-/* Lifecycle hooks keeping tooltip state synchronized without modifying window.m */
-- (void)_mwTTSetToolTip:(NSString *)t {
-    BOOL had = ([self.toolTip length] > 0);
-    [self _mwTTSetToolTip:t];
-    BOOL has = ([self.toolTip length] > 0);
+@end
+
+void mw_tooltip_note_set_tooltip(NSView *v, BOOL had, BOOL has) {
     if (!had && has) g_tip_reg_count++;
     else if (had && !has && g_tip_reg_count > 0) g_tip_reg_count--;
     if (g_cur_tip_tag == 0 && (g_tip_timer || g_active_tip_text || g_cur_tip_view)) {
         NSView *cur = (NSView *)objc_loadWeakRetained(&g_cur_tip_view);
-        BOOL match = (cur == self);
+        BOOL match = (cur == v);
         [cur release];
         if (match) mw_tooltip_clear_current();
     }
 }
 
-- (void)_mwTTSetHidden:(BOOL)h {
-    [self _mwTTSetHidden:h];
-    if (h) mw_tooltip_view_invalidated(self);
-}
-
-- (void)_mwTTSetFrameSize:(NSSize)s {
-    [self _mwTTSetFrameSize:s];
-    mw_tooltip_view_invalidated(self);
-}
-
-- (void)_mwTTSetBounds:(NSRect)b {
-    [self _mwTTSetBounds:b];
-    mw_tooltip_view_invalidated(self);
-}
-
-- (void)_mwTTSetWindow:(NSWindow *)w {
-    mw_tooltip_view_invalidated(self);
-    [self _mwTTSetWindow:w];
-}
-
-- (void)_mwTTDealloc {
-    mw_tooltip_view_dealloc(self);
-    [self _mwTTDealloc];
-}
-
-@end
-
-@implementation NSWindow (MWToolTips)
-
-- (void)_mwTTSendEvent:(NSEvent *)e {
-    if (e && self != g_tip_win) {
-        NSEventType t = e.type;
-        if (t == NSEventTypeKeyDown || t == NSEventTypeLeftMouseDown ||
-            t == NSEventTypeRightMouseDown || t == NSEventTypeOtherMouseDown) {
-            mw_tooltip_window_hidden(self);
-        }
-    }
-    [self _mwTTSendEvent:e];
-    if (e && self != g_tip_win) {
-        NSEventType t = e.type;
-        if (t == NSEventTypeMouseMoved) {
-            mw_tooltip_mouse_moved(self, e, NO);
-        } else if (t == NSEventTypeMouseExited) {
-            mw_tooltip_mouse_moved(self, e, YES);
-        }
+void mw_tooltip_window_pre_event(NSWindow *w, NSEvent *e) {
+    if (!e || w == g_tip_win) return;
+    NSEventType t = e.type;
+    if (t == NSEventTypeKeyDown || t == NSEventTypeLeftMouseDown ||
+        t == NSEventTypeRightMouseDown || t == NSEventTypeOtherMouseDown) {
+        mw_tooltip_window_hidden(w);
     }
 }
 
-- (void)_mwTTShow:(int)how {
-    if (!how) mw_tooltip_window_hidden(self);
-    [self _mwTTShow:how];
+void mw_tooltip_window_post_event(NSWindow *w, NSEvent *e) {
+    if (!e || w == g_tip_win) return;
+    NSEventType t = e.type;
+    if (t == NSEventTypeMouseMoved) {
+        mw_tooltip_mouse_moved(w, e, NO);
+    } else if (t == NSEventTypeMouseExited) {
+        mw_tooltip_mouse_moved(w, e, YES);
+    }
 }
-
-- (void)_mwTTClose {
-    mw_tooltip_window_hidden(self);
-    [self _mwTTClose];
-}
-
-@end
-
-@interface _MWToolTipBootstrap : NSObject @end
-@implementation _MWToolTipBootstrap
-+ (void)load {
-    mw_tt_swizzle([NSView class], @selector(setToolTip:), @selector(_mwTTSetToolTip:));
-    mw_tt_swizzle([NSView class], @selector(setHidden:), @selector(_mwTTSetHidden:));
-    mw_tt_swizzle([NSView class], @selector(setFrameSize:), @selector(_mwTTSetFrameSize:));
-    mw_tt_swizzle([NSView class], @selector(setBounds:), @selector(_mwTTSetBounds:));
-    mw_tt_swizzle([NSView class], @selector(_mwSetWindow:), @selector(_mwTTSetWindow:));
-    mw_tt_swizzle([NSView class], @selector(dealloc), @selector(_mwTTDealloc));
-    mw_tt_swizzle([NSWindow class], @selector(sendEvent:), @selector(_mwTTSendEvent:));
-    mw_tt_swizzle([NSWindow class], @selector(_mwShow:), @selector(_mwTTShow:));
-    mw_tt_swizzle([NSWindow class], @selector(close), @selector(_mwTTClose));
-}
-@end
 
 /* ======================================================================= Test inspection helpers (exported in AppKit) */
 void _scion_tooltip_set_delay(double seconds) {

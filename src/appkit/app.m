@@ -86,7 +86,7 @@ void mw_screens_changed(void) {
 @public
     NSEventType _type; NSEventModifierFlags _mods; NSTimeInterval _ts; NSWindow *_win; NSPoint _loc;
     NSInteger _button, _clicks, _data1, _data2; short _subtype;
-    CGFloat _dx, _dy, _sdx, _sdy; BOOL _precise, _repeat; unsigned short _key; NSString *_chars, *_nomod; NSTrackingArea *_area;
+    CGFloat _dx, _dy, _sdx, _sdy; BOOL _precise, _repeat, _tbAdjusted; unsigned short _key; NSString *_chars, *_nomod; NSTrackingArea *_area;
 }
 @end
 @implementation NSEvent
@@ -98,6 +98,12 @@ void mw_screens_changed(void) {
 - (NSWindow *)window { return _win; }
 - (NSInteger)windowNumber { return _win ? _win.windowNumber : 0; }
 - (NSPoint)locationInWindow { return _loc; }
+- (void)_mwAdjustForToolbarHeight:(CGFloat)tbh {
+    if (_tbAdjusted || tbh <= 0) return;
+    if (_type == NSEventTypeKeyDown || _type == NSEventTypeKeyUp || _type == NSEventTypeFlagsChanged) return;
+    _loc.y += tbh;
+    _tbAdjusted = YES;
+}
 - (NSInteger)buttonNumber { return _button; }
 - (NSInteger)clickCount { return _clicks; }
 - (float)pressure { return (_type == NSEventTypeLeftMouseDown || _type == NSEventTypeLeftMouseDragged) ? 1 : 0; }
@@ -528,16 +534,27 @@ FORWARD(magnifyWithEvent) FORWARD(rotateWithEvent) FORWARD(swipeWithEvent) FORWA
     [e.window sendEvent:e];
 }
 - (id)targetForAction:(SEL)a { return [self targetForAction:a to:nil from:nil]; }
+static id mw_target_in_window(NSWindow *w, SEL a) {
+    if (!w) return nil;
+    for (NSResponder *r = w.firstResponder; r; r = r.nextResponder) if ([r respondsToSelector:a]) return r;
+    if ([w respondsToSelector:a]) return w;
+    if ([(id)w.delegate respondsToSelector:a]) return w.delegate;
+    if ([w.windowController respondsToSelector:a]) return w.windowController;
+    id doc = w.windowController.document;
+    if ([doc respondsToSelector:a]) return doc;
+    return nil;
+}
 - (id)targetForAction:(SEL)a to:(id)t from:(id)s {
     if (!a) return nil;
     if (t) return [t respondsToSelector:a] ? t : nil;
     NSWindow *k = [self keyWindow];
-    for (NSResponder *r = k.firstResponder; r; r = r.nextResponder) if ([r respondsToSelector:a]) return r;
-    if (k && [k respondsToSelector:a]) return k;
-    if ([(id)k.delegate respondsToSelector:a]) return k.delegate;
-    if ([k.windowController respondsToSelector:a]) return k.windowController;
-    id doc = k.windowController.document;
-    if ([doc respondsToSelector:a]) return doc;
+    id r = mw_target_in_window(k, a);
+    if (r) return r;
+    NSWindow *m = [self mainWindow];
+    if (m && m != k) {
+        r = mw_target_in_window(m, a);
+        if (r) return r;
+    }
     if ([self respondsToSelector:a]) return self;
     if ([(id)_delegate respondsToSelector:a]) return _delegate;
     id dc = mw_document_controller_if_any();
