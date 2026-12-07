@@ -397,7 +397,7 @@ FORWARD(magnifyWithEvent) FORWARD(rotateWithEvent) FORWARD(swipeWithEvent) FORWA
 - (NSArray *)orderedWindows { return [self windows]; }
 - (NSWindow *)windowWithWindowNumber:(NSInteger)n { for (NSWindow *w in g_windows_list()) if (w.windowNumber == n) return w; return nil; }
 - (NSWindow *)keyWindow { for (NSWindow *w in g_windows_list()) if (w.isKeyWindow) return w; return nil; }
-- (NSWindow *)mainWindow { return [self keyWindow]; }
+- (NSWindow *)mainWindow { for (NSWindow *w in g_windows_list()) if (w.isMainWindow) return w; return nil; }
 - (NSWindow *)modalWindow { return objc_getAssociatedObject(self, "mw_modal_window"); }
 - (NSEvent *)currentEvent { return _current; }
 - (BOOL)isActive { return _active; }
@@ -432,11 +432,17 @@ FORWARD(magnifyWithEvent) FORWARD(rotateWithEvent) FORWARD(swipeWithEvent) FORWA
     NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
     [nc postNotificationName:a ? NSApplicationWillBecomeActiveNotification : NSApplicationWillResignActiveNotification object:self];
     _active = a;
+    if (!a) {
+        for (NSWindow *w in [[g_windows_list() copy] autorelease]) {
+            [w performSelector:@selector(_mwResignKey)];
+            [w performSelector:@selector(_mwResignMain)];
+        }
+    }
     [nc postNotificationName:a ? NSApplicationDidBecomeActiveNotification : NSApplicationDidResignActiveNotification object:self];
 }
 - (void)activateIgnoringOtherApps:(BOOL)f { [[self keyWindow] makeKeyAndOrderFront:nil]; }
 - (void)activate { [self activateIgnoringOtherApps:YES]; }
-- (void)deactivate { }
+- (void)deactivate { [self _mwSetActive:nil]; }
 - (void)yieldActivationToApplication:(NSRunningApplication *)a { }
 - (void)finishLaunching {
     if (_launched) return;
