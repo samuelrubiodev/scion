@@ -175,37 +175,138 @@ static id<MTLRenderPipelineState> fx_pipeline(id<MTLDevice> dev, MTLPixelFormat 
 @end
 
 /* ====================================================================== CADisplayLink (QuartzCore, macOS 14) */
-@implementation CADisplayLink { id _target; SEL _sel; NSTimer *_timer; CFTimeInterval _ts, _dur; }
+@implementation CADisplayLink {
+    id _target;
+    SEL _sel;
+    NSMutableArray *_loops;   /* NSRunLoop* entries */
+    NSMutableArray *_modes;   /* parallel NSMutableSet<NSString*>* per run loop */
+    NSMutableArray *_timers;  /* active NSTimer*s (empty whenever paused or invalidated) */
+    CFTimeInterval _ts, _dur;
+    BOOL _invalidated;
+}
 @synthesize paused = _paused, preferredFramesPerSecond = _fps, preferredFrameRateRange = _range;
 + (CADisplayLink *)displayLinkWithTarget:(id)target selector:(SEL)sel {
     CADisplayLink *l = [[self alloc] init];
-    l->_target = [target retain]; l->_sel = sel; l->_dur = 1.0 / 60.0;
+    l->_target = [target retain];
+    l->_sel = sel;
+    l->_loops = [[NSMutableArray alloc] init];
+    l->_modes = [[NSMutableArray alloc] init];
+    l->_timers = [[NSMutableArray alloc] init];
+    l->_dur = 1.0 / 60.0;
     return [l autorelease];
 }
-- (void)dealloc { [_timer invalidate]; [_timer release]; [_target release]; [super dealloc]; }
+- (void)dealloc {
+    [self _mwStopTimers];
+    [_timers release];
+    [_modes release];
+    [_loops release];
+    [_target release];
+    [super dealloc];
+}
 - (CFTimeInterval)timestamp { return _ts; }
 - (CFTimeInterval)duration { return _dur; }
 - (CFTimeInterval)targetTimestamp { return _ts + _dur; }
 - (double)_mwRate {
-    if (_range.preferred > 0) return _range.preferred;
-    if (_fps > 0) return (double)_fps;
-    if (_range.maximum > 0) return _range.maximum;
-    return 60.0;
+    double r = 0.0;
+    if (_range.preferred > 0.0f) r = _range.preferred;
+    else if (_fps > 0) r = (double)_fps;
+    else if (_range.maximum > 0.0f) r = _range.maximum;
+    else if (_range.minimum > 0.0f) r = _range.minimum;
+    else r = 60.0;
+    if (_range.minimum > 0.0f && r < _range.minimum) r = _range.minimum;
+    if (_range.maximum > 0.0f && r > _range.maximum) r = _range.maximum;
+    if (r < 1.0) r = 1.0;
+    if (r > 240.0) r = 240.0;
+    return r;
+}
+- (void)_mwStopTimers {
+    if (!_timers || ![_timers count]) return;
+    NSArray *copy = [_timers copy];
+    [_timers removeAllObjects];
+    for (NSTimer *tm in copy) [tm invalidate];
+    [copy release];
+}
+- (void)_mwSyncTimers {
+    [self _mwStopTimers];
+    _dur = 1.0 / [self _mwRate];
+    if (_invalidated || _paused || !_target || !_sel || ![_loops count]) return;
+    for (NSUInteger i = 0, n = [_loops count]; i < n; i++) {
+        NSRunLoop *rl = _loops[i];
+        NSSet *mset = _modes[i];
+        if (![mset count]) continue;
+        NSTimer *tm = [NSTimer timerWithTimeInterval:_dur target:self selector:@selector(_mwTick:) userInfo:nil repeats:YES];
+        [_timers addObject:tm];
+        for (NSString *m in mset) [rl addTimer:tm forMode:m];
+    }
+}
+- (void)setPaused:(BOOL)p {
+    if (_paused == p) return;
+    _paused = p;
+    if (!_invalidated) [self _mwSyncTimers];
+}
+- (void)setPreferredFramesPerSecond:(NSInteger)fps {
+    if (_fps == fps) return;
+    _fps = fps;
+    _dur = 1.0 / [self _mwRate];
+    if (!_invalidated && !_paused && [_loops count]) [self _mwSyncTimers];
+}
+- (void)setPreferredFrameRateRange:(CAFrameRateRange)range {
+    _range = range;
+    _dur = 1.0 / [self _mwRate];
+    if (!_invalidated && !_paused && [_loops count]) [self _mwSyncTimers];
 }
 - (void)_mwTick:(NSTimer *)t {
-    if (_paused || !_target || !_sel) return;
+    if (_invalidated || _paused || !_target || !_sel) return;
+    if ([_timers indexOfObjectIdenticalTo:t] == NSNotFound) return;
     _ts = CACurrentMediaTime();
     _dur = 1.0 / [self _mwRate];
     [[self retain] autorelease];
-    [_target performSelector:_sel withObject:self];
+    id tgt = [_target retain];
+    SEL sel = _sel;
+    ((void (*)(id, SEL, id))objc_msgSend)(tgt, sel, self);
+    [tgt release];
 }
 - (void)addToRunLoop:(NSRunLoop *)rl forMode:(NSRunLoopMode)mode {
-    if (_timer) return;
-    double rate = [self _mwRate];
-    _dur = 1.0 / rate;
-    _timer = [[NSTimer timerWithTimeInterval:_dur target:self selector:@selector(_mwTick:) userInfo:nil repeats:YES] retain];
-    [rl addTimer:_timer forMode:mode];
+    if (_invalidated || !rl) return;
+    NSString *m = mode ? [mode copy] : [NSDefaultRunLoopMode copy];
+    NSUInteger idx = [_loops indexOfObjectIdenticalTo:rl];
+    NSMutableSet *mset = nil;
+    if (idx == NSNotFound) {
+        mset = [[NSMutableSet alloc] init];
+        [_loops addObject:rl];
+        [_modes addObject:mset];
+        [mset release];
+    } else {
+        mset = _modes[idx];
+    }
+    if (![mset containsObject:m]) {
+        [mset addObject:m];
+        if (!_paused) [self _mwSyncTimers];
+    }
+    [m release];
 }
-- (void)removeFromRunLoop:(NSRunLoop *)rl forMode:(NSRunLoopMode)mode { [self invalidate]; }
-- (void)invalidate { [_timer invalidate]; [_timer release]; _timer = nil; [_target release]; _target = nil; }
+- (void)removeFromRunLoop:(NSRunLoop *)rl forMode:(NSRunLoopMode)mode {
+    if (_invalidated || !rl) return;
+    NSUInteger idx = [_loops indexOfObjectIdenticalTo:rl];
+    if (idx == NSNotFound) return;
+    NSString *m = mode ?: NSDefaultRunLoopMode;
+    NSMutableSet *mset = _modes[idx];
+    if (![mset containsObject:m]) return;
+    [mset removeObject:m];
+    if (![mset count]) {
+        [_loops removeObjectAtIndex:idx];
+        [_modes removeObjectAtIndex:idx];
+    }
+    [self _mwSyncTimers];
+}
+- (void)invalidate {
+    if (_invalidated) return;
+    _invalidated = YES;
+    [self _mwStopTimers];
+    [_loops removeAllObjects];
+    [_modes removeAllObjects];
+    [_target release];
+    _target = nil;
+    _sel = NULL;
+}
 @end

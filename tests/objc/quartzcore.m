@@ -137,6 +137,22 @@ static int fails;
 }
 @end
 
+@interface _AUD11DLTarget : NSObject
+@property (nonatomic) int ticks;
+@property (nonatomic) CFTimeInterval lastTs, lastDur, lastTargetTs;
+@property (nonatomic, copy) void (^onTick)(CADisplayLink *dl);
+- (void)step:(CADisplayLink *)dl;
+@end
+@implementation _AUD11DLTarget
+- (void)step:(CADisplayLink *)dl {
+    _ticks++;
+    _lastTs = dl.timestamp;
+    _lastDur = dl.duration;
+    _lastTargetTs = dl.targetTimestamp;
+    if (_onTick) _onTick(dl);
+}
+@end
+
 int main(void) {
     @autoreleasepool {
         /* CALayer.cornerCurve */
@@ -381,6 +397,163 @@ int main(void) {
             CFStringRef bmpTag = UTTypeCreatePreferredIdentifierForTag(CFSTR("public.filename-extension"), CFSTR("bmp"), NULL);
             CHECK([(NSString *)CFBridgingRelease(gifTag) isEqualToString:@"com.compuserve.gif"]);
             CHECK([(NSString *)CFBridgingRelease(bmpTag) isEqualToString:@"com.microsoft.bmp"]);
+        }
+
+        /* AUD-12: CATransform3D numeric IEEE-754 equality (+0.0/-0.0, rotations, scales, NaN, Inf, exact) */
+        {
+            CHECK(CATransform3DIsIdentity(CATransform3DIdentity));
+            CHECK(CATransform3DEqualToTransform(CATransform3DIdentity, CATransform3DIdentity));
+
+            /* Negative zeros in every off-diagonal slot must compare equal to +0.0 / identity */
+            CATransform3D negZeroId = CATransform3DIdentity;
+            negZeroId.m12 = -0.0; negZeroId.m13 = -0.0; negZeroId.m14 = -0.0;
+            negZeroId.m21 = -0.0; negZeroId.m23 = -0.0; negZeroId.m24 = -0.0;
+            negZeroId.m31 = -0.0; negZeroId.m32 = -0.0; negZeroId.m34 = -0.0;
+            negZeroId.m41 = -0.0; negZeroId.m42 = -0.0; negZeroId.m43 = -0.0;
+            CHECK(CATransform3DIsIdentity(negZeroId));
+            CHECK(CATransform3DEqualToTransform(negZeroId, CATransform3DIdentity));
+            CHECK(CATransform3DEqualToTransform(CATransform3DIdentity, negZeroId));
+
+            /* Translation, scale, rotation matrices and inverse concatenation */
+            CATransform3D tr = CATransform3DMakeTranslation(10.0, -20.0, 5.0);
+            CATransform3D trNeg = CATransform3DMakeTranslation(-10.0, 20.0, -5.0);
+            CHECK(!CATransform3DIsIdentity(tr));
+            CHECK(CATransform3DEqualToTransform(tr, CATransform3DMakeTranslation(10.0, -20.0, 5.0)));
+            CHECK(!CATransform3DEqualToTransform(tr, trNeg));
+            CHECK(CATransform3DIsIdentity(CATransform3DConcat(tr, trNeg)));
+
+            CATransform3D sc = CATransform3DMakeScale(2.0, 4.0, 0.5);
+            CATransform3D scInv = CATransform3DMakeScale(0.5, 0.25, 2.0);
+            CHECK(!CATransform3DIsIdentity(sc));
+            CHECK(CATransform3DIsIdentity(CATransform3DConcat(sc, scInv)));
+
+            /* 90-degree Z rotation (exact 0/1/-1) composed with -90-degree Z rotation -> identity (with -0.0) */
+            CATransform3D rot90 = CATransform3DIdentity;
+            rot90.m11 = 0.0; rot90.m12 = 1.0; rot90.m21 = -1.0; rot90.m22 = 0.0;
+            CATransform3D rotM90 = CATransform3DIdentity;
+            rotM90.m11 = 0.0; rotM90.m12 = -1.0; rotM90.m21 = 1.0; rotM90.m22 = 0.0;
+            CHECK(!CATransform3DIsIdentity(rot90));
+            CHECK(!CATransform3DEqualToTransform(rot90, rotM90));
+            CHECK(CATransform3DIsIdentity(CATransform3DConcat(rot90, rotM90)));
+
+            /* Exact equality: tiny non-zero delta must NOT be treated as equal (no epsilon) */
+            CATransform3D tiny = CATransform3DIdentity;
+            tiny.m41 = 1e-12;
+            CHECK(!CATransform3DIsIdentity(tiny));
+            CHECK(!CATransform3DEqualToTransform(tiny, CATransform3DIdentity));
+
+            /* IEEE-754 special values: NaN != NaN, +Inf == +Inf, +Inf != -Inf */
+            CATransform3D nanT = CATransform3DIdentity;
+            nanT.m11 = NAN;
+            CHECK(!CATransform3DIsIdentity(nanT));
+            CHECK(!CATransform3DEqualToTransform(nanT, nanT));
+
+            CATransform3D posInf = CATransform3DIdentity;
+            posInf.m41 = INFINITY;
+            CATransform3D negInf = CATransform3DIdentity;
+            negInf.m41 = -INFINITY;
+            CHECK(!CATransform3DIsIdentity(posInf));
+            CHECK(CATransform3DEqualToTransform(posInf, posInf));
+            CHECK(!CATransform3DEqualToTransform(posInf, negInf));
+        }
+
+        /* AUD-11: CADisplayLink pause (zero RunLoop wakeups), resume, FPS/range changes, multi-mode, reentrancy, invalidate */
+        {
+            extern void *CFRunLoopObserverCreateWithHandler(void *alloc, unsigned long activities, unsigned char repeats, long order, void (^b)(void *obs, unsigned long act));
+            extern void CFRunLoopAddObserver(CFRunLoopRef rl, void *obs, CFTypeRef mode);
+            extern void CFRunLoopRemoveObserver(CFRunLoopRef rl, void *obs, CFTypeRef mode);
+            extern void CFRunLoopObserverInvalidate(void *obs);
+
+            NSRunLoop *rl = [NSRunLoop currentRunLoop];
+            NSString *customMode = @"ScionAUD11CustomMode";
+            NSString *modeB = @"ScionAUD11ModeB";
+            __block int rlWakeups = 0;
+            void *obs = CFRunLoopObserverCreateWithHandler(NULL, 0x20 /* kCFRunLoopBeforeWaiting */, 1, 0, ^(void *o, unsigned long act) {
+                (void)o; (void)act;
+                rlWakeups++;
+            });
+            CFRunLoopAddObserver(CFRunLoopGetCurrent(), obs, kCFRunLoopCommonModes);
+
+            /* 1. Paused display link must NOT wake up the RunLoop or fire callbacks */
+            _AUD11DLTarget *t1 = [[_AUD11DLTarget alloc] init];
+            CADisplayLink *dl1 = [CADisplayLink displayLinkWithTarget:t1 selector:@selector(step:)];
+            dl1.preferredFramesPerSecond = 60;
+            dl1.paused = YES;
+            [dl1 addToRunLoop:rl forMode:customMode];
+            int w0 = rlWakeups;
+            [rl runMode:customMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.08]];
+            CHECK(t1.ticks == 0 && rlWakeups == w0);
+
+            /* 2. Resume fires ticks with valid timestamp/duration/targetTimestamp and real RunLoop wakeups */
+            dl1.paused = NO;
+            [rl runMode:customMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.06]];
+            [rl runMode:customMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.06]];
+            CHECK(t1.ticks >= 2 && rlWakeups >= w0 + 2 && t1.lastTs > 0.0 &&
+                  fabs(t1.lastDur - (1.0 / 60.0)) < 0.002 &&
+                  fabs(t1.lastTargetTs - (t1.lastTs + t1.lastDur)) < 1e-9);
+
+            /* 3. Pause again stops all RunLoop wakeups immediately */
+            dl1.paused = YES;
+            int ticksAtPause = t1.ticks;
+            int wPause = rlWakeups;
+            [rl runMode:customMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.08]];
+            CHECK(t1.ticks == ticksAtPause && rlWakeups == wPause);
+
+            /* 4. preferredFramesPerSecond and preferredFrameRateRange update duration dynamically */
+            dl1.preferredFramesPerSecond = 20;
+            CHECK(fabs(dl1.duration - (1.0 / 20.0)) < 1e-6);
+            CAFrameRateRange rng = { .minimum = 15.0f, .maximum = 30.0f, .preferred = 25.0f };
+            dl1.preferredFrameRateRange = rng;
+            CHECK(fabs(dl1.duration - (1.0 / 25.0)) < 1e-6);
+            dl1.paused = NO;
+            [rl runMode:customMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.06]];
+            CHECK(t1.ticks > ticksAtPause && fabs(t1.lastDur - (1.0 / 25.0)) < 1e-6);
+
+            /* 5. Multi-mode add + single-mode remove preserves the remaining mode (does NOT invalidate) */
+            [dl1 addToRunLoop:rl forMode:modeB];
+            [dl1 removeFromRunLoop:rl forMode:customMode];
+            int ticksBeforeRem = t1.ticks;
+            int wRem = rlWakeups;
+            [rl runMode:customMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.06]];
+            CHECK(t1.ticks == ticksBeforeRem && rlWakeups == wRem);
+            [rl runMode:modeB beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.06]];
+            CHECK(t1.ticks > ticksBeforeRem && rlWakeups > wRem);
+
+            /* 6. State changes inside callback: pause inside callback stops further ticks & wakeups */
+            __block int cbCount = 0;
+            t1.onTick = ^(CADisplayLink *dl) {
+                cbCount++;
+                dl.paused = YES;
+            };
+            [rl runMode:modeB beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.06]];
+            int wCbPause = rlWakeups;
+            [rl runMode:modeB beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.06]];
+            CHECK(cbCount == 1 && rlWakeups == wCbPause);
+            t1.onTick = nil;
+            [dl1 invalidate];
+
+            /* 7. Invalidate inside callback releases target cleanly and ignores subsequent add/resume */
+            __weak _AUD11DLTarget *weakT2 = nil;
+            CADisplayLink *dl2 = nil;
+            @autoreleasepool {
+                _AUD11DLTarget *t2 = [[_AUD11DLTarget alloc] init];
+                weakT2 = t2;
+                dl2 = [CADisplayLink displayLinkWithTarget:t2 selector:@selector(step:)];
+                dl2.preferredFramesPerSecond = 60;
+                t2.onTick = ^(CADisplayLink *dl) { [dl invalidate]; };
+                [dl2 addToRunLoop:rl forMode:modeB];
+                [rl runMode:modeB beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.06]];
+                t2 = nil;
+            }
+            CHECK(weakT2 == nil);
+            dl2.paused = NO;
+            [dl2 addToRunLoop:rl forMode:modeB];
+            int wInval = rlWakeups;
+            [rl runMode:modeB beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.06]];
+            CHECK(rlWakeups == wInval);
+
+            CFRunLoopRemoveObserver(CFRunLoopGetCurrent(), obs, kCFRunLoopCommonModes);
+            CFRunLoopObserverInvalidate(obs);
         }
 
         printf(fails ? "QUARTZCORE FAIL (%d)\n" : "QUARTZCORE OK\n", fails);
