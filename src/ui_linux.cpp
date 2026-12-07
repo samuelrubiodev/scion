@@ -16,6 +16,7 @@
 #include <png.h>
 #include <jpeglib.h>
 #include <algorithm>
+#include <cmath>
 #include <atomic>
 #include <condition_variable>
 #include <deque>
@@ -675,31 +676,49 @@ static uint32_t next_cp(const unsigned char *&s) {
     while (n-- && (*s & 0xC0) == 0x80) c = c << 6 | (*s++ & 0x3F);
     return c;
 }
-static A text_op(MwText *t) {
+static A text_op(MwText *t, size_t mask_cap) {
+    if (!t || !t->text || !std::isfinite(t->size) || t->size < 0.0f) return 0;
     std::lock_guard<std::mutex> l(g_tmu);
-    int px = std::max(1, (int)(t->size + 0.5f));
+    double dpx = (double)t->size + 0.5;
+    int px = dpx < 1.0 ? 1 : (dpx > 4096.0 ? 4096 : (int)dpx);
     FT_Face f = text_face(t->font, px, t->weight ? (int)t->weight : 400, t->flags & UI_TEXT_ITALIC, t->flags & UI_TEXT_MONO);
     if (!f) return 0;
-    int asc = (int)(f->size->metrics.ascender >> 6), desc = (int)(-f->size->metrics.descender >> 6);
+    int asc = std::max(0, (int)(f->size->metrics.ascender >> 6));
+    int desc = std::max(0, (int)(-f->size->metrics.descender >> 6));
     long width = 0;   /* 26.6 */
     for (const unsigned char *s = (const unsigned char *)t->text; s && *s;) {
         if (!FT_Load_Char(f, next_cp(s), FT_LOAD_DEFAULT)) width += f->glyph->advance.x;
     }
+    if (width < 0) width = 0;
+    uint64_t pad = (uint64_t)(px / 4 + 2);
+    uint64_t w64 = (uint64_t)((width + 63) >> 6) + 2ull * pad;
+    uint64_t h64 = (uint64_t)asc + (uint64_t)desc;
+    if (w64 > 32768ull || h64 > 32768ull || w64 * h64 > (64ull << 20)) return 0;
+    size_t cap = mask_cap;
+    if (t->mask && cap == 0 && t->w > 0 && t->h > 0 && (uint64_t)t->w * (uint64_t)t->h <= (64ull << 20))
+        cap = (size_t)t->w * (size_t)t->h;
     t->width = (float)width / 64; t->ascent = (float)asc; t->descent = (float)desc;
-    t->pad = (uint32_t)(px / 4 + 2);
-    t->w = (uint32_t)((width + 63) >> 6) + 2 * t->pad; t->h = (uint32_t)(asc + desc);
-    if (t->mask && t->w && t->h) {
-        memset(t->mask, 0, (size_t)t->w * t->h);
+    t->pad = (uint32_t)pad; t->w = (uint32_t)w64; t->h = (uint32_t)h64;
+    if (t->mask && w64 && h64) {
+        size_t need = (size_t)(w64 * h64);
+        if (cap < need) return -2;
+        memset(t->mask, 0, need);
         long pen = (long)t->pad << 6;
         for (const unsigned char *s = (const unsigned char *)t->text; *s;) {
             if (FT_Load_Char(f, next_cp(s), FT_LOAD_RENDER)) continue;
             FT_Bitmap &b = f->glyph->bitmap;
+            if (!b.buffer) { pen += f->glyph->advance.x; continue; }
             int x0 = (int)(pen >> 6) + f->glyph->bitmap_left, y0 = asc - f->glyph->bitmap_top;
-            for (unsigned r = 0; r < b.rows; r++) for (unsigned c = 0; c < b.width; c++) {
-                int x = x0 + (int)c, y = y0 + (int)r;
-                if (x < 0 || y < 0 || x >= (int)t->w || y >= (int)t->h) continue;
-                uint8_t v = b.buffer[r * b.pitch + c], &d = t->mask[(size_t)y * t->w + x];
-                if (v > d) d = v;
+            int pitch = b.pitch >= 0 ? b.pitch : -b.pitch;
+            for (unsigned r = 0; r < b.rows; r++) {
+                const uint8_t *row = b.pitch >= 0 ? (b.buffer + (size_t)r * (size_t)pitch)
+                                                  : (b.buffer + (size_t)(b.rows - 1 - r) * (size_t)pitch);
+                for (unsigned c = 0; c < b.width; c++) {
+                    int x = x0 + (int)c, y = y0 + (int)r;
+                    if (x < 0 || y < 0 || x >= (int)t->w || y >= (int)t->h) continue;
+                    uint8_t v = row[c], &d = t->mask[(size_t)y * t->w + x];
+                    if (v > d) d = v;
+                }
             }
             pen += f->glyph->advance.x;
         }
@@ -852,7 +871,7 @@ HCABI A hc_ui(A op, A a, A b, A c, A d, A e) {
         return r < 0 ? (d >= 3 ? 2 : d == 2 ? 1 : 0) : r;
     }
     case UI_FREE: free((void *)a); return 0;
-    case UI_TEXT: return text_op((MwText *)a);
+    case UI_TEXT: return text_op((MwText *)a, (size_t)b);
     case UI_FONT_ADD: return font_add((const char *)a, (char *)b, (size_t)c);
     case UI_IMAGE_DECODE: return image_decode((const void *)a, b, (MwImage *)c);
     case UI_IMAGE_ENCODE: { float q; memcpy(&q, &c, sizeof q); return image_encode((const MwImage *)a, b, q, (uint64_t *)d); }

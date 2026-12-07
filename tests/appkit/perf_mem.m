@@ -3,6 +3,7 @@
  * show/resize/close cycles, 200 control create/layout/draw/remove cycles, and a hidden-window idle check. */
 #import <AppKit/AppKit.h>
 #import <CoreText/CoreText.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdint.h>
 
@@ -185,6 +186,75 @@ int main(void) {
             double w2 = CTLineGetTypographicBounds(line1, NULL, NULL, NULL);
             CHECK(w1 > 20.0 && w1 == w2, "CoreText sparse advance_table width mismatch: w1=%.2f w2=%.2f", w1, w2);
             CFRelease(line1);
+        }
+
+        /* 2c. AUD-04a: UI_TEXT mask capacity, overflow, invalid size, and canary safety */
+        {
+            extern int64_t _scion_ui(int op, uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e);
+            typedef struct {
+                const char *font;
+                const char *text;
+                float size;
+                uint32_t weight;
+                uint32_t flags;
+                float width, ascent, descent;
+                uint32_t w, h, pad;
+                uint8_t *mask;
+            } TestMwText;
+            const int kUI_TEXT = 28; /* UI_TEXT enum value in uibridge.h */
+
+            /* Invalid sizes (negative, NaN, Inf) must fail cleanly */
+            TestMwText bad = {0};
+            bad.font = ".AppleSystemUIFont"; bad.text = "Check"; bad.size = -5.0f;
+            CHECK(_scion_ui(kUI_TEXT, (uint64_t)(uintptr_t)&bad, 0, 0, 0, 0) == 0, "UI_TEXT negative size rejected");
+            bad.size = NAN;
+            CHECK(_scion_ui(kUI_TEXT, (uint64_t)(uintptr_t)&bad, 0, 0, 0, 0) == 0, "UI_TEXT NaN size rejected");
+            bad.size = INFINITY;
+            CHECK(_scion_ui(kUI_TEXT, (uint64_t)(uintptr_t)&bad, 0, 0, 0, 0) == 0, "UI_TEXT Inf size rejected");
+
+            /* Measure a unique string to get real dimensions */
+            TestMwText tm = {0};
+            tm.font = ".AppleSystemUIFont"; tm.text = "AUD04a_Boundary_Text_123"; tm.size = 16.0f; tm.weight = 400;
+            int64_t mr = _scion_ui(kUI_TEXT, (uint64_t)(uintptr_t)&tm, 0, 0, 0, 0);
+            CHECK(mr == 1 && tm.w > 8 && tm.h > 8, "UI_TEXT measure succeeded (%ux%u)", tm.w, tm.h);
+
+            /* Render with insufficient mask_cap on cache miss: must return -2 and leave canary untouched */
+            uint8_t tiny[32];
+            memset(tiny, 0xA5, sizeof tiny);
+            TestMwText tSmall = tm;
+            tSmall.mask = tiny;
+            int64_t sr1 = _scion_ui(kUI_TEXT, (uint64_t)(uintptr_t)&tSmall, 4, 0, 0, 0);
+            int canaryIntact = 1;
+            for (size_t i = 0; i < sizeof tiny; i++) if (tiny[i] != 0xA5) { canaryIntact = 0; break; }
+            CHECK(sr1 == -2 && canaryIntact, "UI_TEXT miss rejects too-small mask_cap=4 without overflow (r=%lld)", (long long)sr1);
+
+            /* Render with exact capacity + trailing canary to populate host cache */
+            size_t need = (size_t)tm.w * (size_t)tm.h;
+            uint8_t *exactBuf = (uint8_t *)malloc(need + 16);
+            memset(exactBuf, 0x5A, need + 16);
+            TestMwText tOk = tm;
+            tOk.mask = exactBuf;
+            int64_t okr = _scion_ui(kUI_TEXT, (uint64_t)(uintptr_t)&tOk, (uint64_t)need, 0, 0, 0);
+            int tailIntact = 1;
+            for (size_t i = 0; i < 16; i++) if (exactBuf[need + i] != 0x5A) { tailIntact = 0; break; }
+            CHECK(okr == 1 && tailIntact, "UI_TEXT exact mask_cap=%zu succeeds without tail overwrite", need);
+            free(exactBuf);
+
+            /* Now cache is warm with mask: render with insufficient mask_cap on cache HIT must also return -2 */
+            memset(tiny, 0xA5, sizeof tiny);
+            TestMwText tHitSmall = tm;
+            tHitSmall.mask = tiny;
+            int64_t sr2 = _scion_ui(kUI_TEXT, (uint64_t)(uintptr_t)&tHitSmall, 4, 0, 0, 0);
+            canaryIntact = 1;
+            for (size_t i = 0; i < sizeof tiny; i++) if (tiny[i] != 0xA5) { canaryIntact = 0; break; }
+            CHECK(sr2 == -2 && canaryIntact, "UI_TEXT cache hit rejects too-small mask_cap=4 without overflow (r=%lld)", (long long)sr2);
+
+            /* Legacy cap=0 with zeroed w/h must also be rejected */
+            TestMwText tZeroCap = {0};
+            tZeroCap.font = ".AppleSystemUIFont"; tZeroCap.text = "AUD04a_Boundary_Text_123"; tZeroCap.size = 16.0f; tZeroCap.weight = 400;
+            tZeroCap.mask = tiny;
+            int64_t sr3 = _scion_ui(kUI_TEXT, (uint64_t)(uintptr_t)&tZeroCap, 0, 0, 0, 0);
+            CHECK(sr3 == -2, "UI_TEXT cap=0 with zeroed w/h rejected with -2 (r=%lld)", (long long)sr3);
         }
 
         /* 3. Idle check: hidden windows must not trigger spurious renders */
