@@ -82,11 +82,26 @@ static void mw_tt_swizzle(Class cls, SEL orig, SEL repl) {
 
 /* ======================================================================= Manager state (main thread) */
 static const void *kMWToolTipsAssocKey = &kMWToolTipsAssocKey;
+static const void *kMWToolTipViewIdKey = &kMWToolTipViewIdKey;
 static NSToolTipTag g_next_tip_tag = 1;
+static uint64_t g_next_tip_view_id = 1;
 static NSInteger g_tip_reg_count = 0;
 
 static id g_cur_tip_view = nil; /* weak */
+static uint64_t g_cur_tip_view_id = 0; /* monotonic identity, safe during dealloc and immune to address reuse */
 static NSToolTipTag g_cur_tip_tag = 0; /* > 0 for explicit rect, 0 for view.toolTip */
+
+static uint64_t mw_tooltip_view_id(NSView *v, BOOL create) {
+    if (!v) return 0;
+    NSNumber *num = objc_getAssociatedObject(v, kMWToolTipViewIdKey);
+    if (!num && create) {
+        uint64_t nid = g_next_tip_view_id++;
+        if (nid == 0) nid = g_next_tip_view_id++;
+        num = [NSNumber numberWithUnsignedLongLong:nid];
+        objc_setAssociatedObject(v, kMWToolTipViewIdKey, num, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    return num ? [num unsignedLongLongValue] : 0;
+}
 static NSPoint g_cur_local_pt;
 static NSPoint g_cur_win_pt;
 
@@ -126,6 +141,7 @@ static void mw_tooltip_clear_current(void) {
     mw_tooltip_cancel_timer();
     mw_tooltip_hide_popup();
     objc_storeWeak(&g_cur_tip_view, nil);
+    g_cur_tip_view_id = 0;
     g_cur_tip_tag = 0;
 }
 
@@ -206,9 +222,9 @@ static void mw_tooltip_timer_fired(NSTimer *t) {
     (void)t;
     mw_tooltip_cancel_timer();
     NSView *v = (NSView *)objc_loadWeakRetained(&g_cur_tip_view);
-    if (!v) {
-        g_cur_tip_tag = 0;
-        mw_tooltip_hide_popup();
+    if (!v || mw_tooltip_view_id(v, NO) != g_cur_tip_view_id) {
+        [v release];
+        mw_tooltip_clear_current();
         return;
     }
     NSWindow *w = v.window;
@@ -286,6 +302,7 @@ static void mw_tooltip_mouse_moved(NSWindow *w, NSEvent *e, BOOL exited) {
     if (!foundView) return;
 
     objc_storeWeak(&g_cur_tip_view, foundView);
+    g_cur_tip_view_id = mw_tooltip_view_id(foundView, YES);
     g_cur_tip_tag = foundTag;
     g_cur_local_pt = foundLocal;
     g_cur_win_pt = winPt;
@@ -307,7 +324,12 @@ static void mw_tooltip_window_hidden(NSWindow *w) {
 }
 
 static void mw_tooltip_view_invalidated(NSView *v) {
-    if (!v || (!g_tip_timer && !g_active_tip_text && !g_cur_tip_view)) return;
+    if (!v || (!g_tip_timer && !g_active_tip_text && !g_cur_tip_view_id)) return;
+    uint64_t vid = mw_tooltip_view_id(v, NO);
+    if (vid && vid == g_cur_tip_view_id) {
+        mw_tooltip_clear_current();
+        return;
+    }
     NSView *cur = (NSView *)objc_loadWeakRetained(&g_cur_tip_view);
     BOOL match = (cur && (cur == v || [cur isDescendantOf:v]));
     [cur release];
@@ -316,6 +338,7 @@ static void mw_tooltip_view_invalidated(NSView *v) {
 
 static void mw_tooltip_view_dealloc(NSView *v) {
     if (!v) return;
+    uint64_t vid = mw_tooltip_view_id(v, NO);
     if ([v.toolTip length] > 0 && g_tip_reg_count > 0) g_tip_reg_count--;
     NSMutableArray<_MWToolTipRect *> *arr = mw_view_tooltips(v, NO);
     if (arr) {
@@ -325,10 +348,9 @@ static void mw_tooltip_view_dealloc(NSView *v) {
         [arr removeAllObjects];
         objc_setAssociatedObject(v, kMWToolTipsAssocKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
-    NSView *cur = (NSView *)objc_loadWeakRetained(&g_cur_tip_view);
-    BOOL match = (cur == v);
-    [cur release];
-    if (match) mw_tooltip_clear_current();
+    if (vid) objc_setAssociatedObject(v, kMWToolTipViewIdKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    /* Never call objc_loadWeakRetained on `v` during its own dealloc; match by monotonic view ID. */
+    if (vid && vid == g_cur_tip_view_id) mw_tooltip_clear_current();
 }
 
 /* ======================================================================= Public NSView tooltip APIs */

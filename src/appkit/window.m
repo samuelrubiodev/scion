@@ -95,7 +95,7 @@ static const struct { const char *sel; NSString *const *name; } g_window_notes[]
     return self;
 }
 - (void)dealloc {
-    if (!_closed && _wid) ui(UI_WINDOW_SET, _wid, UI_W_CLOSE, 0, 0, 0);
+    if (_wid) { ui(UI_WINDOW_SET, _wid, UI_W_CLOSE, 0, 0, 0); _wid = 0; }
     [[NSNotificationCenter defaultCenter] removeObserver:(id)_delegate name:nil object:self];
     [_contentView _mwSetWindow:nil];
     [_contentView release]; [_title release]; [_inside release]; [_backgroundColor release]; [_contentViewController release];
@@ -334,12 +334,13 @@ static void set_size_limit(NSWindow *w, uint32_t wid, int what, NSSize s, CGFloa
 - (void)resignMainWindow { [self _mwPost:NSWindowDidResignMainNotification]; }
 - (void)close {
     if (_closed) return;
+    _closed = YES;
     [self retain];
     [self _mwPost:NSWindowWillCloseNotification];
     [_mouseDownView release]; _mouseDownView = nil;
-    _closed = YES; _isVisible = NO;
+    _isVisible = NO;
     [_contentView _mwDetachLayers]; /* Metal stops presenting before the host window goes */
-    ui(UI_WINDOW_SET, _wid, UI_W_CLOSE, 0, 0, 0);
+    if (_wid) { ui(UI_WINDOW_SET, _wid, UI_W_CLOSE, 0, 0, 0); _wid = 0; }
     [g_windows removeObjectIdenticalTo:self];
     if (_releasedWhenClosed) [self autorelease];
     [self release];
