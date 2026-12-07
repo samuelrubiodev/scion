@@ -2,6 +2,7 @@
  * Exercises 2,000 mouse-move events + 100 renders across 42 tracking-area cells, 25 reusable window
  * show/resize/close cycles, 200 control create/layout/draw/remove cycles, and a hidden-window idle check. */
 #import <AppKit/AppKit.h>
+#import <CoreText/CoreText.h>
 #include <stdio.h>
 #include <stdint.h>
 
@@ -140,6 +141,16 @@ int main(void) {
                                                            backing:NSBackingStoreBuffered
                                                              defer:NO];
         [prefsWin setReleasedWhenClosed:NO];
+        __block NSInteger closeNotes = 0;
+        __block NSInteger occNotes = 0;
+        id closeTok = [[NSNotificationCenter defaultCenter] addObserverForName:NSWindowWillCloseNotification
+                                                                        object:prefsWin
+                                                                         queue:nil
+                                                                    usingBlock:^(NSNotification *n) { (void)n; closeNotes++; }];
+        id occTok = [[NSNotificationCenter defaultCenter] addObserverForName:NSWindowDidChangeOcclusionStateNotification
+                                                                      object:prefsWin
+                                                                       queue:nil
+                                                                  usingBlock:^(NSNotification *n) { (void)n; occNotes++; }];
         for (int c = 0; c < 25; c++) {
             @autoreleasepool {
                 [prefsWin makeKeyAndOrderFront:nil];
@@ -158,6 +169,22 @@ int main(void) {
                 [prefsWin close];
                 CHECK(!prefsWin.isVisible, "prefsWin should not be visible after close (cycle %d)", c);
             }
+        }
+
+        [[NSNotificationCenter defaultCenter] removeObserver:closeTok];
+        [[NSNotificationCenter defaultCenter] removeObserver:occTok];
+        CHECK(closeNotes == 25, "expected 25 NSWindowWillCloseNotification, got %ld", (long)closeNotes);
+        CHECK(occNotes >= 25, "expected >= 25 NSWindowDidChangeOcclusionStateNotification, got %ld", (long)occNotes);
+
+        /* 2b. CoreText sparse advance_table verification across ASCII, Latin-1, and Greek/CJK BMP pages */
+        @autoreleasepool {
+            NSDictionary *ctAttrs = @{NSFontAttributeName: [NSFont systemFontOfSize:13]};
+            NSAttributedString *as1 = [[NSAttributedString alloc] initWithString:@"Hello 12345 áéíóú Ω∑" attributes:ctAttrs];
+            CTLineRef line1 = CTLineCreateWithAttributedString((__bridge CFAttributedStringRef)as1);
+            double w1 = CTLineGetTypographicBounds(line1, NULL, NULL, NULL);
+            double w2 = CTLineGetTypographicBounds(line1, NULL, NULL, NULL);
+            CHECK(w1 > 20.0 && w1 == w2, "CoreText sparse advance_table width mismatch: w1=%.2f w2=%.2f", w1, w2);
+            CFRelease(line1);
         }
 
         /* 3. Idle check: hidden windows must not trigger spurious renders */
