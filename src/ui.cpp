@@ -15,6 +15,7 @@
 #include <shellapi.h>
 #include <wincodec.h>
 #include <algorithm>
+#include <cmath>
 #include <atomic>
 #include <deque>
 #include <mutex>
@@ -1155,32 +1156,47 @@ static HFONT text_font(const char *name, int px, int weight, bool italic, bool m
     cache.push_back({key, f});
     return f;
 }
-static A text_op(MwText *t) {
+static A text_op(MwText *t, size_t mask_cap) {
+    if (!t || !t->text || !std::isfinite(t->size) || t->size < 0.0f) return 0;
     std::lock_guard<std::mutex> l(g_tmu);
     static HDC dc = CreateCompatibleDC(nullptr);
-    int px = (int)(t->size + 0.5f);
-    if (px < 1) px = 1;
+    double dpx = (double)t->size + 0.5;
+    int px = dpx < 1.0 ? 1 : (dpx > 4096.0 ? 4096 : (int)dpx);
     HFONT f = text_font(t->font, px, t->weight ? (int)t->weight : 400, t->flags & UI_TEXT_ITALIC, t->flags & UI_TEXT_MONO);
     HGDIOBJ old = SelectObject(dc, f);
     std::wstring s = wide(t->text);
     SIZE sz{}; GetTextExtentPoint32W(dc, s.c_str(), (int)s.size(), &sz);
     TEXTMETRICW tm{}; GetTextMetricsW(dc, &tm);
-    t->width = (float)sz.cx; t->ascent = (float)tm.tmAscent; t->descent = (float)tm.tmDescent;
-    t->pad = (uint32_t)(px / 4 + 2); /* overhang of italics and antialiasing */
-    t->w = (uint32_t)sz.cx + 2 * t->pad; t->h = (uint32_t)(tm.tmAscent + tm.tmDescent);
-    if (t->mask && t->w && t->h) {
+    uint64_t cx = sz.cx > 0 ? (uint64_t)sz.cx : 0ull;
+    uint64_t asc = tm.tmAscent > 0 ? (uint64_t)tm.tmAscent : 0ull;
+    uint64_t desc = tm.tmDescent > 0 ? (uint64_t)tm.tmDescent : 0ull;
+    uint64_t pad = (uint64_t)(px / 4 + 2); /* overhang of italics and antialiasing */
+    uint64_t w64 = cx + 2ull * pad, h64 = asc + desc;
+    if (w64 > 32768ull || h64 > 32768ull || w64 * h64 > (64ull << 20)) { SelectObject(dc, old); return 0; }
+    size_t cap = mask_cap;
+    if (t->mask && cap == 0 && t->w > 0 && t->h > 0 && (uint64_t)t->w * (uint64_t)t->h <= (64ull << 20))
+        cap = (size_t)t->w * (size_t)t->h;
+    t->width = (float)cx; t->ascent = (float)asc; t->descent = (float)desc;
+    t->pad = (uint32_t)pad; t->w = (uint32_t)w64; t->h = (uint32_t)h64;
+    if (t->mask && w64 && h64) {
+        size_t need = (size_t)(w64 * h64);
+        if (cap < need) { SelectObject(dc, old); return -2; }
         BITMAPINFO bi{}; bi.bmiHeader = {sizeof bi.bmiHeader, (LONG)t->w, -(LONG)t->h, 1, 32, BI_RGB};
         void *bits = nullptr;
         HBITMAP bm = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
-        if (bm) {
+        if (bm && bits) {
             HGDIOBJ ob = SelectObject(dc, bm);
-            memset(bits, 0, (size_t)t->w * t->h * 4);
+            memset(bits, 0, need * 4);
             SetBkMode(dc, TRANSPARENT); SetTextColor(dc, RGB(255, 255, 255)); SetTextAlign(dc, TA_LEFT | TA_TOP);
             TextOutW(dc, (int)t->pad, 0, s.c_str(), (int)s.size());
             GdiFlush();
             const uint8_t *p = (const uint8_t *)bits;
-            for (size_t i = 0, n = (size_t)t->w * t->h; i < n; i++) t->mask[i] = std::max(p[i * 4], std::max(p[i * 4 + 1], p[i * 4 + 2]));
+            for (size_t i = 0; i < need; i++) t->mask[i] = std::max(p[i * 4], std::max(p[i * 4 + 1], p[i * 4 + 2]));
             SelectObject(dc, ob); DeleteObject(bm);
+        } else {
+            if (bm) DeleteObject(bm);
+            SelectObject(dc, old);
+            return 0;
         }
     }
     SelectObject(dc, old);
@@ -1410,7 +1426,7 @@ A hc_ui(A op, A a, A b, A c, A d, A e) {
         return r;
     }
     case UI_FREE: free((void *)a); return 0;
-    case UI_TEXT: return text_op((MwText *)a);
+    case UI_TEXT: return text_op((MwText *)a, (size_t)b);
     case UI_FONT_ADD: return font_add((const char *)a, (char *)b, (size_t)c);
     case UI_IMAGE_DECODE: return image_decode((const void *)a, b, (MwImage *)c);
     case UI_IMAGE_ENCODE: { float q; memcpy(&q, &c, sizeof q); return image_encode((const MwImage *)a, b, q, (uint64_t *)d); }

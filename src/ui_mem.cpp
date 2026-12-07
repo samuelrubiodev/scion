@@ -6,6 +6,7 @@
 #include "uibridge.h"
 
 #include <algorithm>
+#include <cmath>
 #include <list>
 #include <mutex>
 #include <unordered_map>
@@ -67,6 +68,8 @@ static std::unordered_map<TextCacheKey, std::list<TextCacheEntry>::iterator, Tex
 static uint64_t g_tc_bytes = 0;
 static uint64_t g_tc_hits = 0;
 static uint64_t g_tc_misses = 0;
+static uint64_t g_tc_gen = 0;
+constexpr uint64_t kMaxMaskBytes = 64ull * 1024ull * 1024ull;
 
 static uint64_t tc_entry_bytes(const TextCacheEntry &e) {
     return (uint64_t)sizeof(TextCacheEntry) + e.key.font.size() + e.key.text.size() + e.mask.size();
@@ -86,24 +89,39 @@ static void tc_invalidate() {
     g_tc_map.clear();
     g_tc_lru.clear();
     g_tc_bytes = 0;
+    g_tc_gen++;
 }
 
-static A handle_text_cached(MwText *t) {
-    if (!t || !t->text) return hc_ui_hotkey(UI_TEXT, (A)(uintptr_t)t, 0, 0, 0, 0);
+static size_t resolve_mask_cap(const MwText *t, A cap_arg) {
+    if (!t || !t->mask) return 0;
+    if (cap_arg > 0) return (size_t)cap_arg;
+    /* Legacy fallback when caller omitted cap_arg: infer only if prior measure populated w*h safely. */
+    if (t->w > 0 && t->h > 0) {
+        uint64_t prod = (uint64_t)t->w * (uint64_t)t->h;
+        if (prod <= kMaxMaskBytes) return (size_t)prod;
+    }
+    return 0;
+}
+
+static A handle_text_cached(MwText *t, A cap_arg) {
+    if (!t || !t->text || !std::isfinite(t->size) || t->size < 0.0f) return 0;
+    size_t cap = resolve_mask_cap(t, cap_arg);
     size_t tlen = strnlen(t->text, kTextCacheMaxTextLen + 1);
     if (tlen > kTextCacheMaxTextLen) {
-        return hc_ui_hotkey(UI_TEXT, (A)(uintptr_t)t, 0, 0, 0, 0);
+        return hc_ui_hotkey(UI_TEXT, (A)(uintptr_t)t, (A)cap, 0, 0, 0);
     }
     TextCacheKey key;
     key.font = t->font ? t->font : "";
     key.text.assign(t->text, tlen);
-    int px = (int)(t->size + 0.5f);
-    key.px = px < 1 ? 1 : px;
+    double dpx = (double)t->size + 0.5;
+    key.px = dpx < 1.0 ? 1 : (dpx > 4096.0 ? 4096 : (int)dpx);
     key.weight = t->weight ? t->weight : 400u;
     key.flags = t->flags & (UI_TEXT_ITALIC | UI_TEXT_MONO);
 
+    uint64_t gen = 0;
     {
         std::lock_guard<std::mutex> l(g_tc_mu);
+        gen = g_tc_gen;
         auto it = g_tc_map.find(key);
         if (it != g_tc_map.end()) {
             auto lit = it->second;
@@ -117,7 +135,10 @@ static A handle_text_cached(MwText *t) {
             if (lit->has_mask) {
                 t->width = lit->width; t->ascent = lit->ascent; t->descent = lit->descent;
                 t->w = lit->w; t->h = lit->h; t->pad = lit->pad;
-                if (!lit->mask.empty()) memcpy(t->mask, lit->mask.data(), lit->mask.size());
+                if (!lit->mask.empty()) {
+                    if (cap < lit->mask.size()) return -2;
+                    memcpy(t->mask, lit->mask.data(), lit->mask.size());
+                }
                 g_tc_hits++;
                 return 1;
             }
@@ -125,13 +146,16 @@ static A handle_text_cached(MwText *t) {
         g_tc_misses++;
     }
 
-    A r = hc_ui_hotkey(UI_TEXT, (A)(uintptr_t)t, 0, 0, 0, 0);
+    A r = hc_ui_hotkey(UI_TEXT, (A)(uintptr_t)t, (A)cap, 0, 0, 0);
     if (r != 1) return r;
 
-    size_t mask_sz = (t->mask && t->w && t->h) ? (size_t)t->w * (size_t)t->h : 0;
-    if (mask_sz > kTextCacheMaxBytes / 4) return r;
+    uint64_t mask_sz64 = (t->mask && t->w && t->h) ? (uint64_t)t->w * (uint64_t)t->h : 0;
+    if (mask_sz64 > kTextCacheMaxBytes / 4) return r;
+    size_t mask_sz = (size_t)mask_sz64;
 
     std::lock_guard<std::mutex> l(g_tc_mu);
+    /* Discard result from cache if UI_FONT_ADD invalidated the cache concurrently */
+    if (g_tc_gen != gen) return r;
     auto it = g_tc_map.find(key);
     if (it != g_tc_map.end()) {
         auto lit = it->second;
@@ -354,7 +378,7 @@ HCABI A hc_ui(A op, A a, A b, A c, A d, A e) {
         return handle_mem_stats((MwMemStats *)a);
     }
     if (op == UI_TEXT) {
-        return handle_text_cached((MwText *)a);
+        return handle_text_cached((MwText *)a, b);
     }
     if (op == UI_FONT_ADD) {
         A r = hc_ui_hotkey(op, a, b, c, d, e);

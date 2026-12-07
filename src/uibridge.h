@@ -36,7 +36,7 @@ enum {
                             exists, 5 status item b's icon into MwImage *c -> 1, 6 trigger hotkey b -> 1 if registered), value */
     UI_RAW_NEXT,         /* MwRaw *out, timeout_ns: raw keyboard/mouse input (GCKeyboard, GCMouse) while the app is in front */
     UI_RAW_INJECT,       /* const MwRaw*: a synthetic raw event (tests) */
-    UI_TEXT,             /* MwText*: measures the text (mask == 0) or renders it into mask (w * h coverage bytes) -> 1 ok */
+    UI_TEXT,             /* MwText*, b = mask_cap bytes (when mask != 0): measures (mask == 0) or renders into mask -> 1 ok, -2 buffer too small, 0 fail */
     UI_IMAGE_DECODE,     /* const void *data, size, MwImage *out (pixels malloc'd by the host, UI_FREE) -> 1 ok */
     UI_IMAGE_ENCODE,     /* const MwImage*, type (UI_IMG_*), float quality, uint64_t *size out -> data (malloc'd, UI_FREE) | 0 */
     UI_PRESENT,          /* window id, const MwImage* (0: none): the window's client area shows these pixels (non-Metal windows) */
