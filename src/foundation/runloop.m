@@ -114,9 +114,11 @@ static BOOL mode_matches(NSSet *modes, NSString *m) {
     objc_setAssociatedObject(t, "mw_modes", old ? [old setByAddingObject:mode ?: NSDefaultRunLoopMode] : [NSSet setWithObject:mode ?: NSDefaultRunLoopMode], OBJC_ASSOCIATION_RETAIN);
     if ([_timers indexOfObjectIdenticalTo:t] == NSNotFound) [_timers addObject:t];
     _woken = YES; pthread_cond_signal(&_cv); pthread_mutex_unlock(&_m);
+    if (_isMain && _scion_main_wake) _scion_main_wake();
 }
 - (void)performBlock:(void (^)(void))b {
     pthread_mutex_lock(&_m); id c = [b copy]; [_blocks addObject:c]; [c release]; _woken = YES; pthread_cond_signal(&_cv); pthread_mutex_unlock(&_m);
+    if (_isMain && _scion_main_wake) _scion_main_wake();
 }
 - (void)_addObserver:(id)o { if (!_observers) _observers = [[NSMutableArray alloc] init]; if ([_observers indexOfObjectIdenticalTo:o] == NSNotFound) [_observers addObject:o]; }
 - (void)_removeObserver:(id)o { [_observers removeObjectIdenticalTo:o]; }
@@ -126,16 +128,31 @@ static BOOL mode_matches(NSSet *modes, NSString *m) {
 /* one pass: perform blocks, fire due timers, drain the main queue. Returns the number of things handled. */
 - (int)_pass {
     int n = 0;
+    NSTimeInterval t = now();
+    NSArray *blocks = nil;
+    NSArray *timers = nil;
+    BOOL anyInvalid = NO;
     pthread_mutex_lock(&_m);
-    NSArray *blocks = [[_blocks copy] autorelease]; [_blocks removeAllObjects];
-    NSArray *timers = [[_timers copy] autorelease];
+    if ([_blocks count]) { blocks = [[_blocks copy] autorelease]; [_blocks removeAllObjects]; }
+    if ([_timers count]) {
+        BOOL anyDue = NO;
+        for (NSTimer *x in _timers) {
+            if (![x isValid]) { anyInvalid = YES; }
+            else if ([x _fireTime] <= t) { anyDue = YES; break; }
+        }
+        if (anyDue) timers = [[_timers copy] autorelease];
+    }
     pthread_mutex_unlock(&_m);
     for (void (^b)(void) in blocks) { b(); n++; }
-    NSTimeInterval t = now();
-    for (NSTimer *x in timers) if (mode_matches(objc_getAssociatedObject(x, "mw_modes"), _mode) && [x _fireIfDue:t]) n++;
-    pthread_mutex_lock(&_m);
-    for (NSInteger i = (NSInteger)[_timers count] - 1; i >= 0; i--) if (![[_timers objectAtIndex:(NSUInteger)i] isValid]) [_timers removeObjectAtIndex:(NSUInteger)i];
-    pthread_mutex_unlock(&_m);
+    if (timers) {
+        for (NSTimer *x in timers) if (mode_matches(objc_getAssociatedObject(x, "mw_modes"), _mode) && [x _fireIfDue:t]) n++;
+        anyInvalid = YES;
+    }
+    if (anyInvalid) {
+        pthread_mutex_lock(&_m);
+        for (NSInteger i = (NSInteger)[_timers count] - 1; i >= 0; i--) if (![[_timers objectAtIndex:(NSUInteger)i] isValid]) [_timers removeObjectAtIndex:(NSUInteger)i];
+        pthread_mutex_unlock(&_m);
+    }
     if (_isMain) n += _scion_dispatch_drain_main();
     if (_isMain && _scion_ui_pump) n += _scion_ui_pump(); /* AppKit: window events while the app runs the run loop itself */
     if (n && [_observers count]) for (_MWRunLoopObserver *o in [[_observers copy] autorelease]) {
@@ -170,7 +187,7 @@ static BOOL mode_matches(NSSet *modes, NSString *m) {
         if (!_isMain && next > 1e299 && ![_blocks count]) break;           /* no sources: return immediately (NO) */
         if (t >= deadline || _stop) break;
         NSTimeInterval wait = (next < deadline ? next : deadline) - t;
-        if (_isMain && _scion_ui_pump && wait > 0.001) wait = 0.001;        /* AppKit: poll window events */
+        if (_isMain && _scion_ui_pump && wait > 0.05) wait = 0.05;          /* AppKit: fallback poll for window events */
         if (wait > 3600) wait = 3600;
         if (wait > 0) {
             struct timespec ts = {(int64_t)wait, (int64_t)((wait - (int64_t)wait) * 1e9)};
@@ -302,6 +319,7 @@ void CFRunLoopObserverInvalidate(void *obs) { ((_MWRunLoopObserver *)obs)->_vali
     NSArray *list = [[_obs copy] autorelease];
     pthread_mutex_unlock(&_m);
     NSString *n = [note name]; id obj = [note object];
+    BOOL hasDead = NO;
     for (__NSObserver *o in list) {
         if ((o->_name && ![o->_name isEqual:n]) || (o->_object && o->_object != obj)) continue;
         if (o->_block) {
@@ -311,7 +329,20 @@ void CFRunLoopObserverInvalidate(void *obs) { ((_MWRunLoopObserver *)obs)->_vali
         } else {
             id w = objc_loadWeakRetained(&o->_weak);
             if (w) { ((id (*)(id, SEL, id))objc_msgSend)(w, o->_sel, note); [w release]; }
+            else hasDead = YES;
         }
+    }
+    if (hasDead) {
+        pthread_mutex_lock(&_m);
+        for (NSInteger i = (NSInteger)[_obs count] - 1; i >= 0; i--) {
+            __NSObserver *o = [_obs objectAtIndex:(NSUInteger)i];
+            if (!o->_block) {
+                id w = objc_loadWeakRetained(&o->_weak);
+                if (!w) [_obs removeObjectAtIndex:(NSUInteger)i];
+                else [w release];
+            }
+        }
+        pthread_mutex_unlock(&_m);
     }
 }
 - (void)postNotificationName:(NSString *)n object:(id)o { [self postNotification:[NSNotification notificationWithName:n object:o userInfo:nil]]; }
