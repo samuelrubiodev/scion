@@ -557,8 +557,8 @@ static void area_vec_push(_MWAreaVec *vec, NSTrackingArea *a, NSView *v) {
         vec->buf = nb;
         vec->cap = ncap;
     }
-    vec->buf[vec->count].a = a;
-    vec->buf[vec->count].v = v;
+    vec->buf[vec->count].a = [a retain];
+    vec->buf[vec->count].v = [v retain];
     vec->count++;
 }
 
@@ -571,67 +571,131 @@ static void collect_areas(NSView *v, _MWAreaVec *out) {
         for (NSUInteger i = 0, n = [v->_subs count]; i < n; i++) collect_areas(v->_subs[i], out);
     }
 }
+static BOOL area_is_live(NSWindow *w, NSTrackingArea *a, NSView *v) {
+    return w && a && v && v->_win == w && !v.isHiddenOrHasHiddenAncestor &&
+           v->_areas && [v->_areas indexOfObjectIdenticalTo:a] != NSNotFound;
+}
 static NSEvent *area_event(NSEventType t, NSEvent *src, NSTrackingArea *a, NSWindow *w) {
     NSEvent *e = [NSEvent otherEventWithType:t location:src ? src.locationInWindow : NSZeroPoint modifierFlags:[NSEvent modifierFlags]
                                    timestamp:src ? src.timestamp : 0 windowNumber:w.windowNumber context:nil subtype:0 data1:0 data2:0];
     mw_event_set_area(e, a);
     return e;
 }
+/* Monotonic epoch bumped on every mw_tracking_update entry to detect reentrant calls from callbacks */
+static uint64_t g_tracking_epoch = 0;
+
+/* Snapshot and retain all NSTrackingArea* objects currently in `set` into a stack-backed array. */
+static NSUInteger snapshot_inside(NSMutableSet *set, NSTrackingArea **stack_buf, NSUInteger stack_cap, NSTrackingArea ***out_buf) {
+    NSUInteger n = [set count];
+    if (!n) { *out_buf = stack_buf; return 0; }
+    NSTrackingArea **buf = (n <= stack_cap) ? stack_buf : (NSTrackingArea **)malloc(n * sizeof(NSTrackingArea *));
+    if (!buf) { *out_buf = stack_buf; return 0; }
+    NSUInteger idx = 0;
+    for (NSTrackingArea *a in set) {
+        if (idx < n) buf[idx++] = [a retain];
+    }
+    *out_buf = buf;
+    return idx;
+}
+
 /* mouse moved inside the window (e) or left it (exited): mouseEntered:/mouseExited:/mouseMoved: for the tracking areas */
 void mw_tracking_update(NSWindow *w, NSEvent *e, BOOL exited) {
+    if (!w) return;
     NSMutableSet *inside = [w _mwInside];
     if (exited && ![inside count]) return;
+
+    [w retain];
+    [e retain];
+    uint64_t enter_epoch = ++g_tracking_epoch;
+
     _MWAreaVec areas;
     areas.buf = areas.stack; areas.count = 0; areas.cap = 128;
-    if (!exited) collect_areas([w _mwRootView], &areas);
-    if (!areas.count && ![inside count]) return;
-
     NSTrackingArea *now_stack[64];
     NSTrackingArea **now_areas = now_stack;
     NSUInteger now_n = 0, now_cap = 64;
-    NSValue *now_val_stack[64];
-    NSValue **now_vals = now_val_stack;
+
+    if (exited) {
+        NSTrackingArea *prev_stack[64];
+        NSTrackingArea **prev = prev_stack;
+        NSUInteger prev_n = snapshot_inside(inside, prev_stack, 64, &prev);
+        [inside removeAllObjects];
+        for (NSUInteger j = 0; j < prev_n; j++) {
+            NSTrackingArea *a = prev[j];
+            if ((a.options & NSTrackingMouseEnteredAndExited) && a.owner) {
+                [a.owner mouseExited:area_event(NSEventTypeMouseExited, e, a, w)];
+                if (g_tracking_epoch != enter_epoch) break;
+            }
+        }
+        for (NSUInteger j = 0; j < prev_n; j++) [prev[j] release];
+        if (prev != prev_stack) free(prev);
+        goto cleanup;
+    }
+
+    collect_areas([w _mwRootView], &areas);
+    if (!areas.count && ![inside count]) goto cleanup;
 
     NSPoint loc = e ? e.locationInWindow : NSZeroPoint;
     for (NSUInteger i = 0; i < areas.count; i++) {
         NSTrackingArea *a = areas.buf[i].a; NSView *v = areas.buf[i].v;
+        if (!area_is_live(w, a, v)) continue;
         NSRect r = (a.options & NSTrackingInVisibleRect) ? v.bounds : a.rect;
         NSPoint q = [v convertPoint:loc fromView:nil];
         if (!NSMouseInRect(q, r, v.isFlipped)) continue;
         if (now_n == now_cap) {
             NSUInteger ncap = now_cap * 2;
             NSTrackingArea **na = malloc(ncap * sizeof(NSTrackingArea *));
-            NSValue **nv = malloc(ncap * sizeof(NSValue *));
-            if (!na || !nv) { free(na); free(nv); continue; }
+            if (!na) continue;
             memcpy(na, now_areas, now_n * sizeof(NSTrackingArea *));
-            memcpy(nv, now_vals, now_n * sizeof(NSValue *));
             if (now_areas != now_stack) free(now_areas);
-            if (now_vals != now_val_stack) free(now_vals);
-            now_areas = na; now_vals = nv; now_cap = ncap;
+            now_areas = na; now_cap = ncap;
         }
-        NSValue *k = [NSValue valueWithPointer:a];
-        now_areas[now_n] = a;
-        now_vals[now_n] = k;
-        now_n++;
-        if (![inside containsObject:k] && (a.options & NSTrackingMouseEnteredAndExited)) [a.owner mouseEntered:area_event(NSEventTypeMouseEntered, e, a, w)];
-        if ((a.options & NSTrackingMouseMoved) && e.type == NSEventTypeMouseMoved && !(w.acceptsMouseMovedEvents && a.owner == [w firstResponder])) [a.owner mouseMoved:e];
+        now_areas[now_n++] = a;
+        if (![inside containsObject:a]) {
+            [inside addObject:a];
+            if ((a.options & NSTrackingMouseEnteredAndExited) && a.owner) {
+                [a.owner mouseEntered:area_event(NSEventTypeMouseEntered, e, a, w)];
+                if (g_tracking_epoch != enter_epoch) goto cleanup;
+            }
+        }
+        if (area_is_live(w, a, v) && (a.options & NSTrackingMouseMoved) && e && e.type == NSEventTypeMouseMoved &&
+            !(w.acceptsMouseMovedEvents && a.owner == [w firstResponder]) && a.owner) {
+            [a.owner mouseMoved:e];
+            if (g_tracking_epoch != enter_epoch) goto cleanup;
+        }
     }
+
     if ([inside count]) {
-        for (NSValue *k in [[inside copy] autorelease]) {
-            NSTrackingArea *a = [k pointerValue];
+        NSTrackingArea *prev_stack[64];
+        NSTrackingArea **prev = prev_stack;
+        NSUInteger prev_n = snapshot_inside(inside, prev_stack, 64, &prev);
+        for (NSUInteger j = 0; j < prev_n; j++) {
+            NSTrackingArea *a = prev[j];
             BOOL still_in = NO;
-            for (NSUInteger j = 0; j < now_n; j++) if (now_areas[j] == a) { still_in = YES; break; }
+            for (NSUInteger k = 0; k < now_n; k++) if (now_areas[k] == a) { still_in = YES; break; }
             if (still_in) continue;
+            [inside removeObject:a];
             BOOL alive = NO;
-            if (!exited) for (NSUInteger j = 0; j < areas.count; j++) if (areas.buf[j].a == a) { alive = YES; break; }
-            if ((alive || exited) && (a.options & NSTrackingMouseEnteredAndExited)) [a.owner mouseExited:area_event(NSEventTypeMouseExited, e, a, w)];
-            [inside removeObject:k];
+            for (NSUInteger k = 0; k < areas.count; k++) {
+                if (areas.buf[k].a == a && area_is_live(w, a, areas.buf[k].v)) { alive = YES; break; }
+            }
+            if (alive && (a.options & NSTrackingMouseEnteredAndExited) && a.owner) {
+                [a.owner mouseExited:area_event(NSEventTypeMouseExited, e, a, w)];
+                if (g_tracking_epoch != enter_epoch) break;
+            }
         }
+        for (NSUInteger j = 0; j < prev_n; j++) [prev[j] release];
+        if (prev != prev_stack) free(prev);
     }
-    for (NSUInteger j = 0; j < now_n; j++) [inside addObject:now_vals[j]];
+
+cleanup:
     if (now_areas != now_stack) free(now_areas);
-    if (now_vals != now_val_stack) free(now_vals);
+    for (NSUInteger i = 0; i < areas.count; i++) {
+        [areas.buf[i].a release];
+        [areas.buf[i].v release];
+    }
     if (areas.buf != areas.stack) free(areas.buf);
+    [e release];
+    [w release];
 }
 @implementation NSView
 + (void)initialize { }
@@ -827,6 +891,10 @@ static void spread(CGFloat delta, CGFloat *a, BOOL fa, CGFloat *b, BOOL fb, CGFl
 - (void)_mwSetWindow:(NSWindow *)w {
     if (w != _win) {
         [self viewWillMoveToWindow:w];
+        if (_win && _areas) {
+            NSMutableSet *inside = [_win _mwInside];
+            for (NSTrackingArea *a in _areas) [inside removeObject:a];
+        }
         if (_win && !w && [_layer respondsToSelector:@selector(_mwSetHostWindow:)]) [_layer _mwSetHostWindow:~0ull];
         _win = w;
         [self _mwBindLayer];
@@ -999,7 +1067,7 @@ static NSRect rect_of(NSPoint a, NSPoint b) { return NSMakeRect(fmin(a.x, b.x), 
 }
 - (NSArray *)trackingAreas { return _areas ? [[_areas copy] autorelease] : @[]; }
 - (void)addTrackingArea:(NSTrackingArea *)a { if (!_areas) _areas = [[NSMutableArray alloc] init]; [_areas addObject:a]; }
-- (void)removeTrackingArea:(NSTrackingArea *)a { [_areas removeObjectIdenticalTo:a]; }
+- (void)removeTrackingArea:(NSTrackingArea *)a { if (a && _win) [[_win _mwInside] removeObject:a]; [_areas removeObjectIdenticalTo:a]; }
 - (void)updateTrackingAreas { }
 - (void)addCursorRect:(NSRect)r cursor:(NSCursor *)c { }
 - (void)removeCursorRect:(NSRect)r cursor:(NSCursor *)c { }

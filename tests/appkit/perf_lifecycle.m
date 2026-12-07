@@ -245,6 +245,20 @@ static void settle_layout(NSWindow *w) {
     }
 }
 
+
+/* ---- AUD-02: Reentrant & mutating NSTrackingArea test views ---- */
+@interface MutatingTrackingView : NSView
+@property (nonatomic, copy) void (^onEnter)(MutatingTrackingView *v, NSEvent *e);
+@property (nonatomic, copy) void (^onMove)(MutatingTrackingView *v, NSEvent *e);
+@property (nonatomic, copy) void (^onExit)(MutatingTrackingView *v, NSEvent *e);
+@property (nonatomic) NSInteger enters, moves, exits;
+@end
+@implementation MutatingTrackingView
+- (void)mouseEntered:(NSEvent *)e { _enters++; if (_onEnter) _onEnter(self, e); }
+- (void)mouseMoved:(NSEvent *)e { _moves++; if (_onMove) _onMove(self, e); }
+- (void)mouseExited:(NSEvent *)e { _exits++; if (_onExit) _onExit(self, e); }
+@end
+
 int main(void) {
     @autoreleasepool {
         [NSApplication sharedApplication];
@@ -581,6 +595,125 @@ int main(void) {
                   cal.lastTrackingRect.size.width, cal.lastTrackingRect.size.height, (long)cal.hoveredIndex);
 
             [tw close];
+        }
+
+        /* ---- AUD-02: Tracking area callback mutation, reentrancy, deep tree, >128 areas ---- */
+        {
+            NSWindow *rw = [[NSWindow alloc] initWithContentRect:NSMakeRect(40, 40, 200, 200)
+                                                       styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable
+                                                         backing:NSBackingStoreBuffered defer:NO];
+            [rw orderFront:nil];
+
+            /* 1. Callback removes its own tracking area: must not fire mouseMoved/mouseExited or UAF */
+            MutatingTrackingView *selfRem = [[MutatingTrackingView alloc] initWithFrame:NSMakeRect(0, 0, 100, 100)];
+            NSTrackingArea *selfTA = [[NSTrackingArea alloc] initWithRect:selfRem.bounds
+                                                                  options:NSTrackingMouseEnteredAndExited | NSTrackingMouseMoved | NSTrackingActiveAlways
+                                                                    owner:selfRem userInfo:nil];
+            [selfRem addTrackingArea:selfTA];
+            __weak NSTrackingArea *weakSelfTA = selfTA;
+            selfRem.onEnter = ^(MutatingTrackingView *v, NSEvent *ev) {
+                (void)ev;
+                NSTrackingArea *ta = weakSelfTA;
+                if (ta) [v removeTrackingArea:ta];
+            };
+            [rw.contentView addSubview:selfRem];
+            selfTA = nil; /* owned only by selfRem._areas */
+
+            [rw sendEvent:mk_move(rw, NSMakePoint(50, 50))];
+            [rw sendEvent:mk_move(rw, NSMakePoint(150, 150))];
+            [rw orderOut:nil];
+            CHECK(selfRem.enters == 1 && selfRem.moves == 0 && selfRem.exits == 0 && weakSelfTA == nil,
+                  "self-removing tracking area does not fire move/exit or leak (en=%ld mv=%ld ex=%ld alive=%d)",
+                  (long)selfRem.enters, (long)selfRem.moves, (long)selfRem.exits, weakSelfTA != nil);
+            [selfRem removeFromSuperview];
+            [rw orderFront:nil];
+
+            /* 2. Callback removes & destroys sibling view + adds a new tracking area + mutates geometry */
+            MutatingTrackingView *vA = [[MutatingTrackingView alloc] initWithFrame:NSMakeRect(0, 0, 100, 100)];
+            MutatingTrackingView *vB = [[MutatingTrackingView alloc] initWithFrame:NSMakeRect(0, 0, 100, 100)];
+            NSTrackingArea *taA = [[NSTrackingArea alloc] initWithRect:NSZeroRect
+                                                               options:NSTrackingMouseEnteredAndExited | NSTrackingInVisibleRect | NSTrackingActiveAlways
+                                                                 owner:vA userInfo:nil];
+            NSTrackingArea *taB = [[NSTrackingArea alloc] initWithRect:NSZeroRect
+                                                               options:NSTrackingMouseEnteredAndExited | NSTrackingInVisibleRect | NSTrackingActiveAlways
+                                                                 owner:vB userInfo:nil];
+            [vA addTrackingArea:taA];
+            [vB addTrackingArea:taB];
+            [rw.contentView addSubview:vA];
+            [rw.contentView addSubview:vB];
+            __weak MutatingTrackingView *weakB = vB;
+            vA.onEnter = ^(MutatingTrackingView *v, NSEvent *ev) {
+                (void)ev;
+                MutatingTrackingView *b = weakB;
+                if (b) [b removeFromSuperview];
+                /* Add a new tracking area & mutate geometry during callback */
+                NSTrackingArea *extra = [[NSTrackingArea alloc] initWithRect:NSMakeRect(0, 0, 10, 10)
+                                                                     options:NSTrackingMouseEnteredAndExited | NSTrackingActiveAlways
+                                                                       owner:v userInfo:nil];
+                [v addTrackingArea:extra];
+                v.frame = NSMakeRect(0, 0, 120, 120);
+            };
+            vB = nil;
+            taB = nil;
+            @autoreleasepool {
+                [rw sendEvent:mk_move(rw, NSMakePoint(50, 50))];
+            }
+            CHECK(vA.enters == 1 && weakB == nil && [vA.trackingAreas count] == 2,
+                  "callback destroying sibling + adding area + changing frame is safe (en=%ld weakB=%d areas=%lu)",
+                  (long)vA.enters, weakB != nil, (unsigned long)[vA.trackingAreas count]);
+            [vA removeFromSuperview];
+
+            /* 3. Callback hides window + reentrant mouseMoved */
+            MutatingTrackingView *vHide = [[MutatingTrackingView alloc] initWithFrame:NSMakeRect(0, 0, 100, 100)];
+            NSTrackingArea *taHide = [[NSTrackingArea alloc] initWithRect:NSZeroRect
+                                                                  options:NSTrackingMouseEnteredAndExited | NSTrackingMouseMoved | NSTrackingInVisibleRect | NSTrackingActiveAlways
+                                                                    owner:vHide userInfo:nil];
+            [vHide addTrackingArea:taHide];
+            [rw.contentView addSubview:vHide];
+            __block BOOL didReenter = NO;
+            vHide.onEnter = ^(MutatingTrackingView *v, NSEvent *ev) {
+                (void)ev;
+                if (!didReenter) {
+                    didReenter = YES;
+                    [v.window sendEvent:mk_move(v.window, NSMakePoint(180, 180))]; /* reentrant move outside */
+                    [v.window orderOut:nil]; /* hide window inside callback */
+                }
+            };
+            [rw sendEvent:mk_move(rw, NSMakePoint(50, 50))];
+            CHECK(vHide.enters == 1 && vHide.exits == 1 && vHide.moves == 0,
+                  "reentrant move + orderOut inside mouseEntered: delivers single exit, no stale move (en=%ld ex=%ld mv=%ld)",
+                  (long)vHide.enters, (long)vHide.exits, (long)vHide.moves);
+            [vHide removeFromSuperview];
+            [rw orderFront:nil];
+
+            /* 4. Deep hierarchy (>64 levels) and >128 tracking areas (exceeds both stack buffers) */
+            NSView *cur = rw.contentView;
+            for (int d = 0; d < 72; d++) {
+                NSView *child = [[NSView alloc] initWithFrame:cur.bounds];
+                [cur addSubview:child];
+                cur = child;
+            }
+            NSMutableArray *manyViews = [NSMutableArray array];
+            for (int k = 0; k < 150; k++) {
+                MutatingTrackingView *mv = [[MutatingTrackingView alloc] initWithFrame:NSMakeRect(0, 0, 80, 80)];
+                NSTrackingArea *ta = [[NSTrackingArea alloc] initWithRect:NSZeroRect
+                                                                  options:NSTrackingMouseEnteredAndExited | NSTrackingInVisibleRect | NSTrackingActiveAlways
+                                                                    owner:mv userInfo:nil];
+                [mv addTrackingArea:ta];
+                [cur addSubview:mv];
+                [manyViews addObject:mv];
+            }
+            [rw sendEvent:mk_move(rw, NSMakePoint(40, 40))];
+            NSInteger enteredCount = 0;
+            for (MutatingTrackingView *mv in manyViews) if (mv.enters == 1) enteredCount++;
+            [rw sendEvent:mk_move(rw, NSMakePoint(150, 150))];
+            NSInteger exitedCount = 0;
+            for (MutatingTrackingView *mv in manyViews) if (mv.exits == 1) exitedCount++;
+            CHECK(enteredCount == 150 && exitedCount == 150,
+                  "deep hierarchy (72) + 150 tracking areas (>128 stack buf) enter/exit cleanly (%ld/%ld)",
+                  (long)enteredCount, (long)exitedCount);
+
+            [rw close];
         }
 
         printf(fails ? "PERF LIFECYCLE FAIL (%d)\n" : "PERF LIFECYCLE OK\n", fails);

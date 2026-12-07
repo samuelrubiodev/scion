@@ -346,7 +346,7 @@ static void mw_flush_tracking_updates(NSView *v) {
 
 - (void)_mwPerfRemoveTrackingArea:(NSTrackingArea *)a {
     if (a && self.window) {
-        [[self.window _mwInside] removeObject:[NSValue valueWithPointer:a]];
+        [[self.window _mwInside] removeObject:a];
     }
     [self _mwPerfRemoveTrackingArea:a];
 }
