@@ -51,6 +51,7 @@ TIS keyboard layout and UCKeyTranslate {arch} | TIS KEYBOARD OK      | 0   | - |
 ObjC/Foundation memory lifecycle {arch} | MEM LIFECYCLE OK     | 0   | - | mem_lifecycle_{arch}
 Multithreaded atomics, ObjC, GCD overcommit {arch} | MT ATOMICS OK        | 0   | - | mt_atomics_{arch}
 AppKit memory, rendering, tracking and idle {arch} | PERF MEM OK          | 0   | - | perf_mem_{arch}
+AppKit framework integration, subclasses and swizzling {arch} | FRAMEWORK INTEGRATION OK | 0   | - | framework_integration_{arch}
 CoreText, rich text {arch}         | CORETEXT OK          | 0   | - | coretext_{arch}
 Auto Layout {arch}                 | AUTOLAYOUT OK        | 0   | - | autolayout_{arch}
 Auto Layout (VFL) {arch}           | AUTOLAYOUT OK        | 0   | - | autolayout2_{arch}
