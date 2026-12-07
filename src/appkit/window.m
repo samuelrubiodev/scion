@@ -530,10 +530,45 @@ void mw_windows_update(void) {
 - (NSDictionary *)userInfo { return _userInfo; }
 @end
 
-static void collect_areas(NSView *v, NSMutableArray *out) {
-    if (v.isHidden) return;
-    for (NSTrackingArea *a in v.trackingAreas) [out addObject:@[a, v]];
-    for (NSView *s in v.subviews) collect_areas(s, out);
+/* ======================================================================= NSView */
+@interface NSView () {
+    NSMutableArray *_subs, *_areas, *_cons;
+    NSView *_super; NSWindow *_win;
+    BOOL _backing; /* the layer is ours (makeBackingLayer) */
+    NSMutableDictionary *_prio;
+}
+@end
+
+typedef struct { NSTrackingArea *a; NSView *v; } _MWAreaPair;
+typedef struct {
+    _MWAreaPair stack[128];
+    _MWAreaPair *buf;
+    NSUInteger count, cap;
+} _MWAreaVec;
+
+static void area_vec_push(_MWAreaVec *vec, NSTrackingArea *a, NSView *v) {
+    if (vec->count == vec->cap) {
+        NSUInteger ncap = vec->cap * 2;
+        _MWAreaPair *nb = malloc(ncap * sizeof(_MWAreaPair));
+        if (!nb) return;
+        memcpy(nb, vec->buf, vec->count * sizeof(_MWAreaPair));
+        if (vec->buf != vec->stack) free(vec->buf);
+        vec->buf = nb;
+        vec->cap = ncap;
+    }
+    vec->buf[vec->count].a = a;
+    vec->buf[vec->count].v = v;
+    vec->count++;
+}
+
+static void collect_areas(NSView *v, _MWAreaVec *out) {
+    if (!v || v.isHidden) return;
+    if (v->_areas) {
+        for (NSUInteger i = 0, n = [v->_areas count]; i < n; i++) area_vec_push(out, v->_areas[i], v);
+    }
+    if (v->_subs) {
+        for (NSUInteger i = 0, n = [v->_subs count]; i < n; i++) collect_areas(v->_subs[i], out);
+    }
 }
 static NSEvent *area_event(NSEventType t, NSEvent *src, NSTrackingArea *a, NSWindow *w) {
     NSEvent *e = [NSEvent otherEventWithType:t location:src ? src.locationInWindow : NSZeroPoint modifierFlags:[NSEvent modifierFlags]
@@ -544,38 +579,59 @@ static NSEvent *area_event(NSEventType t, NSEvent *src, NSTrackingArea *a, NSWin
 /* mouse moved inside the window (e) or left it (exited): mouseEntered:/mouseExited:/mouseMoved: for the tracking areas */
 void mw_tracking_update(NSWindow *w, NSEvent *e, BOOL exited) {
     NSMutableSet *inside = [w _mwInside];
-    NSMutableArray *areas = [NSMutableArray array];
-    if (!exited) collect_areas([w _mwRootView], areas);
-    NSMutableSet *now = [NSMutableSet set];
-    for (NSArray *p in areas) {
-        NSTrackingArea *a = p[0]; NSView *v = p[1];
+    if (exited && ![inside count]) return;
+    _MWAreaVec areas;
+    areas.buf = areas.stack; areas.count = 0; areas.cap = 128;
+    if (!exited) collect_areas([w _mwRootView], &areas);
+    if (!areas.count && ![inside count]) return;
+
+    NSTrackingArea *now_stack[64];
+    NSTrackingArea **now_areas = now_stack;
+    NSUInteger now_n = 0, now_cap = 64;
+    NSValue *now_val_stack[64];
+    NSValue **now_vals = now_val_stack;
+
+    NSPoint loc = e ? e.locationInWindow : NSZeroPoint;
+    for (NSUInteger i = 0; i < areas.count; i++) {
+        NSTrackingArea *a = areas.buf[i].a; NSView *v = areas.buf[i].v;
         NSRect r = (a.options & NSTrackingInVisibleRect) ? v.bounds : a.rect;
-        NSPoint q = [v convertPoint:e.locationInWindow fromView:nil];
+        NSPoint q = [v convertPoint:loc fromView:nil];
         if (!NSMouseInRect(q, r, v.isFlipped)) continue;
+        if (now_n == now_cap) {
+            NSUInteger ncap = now_cap * 2;
+            NSTrackingArea **na = malloc(ncap * sizeof(NSTrackingArea *));
+            NSValue **nv = malloc(ncap * sizeof(NSValue *));
+            if (!na || !nv) { free(na); free(nv); continue; }
+            memcpy(na, now_areas, now_n * sizeof(NSTrackingArea *));
+            memcpy(nv, now_vals, now_n * sizeof(NSValue *));
+            if (now_areas != now_stack) free(now_areas);
+            if (now_vals != now_val_stack) free(now_vals);
+            now_areas = na; now_vals = nv; now_cap = ncap;
+        }
         NSValue *k = [NSValue valueWithPointer:a];
-        [now addObject:k];
+        now_areas[now_n] = a;
+        now_vals[now_n] = k;
+        now_n++;
         if (![inside containsObject:k] && (a.options & NSTrackingMouseEnteredAndExited)) [a.owner mouseEntered:area_event(NSEventTypeMouseEntered, e, a, w)];
         if ((a.options & NSTrackingMouseMoved) && e.type == NSEventTypeMouseMoved && !(w.acceptsMouseMovedEvents && a.owner == [w firstResponder])) [a.owner mouseMoved:e];
     }
-    for (NSValue *k in [[inside copy] autorelease]) {
-        if ([now containsObject:k]) continue;
-        NSTrackingArea *a = [k pointerValue];
-        BOOL alive = NO;
-        if (!exited) for (NSArray *p in areas) if (p[0] == a) alive = YES;
-        if ((alive || exited) && (a.options & NSTrackingMouseEnteredAndExited)) [a.owner mouseExited:area_event(NSEventTypeMouseExited, e, a, w)];
-        [inside removeObject:k];
+    if ([inside count]) {
+        for (NSValue *k in [[inside copy] autorelease]) {
+            NSTrackingArea *a = [k pointerValue];
+            BOOL still_in = NO;
+            for (NSUInteger j = 0; j < now_n; j++) if (now_areas[j] == a) { still_in = YES; break; }
+            if (still_in) continue;
+            BOOL alive = NO;
+            if (!exited) for (NSUInteger j = 0; j < areas.count; j++) if (areas.buf[j].a == a) { alive = YES; break; }
+            if ((alive || exited) && (a.options & NSTrackingMouseEnteredAndExited)) [a.owner mouseExited:area_event(NSEventTypeMouseExited, e, a, w)];
+            [inside removeObject:k];
+        }
     }
-    for (id k in now) [inside addObject:k];
+    for (NSUInteger j = 0; j < now_n; j++) [inside addObject:now_vals[j]];
+    if (now_areas != now_stack) free(now_areas);
+    if (now_vals != now_val_stack) free(now_vals);
+    if (areas.buf != areas.stack) free(areas.buf);
 }
-
-/* ======================================================================= NSView */
-@interface NSView () {
-    NSMutableArray *_subs, *_areas, *_cons;
-    NSView *_super; NSWindow *_win;
-    BOOL _backing; /* the layer is ours (makeBackingLayer) */
-    NSMutableDictionary *_prio;
-}
-@end
 @implementation NSView
 + (void)initialize { }
 - (instancetype)init { return [self initWithFrame:NSZeroRect]; }
@@ -882,9 +938,22 @@ static void spread(CGFloat delta, CGFloat *a, BOOL fa, CGFloat *b, BOOL fb, CGFl
 }
 - (NSPoint)_mwToWindow:(NSPoint)p { for (NSView *v = self; v; v = v->_super) p = [v _mwToSuper:p]; return p; }
 - (NSPoint)_mwFromWindow:(NSPoint)p {
-    NSMutableArray *chain = [NSMutableArray array];
-    for (NSView *v = self; v; v = v->_super) [chain insertObject:v atIndex:0];
-    for (NSView *v in chain) p = [v _mwFromSuper:p];
+    NSView *stack[64];
+    NSView **chain = stack;
+    NSUInteger n = 0, cap = 64;
+    for (NSView *v = self; v; v = v->_super) {
+        if (n == cap) {
+            NSUInteger ncap = cap * 2;
+            NSView **nb = malloc(ncap * sizeof(NSView *));
+            if (!nb) break;
+            memcpy(nb, chain, n * sizeof(NSView *));
+            if (chain != stack) free(chain);
+            chain = nb; cap = ncap;
+        }
+        chain[n++] = v;
+    }
+    while (n > 0) p = [chain[--n] _mwFromSuper:p];
+    if (chain != stack) free(chain);
     return p;
 }
 - (NSPoint)convertPoint:(NSPoint)p fromView:(NSView *)v { return [self _mwFromWindow:v ? [v _mwToWindow:p] : p]; }
