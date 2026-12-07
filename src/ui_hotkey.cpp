@@ -353,62 +353,83 @@ static void win_fill_keystate(BYTE ks[256], uint32_t carbon_mods) {
 }
 
 static A handle_keyboard_op(A op, A ptr) {
-    if (op == 0) {
+    if (op == 0 || op == 2) {
         MwKeyLayoutInfo *out = reinterpret_cast<MwKeyLayoutInfo *>(ptr);
         if (!out) return -1;
         memset(out, 0, sizeof(*out));
-        HKL hkl = win_active_hkl();
-        if (!hkl) return 0;
 
-        WORD langid = LOWORD(reinterpret_cast<uintptr_t>(hkl));
-        WORD primary = PRIMARYLANGID(langid);
-        out->layout_id = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(hkl));
+        auto fill_win_hkl = [](HKL hkl, MwKeyLayoutInfo *dst) {
+            memset(dst, 0, sizeof(*dst));
+            WORD langid = LOWORD(reinterpret_cast<uintptr_t>(hkl));
+            WORD primary = PRIMARYLANGID(langid);
+            dst->layout_id = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(hkl));
 
-        /* Infer macOS keyboard geometry (40=ANSI, 41=ISO, 42=JIS) from host keyboard type & locale */
-        if (primary == LANG_JAPANESE) out->kbd_type = 42;
-        else if (primary == LANG_SPANISH || primary == LANG_FRENCH || primary == LANG_GERMAN ||
-                 primary == LANG_ITALIAN || primary == LANG_PORTUGUESE || primary == LANG_DUTCH ||
-                 primary == LANG_SWEDISH || primary == LANG_DANISH || primary == LANG_NORWEGIAN ||
-                 primary == LANG_FINNISH || primary == LANG_POLISH || primary == LANG_CZECH ||
-                 langid == 0x0809 /* en-GB */) {
-            out->kbd_type = 41;
-        } else {
-            out->kbd_type = 40;
+            if (primary == LANG_JAPANESE) dst->kbd_type = 42;
+            else if (primary == LANG_SPANISH || primary == LANG_FRENCH || primary == LANG_GERMAN ||
+                     primary == LANG_ITALIAN || primary == LANG_PORTUGUESE || primary == LANG_DUTCH ||
+                     primary == LANG_SWEDISH || primary == LANG_DANISH || primary == LANG_NORWEGIAN ||
+                     primary == LANG_FINNISH || primary == LANG_POLISH || primary == LANG_CZECH ||
+                     langid == 0x0809 /* en-GB */) {
+                dst->kbd_type = 41;
+            } else {
+                dst->kbd_type = 40;
+            }
+
+            BYTE ks[256] = {0};
+            WCHAR probe[4] = {0};
+            UINT vkA = MapVirtualKeyExW(0x1E, MAPVK_VSC_TO_VK_EX, hkl);
+            int pr = vkA ? ToUnicodeEx(vkA, 0x1E, ks, probe, 4, 0x04, hkl) : 0;
+            dst->is_ascii_capable = (pr == 1 && probe[0] >= 0x20 && probe[0] <= 0x7E) ? 1 : 0;
+
+            const char *known_id = nullptr;
+            switch (langid) {
+                case 0x0409: known_id = "com.apple.keylayout.US"; break;
+                case 0x0809: known_id = "com.apple.keylayout.British"; break;
+                case 0x040A: case 0x0C0A: known_id = "com.apple.keylayout.Spanish-ISO"; break;
+                case 0x080A: known_id = "com.apple.keylayout.LatinAmerican"; break;
+                case 0x040C: known_id = "com.apple.keylayout.French"; break;
+                case 0x0407: known_id = "com.apple.keylayout.German"; break;
+                case 0x0410: known_id = "com.apple.keylayout.Italian"; break;
+                case 0x0416: case 0x0816: known_id = "com.apple.keylayout.Portuguese"; break;
+                default: break;
+            }
+            if (known_id) {
+                snprintf(dst->source_id, sizeof(dst->source_id), "%s", known_id);
+            } else {
+                snprintf(dst->source_id, sizeof(dst->source_id), "org.scion.keylayout.win32.%04x", (unsigned)langid);
+            }
+
+            WCHAR wname[128] = {0};
+            if (GetLocaleInfoW(MAKELCID(langid, SORT_DEFAULT), LOCALE_SLOCALIZEDDISPLAYNAME, wname, 128) > 0) {
+                WideCharToMultiByte(CP_UTF8, 0, wname, -1, dst->localized_name, sizeof(dst->localized_name), nullptr, nullptr);
+            } else {
+                snprintf(dst->localized_name, sizeof(dst->localized_name), "Keyboard (%04x)", (unsigned)langid);
+            }
+        };
+
+        HKL active = win_active_hkl();
+        if (!active) return 0;
+        fill_win_hkl(active, out);
+        if (op == 0 || out->is_ascii_capable) return 1;
+
+        /* op == 2 (TISCopyCurrentASCIICapableKeyboardLayoutInputSource): active layout is non-ASCII.
+         * Enumerate real installed Windows keyboard layouts via GetKeyboardLayoutList and pick the first ASCII-capable one. */
+        int n = GetKeyboardLayoutList(0, nullptr);
+        if (n > 0) {
+            std::vector<HKL> list(static_cast<size_t>(n));
+            int got = GetKeyboardLayoutList(n, list.data());
+            for (int i = 0; i < got; i++) {
+                if (!list[i] || list[i] == active) continue;
+                MwKeyLayoutInfo cand{};
+                fill_win_hkl(list[i], &cand);
+                if (cand.is_ascii_capable) {
+                    *out = cand;
+                    return 1;
+                }
+            }
         }
-
-        /* Probe ASCII capability by checking physical A (scancode 0x1E) on this HKL */
-        BYTE ks[256] = {0};
-        WCHAR probe[4] = {0};
-        UINT vkA = MapVirtualKeyExW(0x1E, MAPVK_VSC_TO_VK_EX, hkl);
-        int pr = vkA ? ToUnicodeEx(vkA, 0x1E, ks, probe, 4, 0x04, hkl) : 0;
-        out->is_ascii_capable = (pr == 1 && probe[0] >= 0x20 && probe[0] <= 0x7E) ? 1 : 0;
-
-        /* Map well-known KLIDs / langids to standard TIS source IDs; otherwise synthesize from real HKL */
-        const char *known_id = nullptr;
-        switch (langid) {
-            case 0x0409: known_id = "com.apple.keylayout.US"; break;
-            case 0x0809: known_id = "com.apple.keylayout.British"; break;
-            case 0x040A: case 0x0C0A: known_id = "com.apple.keylayout.Spanish-ISO"; break;
-            case 0x080A: known_id = "com.apple.keylayout.LatinAmerican"; break;
-            case 0x040C: known_id = "com.apple.keylayout.French"; break;
-            case 0x0407: known_id = "com.apple.keylayout.German"; break;
-            case 0x0410: known_id = "com.apple.keylayout.Italian"; break;
-            case 0x0416: case 0x0816: known_id = "com.apple.keylayout.Portuguese"; break;
-            default: break;
-        }
-        if (known_id) {
-            snprintf(out->source_id, sizeof(out->source_id), "%s", known_id);
-        } else {
-            snprintf(out->source_id, sizeof(out->source_id), "org.scion.keylayout.win32.%04x", (unsigned)langid);
-        }
-
-        WCHAR wname[128] = {0};
-        if (GetLocaleInfoW(MAKELCID(langid, SORT_DEFAULT), LOCALE_SLOCALIZEDDISPLAYNAME, wname, 128) > 0) {
-            WideCharToMultiByte(CP_UTF8, 0, wname, -1, out->localized_name, sizeof(out->localized_name), nullptr, nullptr);
-        } else {
-            snprintf(out->localized_name, sizeof(out->localized_name), "Keyboard (%04x)", (unsigned)langid);
-        }
-        return 1;
+        memset(out, 0, sizeof(*out));
+        return 0;
     }
 
     if (op == 1) {
@@ -493,12 +514,57 @@ static A handle_keyboard_op(A op, A ptr) {
 static std::mutex g_x11_kbd_mu;
 static Display *g_x11_kbd_dpy = nullptr;
 
+extern "C" unsigned long scion_x11_begin_error_capture(Display *dpy);
+extern "C" int scion_x11_end_error_capture(Display *dpy, unsigned long serial);
+
+static int g_xkb_ev_base = -1;
+static bool g_xkb_events_selected = false;
+
 static Display *x11_kbd_display() {
     if (!g_x11_kbd_dpy) {
         const char *disp = getenv("DISPLAY");
         if (disp && disp[0]) g_x11_kbd_dpy = XOpenDisplay(disp);
+        if (g_x11_kbd_dpy) {
+            int op = 0, ev = 0, err = 0, maj = XkbMajorVersion, min = XkbMinorVersion;
+            if (XkbQueryExtension(g_x11_kbd_dpy, &op, &ev, &err, &maj, &min)) {
+                g_xkb_ev_base = ev;
+                XkbSelectEvents(g_x11_kbd_dpy, XkbUseCoreKbd,
+                                XkbNewKeyboardNotifyMask | XkbMapNotifyMask | XkbStateNotifyMask,
+                                XkbNewKeyboardNotifyMask | XkbMapNotifyMask | XkbStateNotifyMask);
+                g_xkb_events_selected = true;
+            }
+        }
     }
     return g_x11_kbd_dpy;
+}
+
+/* On-demand drain of pending XKB/MappingNotify events (zero background polling). */
+static void x11_kbd_refresh_if_changed(Display *dpy) {
+    if (!dpy) return;
+    bool need_reload = false;
+    while (XPending(dpy) > 0) {
+        XEvent ev;
+        XNextEvent(dpy, &ev);
+        if (ev.type == MappingNotify) {
+            XRefreshKeyboardMapping(&ev.xmapping);
+        } else if (g_xkb_events_selected && ev.type == g_xkb_ev_base) {
+            XkbEvent *xev = reinterpret_cast<XkbEvent *>(&ev);
+            if (xev->any.xkb_type == XkbMapNotify) {
+                XkbRefreshKeyboardMapping(&xev->map);
+            } else if (xev->any.xkb_type == XkbNewKeyboardNotify) {
+                need_reload = true;
+            }
+        }
+    }
+    if (need_reload) {
+        XkbDescPtr d = XkbGetMap(dpy, XkbAllClientInfoMask, XkbUseCoreKbd);
+        if (d) XkbFreeKeyboard(d, 0, True);
+        XMappingEvent fake{};
+        fake.type = MappingNotify;
+        fake.display = dpy;
+        fake.request = MappingKeyboard;
+        XRefreshKeyboardMapping(&fake);
+    }
 }
 
 static uint32_t keysym_to_unicode(KeySym ks) {
@@ -575,40 +641,61 @@ static A handle_keyboard_op(A op, A ptr) {
     std::lock_guard<std::mutex> lk(g_x11_kbd_mu);
     Display *dpy = x11_kbd_display();
     if (!dpy) return 0; /* headless / no X11 display */
+    x11_kbd_refresh_if_changed(dpy);
 
-    if (op == 0) {
+    if (op == 0 || op == 2) {
         MwKeyLayoutInfo *out = reinterpret_cast<MwKeyLayoutInfo *>(ptr);
         if (!out) return -1;
         memset(out, 0, sizeof(*out));
 
         XkbStateRec st = {};
-        unsigned group = 0;
-        if (XkbGetState(dpy, XkbUseCoreKbd, &st) == Success) group = st.group;
+        unsigned active_group = 0;
+        if (XkbGetState(dpy, XkbUseCoreKbd, &st) == Success) active_group = st.group;
 
-        std::string gname = "X11";
         XkbDescPtr desc = XkbGetMap(dpy, 0, XkbUseCoreKbd);
-        if (desc) {
-            if (XkbGetNames(dpy, XkbGroupNamesMask, desc) == Success && desc->names && group < XkbNumKbdGroups && desc->names->groups[group] != None) {
-                char *nm = XGetAtomName(dpy, desc->names->groups[group]);
-                if (nm) { gname = nm; XFree(nm); }
+        if (desc) XkbGetNames(dpy, XkbGroupNamesMask, desc);
+
+        auto fill_x11_group = [&](unsigned grp, MwKeyLayoutInfo *dst) -> bool {
+            memset(dst, 0, sizeof(*dst));
+            std::string gname = "X11";
+            bool has_name = false;
+            if (desc && desc->names && grp < XkbNumKbdGroups && desc->names->groups[grp] != None) {
+                char *nm = XGetAtomName(dpy, desc->names->groups[grp]);
+                if (nm) { gname = nm; XFree(nm); has_name = true; }
             }
-            XkbFreeKeyboard(desc, 0, True);
+            KeySym ksA = XkbKeycodeToKeysym(dpy, static_cast<KeyCode>(0x1E + 8), grp, 0);
+            if (!has_name && ksA == NoSymbol) return false;
+            uint32_t uA = keysym_to_unicode(ksA);
+
+            uint64_t h = 1469598103934665603ULL ^ grp;
+            for (unsigned char ch : gname) { h ^= ch; h *= 1099511628211ULL; }
+            dst->layout_id = (h & ~0x3ULL) | (grp & 0x3ULL);
+            dst->kbd_type = (gname.find("Spanish") != std::string::npos || gname.find("French") != std::string::npos ||
+                             gname.find("German") != std::string::npos || gname.find("UK") != std::string::npos) ? 41 : 40;
+            dst->is_ascii_capable = (uA >= 0x20 && uA <= 0x7E) ? 1 : 0;
+            snprintf(dst->source_id, sizeof(dst->source_id), "org.scion.keylayout.x11.%u", grp);
+            snprintf(dst->localized_name, sizeof(dst->localized_name), "%s", gname.c_str());
+            return true;
+        };
+
+        fill_x11_group(active_group, out);
+        if (op == 0 || out->is_ascii_capable) {
+            if (desc) XkbFreeKeyboard(desc, 0, True);
+            return 1;
         }
 
-        /* Encode group + hash of group name as layout_id so layout switches invalidate caches */
-        uint64_t h = 1469598103934665603ULL ^ group;
-        for (unsigned char ch : gname) { h ^= ch; h *= 1099511628211ULL; }
-        out->layout_id = (h & ~0x3ULL) | (group & 0x3ULL);
-        out->kbd_type = (gname.find("Spanish") != std::string::npos || gname.find("French") != std::string::npos ||
-                         gname.find("German") != std::string::npos || gname.find("UK") != std::string::npos) ? 41 : 40;
-
-        KeySym ksA = XkbKeycodeToKeysym(dpy, static_cast<KeyCode>(0x1E + 8), group, 0);
-        uint32_t uA = keysym_to_unicode(ksA);
-        out->is_ascii_capable = (uA >= 0x20 && uA <= 0x7E) ? 1 : 0;
-
-        snprintf(out->source_id, sizeof(out->source_id), "org.scion.keylayout.x11.%u", group);
-        snprintf(out->localized_name, sizeof(out->localized_name), "%s", gname.c_str());
-        return 1;
+        for (unsigned g = 0; g < XkbNumKbdGroups; g++) {
+            if (g == active_group) continue;
+            MwKeyLayoutInfo cand{};
+            if (fill_x11_group(g, &cand) && cand.is_ascii_capable) {
+                *out = cand;
+                if (desc) XkbFreeKeyboard(desc, 0, True);
+                return 1;
+            }
+        }
+        if (desc) XkbFreeKeyboard(desc, 0, True);
+        memset(out, 0, sizeof(*out));
+        return 0;
     }
 
     if (op == 1) {
@@ -699,12 +786,7 @@ static std::mutex g_x11_hk_init_mu;
 static Display *g_x11_hk_dpy = nullptr;
 static int g_x11_wake_pipe[2] = {-1, -1};
 static std::atomic<bool> g_x11_hk_running{false};
-static std::atomic<int> g_x11_grab_err{0};
 
-static int x11_grab_err_handler(Display *, XErrorEvent *ev) {
-    g_x11_grab_err.store(ev ? ev->error_code : 1);
-    return 0;
-}
 
 static uint32_t ui_mods_to_x11(uint32_t m) {
     uint32_t xm = 0;
@@ -836,22 +918,20 @@ static A handle_hotkey_op(A a, A b, A c, A d) {
 
         Window root = DefaultRootWindow(g_x11_hk_dpy);
         static const unsigned lock_masks[4] = {0, LockMask, Mod2Mask, LockMask | Mod2Mask};
-        g_x11_grab_err.store(0);
-        int (*prev_err)(Display *, XErrorEvent *) = XSetErrorHandler(x11_grab_err_handler);
+        unsigned long cap_serial = scion_x11_begin_error_capture(g_x11_hk_dpy);
         for (unsigned lm : lock_masks) {
             XGrabKey(g_x11_hk_dpy, static_cast<int>(xkc), xmods | lm, root, False, GrabModeAsync, GrabModeAsync);
         }
-        XSync(g_x11_hk_dpy, False);
-        XSetErrorHandler(prev_err);
+        int grab_err = scion_x11_end_error_capture(g_x11_hk_dpy, cap_serial);
 
-        if (g_x11_grab_err.load() != 0) {
+        if (grab_err != 0) {
             for (unsigned lm : lock_masks) {
                 XUngrabKey(g_x11_hk_dpy, static_cast<int>(xkc), xmods | lm, root);
             }
             XFlush(g_x11_hk_dpy);
             if (kb_diag_on()) {
                 fprintf(stderr, "[kb-diag] host XGrabKey failed (err=%d) id=%u mac_key=0x%x\n",
-                        g_x11_grab_err.load(), id, mac_key);
+                        grab_err, id, mac_key);
                 fflush(stderr);
             }
             return 0;

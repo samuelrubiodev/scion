@@ -6,6 +6,8 @@
 #include <stdio.h>
 #include <stdarg.h>
 #include <stdlib.h>
+#include <pthread.h>
+#include <stdatomic.h>
 #include <string.h>
 #include <errno.h>
 #include <unistd.h>
@@ -296,10 +298,11 @@ typedef struct {
 #define MW_TYPE_EVENT_HOTKEY_ID 0x686B6964u /* 'hkid' */
 
 static char g_event_target[16];
+static pthread_mutex_t g_carbon_mu = PTHREAD_MUTEX_INITIALIZER;
 static MwCarbonHandler g_carbon_handlers[MW_MAX_CARBON_HANDLERS];
 static MwCarbonHotKey g_carbon_hotkeys[MW_MAX_CARBON_HOTKEYS];
 static uint32_t g_next_host_hk_id = 1;
-static int g_active_hk_count = 0;
+static _Atomic int g_active_hk_count = 0;
 static int g_kb_diag_init = -1;
 
 static int kb_diag_on(void) {
@@ -334,7 +337,9 @@ static void apply_event_specs(MwCarbonHandler *slot, unsigned long n, const void
 }
 
 int InstallEventHandler(void *target, void *handler, unsigned long n, const void *types, void *user, void **out) {
+    (void)target;
     if (!handler) return -50;
+    pthread_mutex_lock(&g_carbon_mu);
     for (int i = 0; i < MW_MAX_CARBON_HANDLERS; i++) {
         if (!g_carbon_handlers[i].active) {
             memset(&g_carbon_handlers[i], 0, sizeof(MwCarbonHandler));
@@ -342,43 +347,55 @@ int InstallEventHandler(void *target, void *handler, unsigned long n, const void
             g_carbon_handlers[i].fn = (MwCarbonEventHandlerUPP)handler;
             g_carbon_handlers[i].user = user;
             apply_event_specs(&g_carbon_handlers[i], n, types, 1);
+            int wp = g_carbon_handlers[i].wants_hotkey_pressed;
+            int wr = g_carbon_handlers[i].wants_hotkey_released;
             if (out) *out = &g_carbon_handlers[i];
+            pthread_mutex_unlock(&g_carbon_mu);
             if (kb_diag_on()) {
-                fprintf(stderr, "[kb-diag] InstallEventHandler slot=%d pressed=%d released=%d\n",
-                        i, g_carbon_handlers[i].wants_hotkey_pressed, g_carbon_handlers[i].wants_hotkey_released);
+                fprintf(stderr, "[kb-diag] InstallEventHandler slot=%d pressed=%d released=%d\n", i, wp, wr);
                 fflush(stderr);
             }
             return 0;
         }
     }
+    pthread_mutex_unlock(&g_carbon_mu);
     return -108; /* memFullErr */
 }
 
 int RemoveEventHandler(void *h) {
     MwCarbonHandler *slot = (MwCarbonHandler *)h;
     if (slot >= g_carbon_handlers && slot < g_carbon_handlers + MW_MAX_CARBON_HANDLERS) {
+        pthread_mutex_lock(&g_carbon_mu);
+        int was_active = slot->active;
         slot->active = 0;
         slot->fn = 0;
         slot->user = 0;
-        return 0;
+        pthread_mutex_unlock(&g_carbon_mu);
+        return was_active ? 0 : -50;
     }
     return -50;
 }
 
 int AddEventTypesToHandler(void *h, unsigned long n, const void *types) {
     MwCarbonHandler *slot = (MwCarbonHandler *)h;
-    if (slot >= g_carbon_handlers && slot < g_carbon_handlers + MW_MAX_CARBON_HANDLERS && slot->active) {
-        apply_event_specs(slot, n, types, 1);
-        return 0;
+    if (slot >= g_carbon_handlers && slot < g_carbon_handlers + MW_MAX_CARBON_HANDLERS) {
+        pthread_mutex_lock(&g_carbon_mu);
+        int ok = slot->active;
+        if (ok) apply_event_specs(slot, n, types, 1);
+        pthread_mutex_unlock(&g_carbon_mu);
+        return ok ? 0 : -50;
     }
     return -50;
 }
 
 int RemoveEventTypesFromHandler(void *h, unsigned long n, const void *types) {
     MwCarbonHandler *slot = (MwCarbonHandler *)h;
-    if (slot >= g_carbon_handlers && slot < g_carbon_handlers + MW_MAX_CARBON_HANDLERS && slot->active) {
-        apply_event_specs(slot, n, types, 0);
-        return 0;
+    if (slot >= g_carbon_handlers && slot < g_carbon_handlers + MW_MAX_CARBON_HANDLERS) {
+        pthread_mutex_lock(&g_carbon_mu);
+        int ok = slot->active;
+        if (ok) apply_event_specs(slot, n, types, 0);
+        pthread_mutex_unlock(&g_carbon_mu);
+        return ok ? 0 : -50;
     }
     return -50;
 }
@@ -394,9 +411,11 @@ int RegisterEventHotKey(uint32_t key, uint32_t mods, uint64_t id, void *target, 
     hkid.signature = (uint32_t)(id & 0xFFFFFFFFu);
     hkid.id = (uint32_t)(id >> 32);
 
-    /* Reject duplicate active registration in-process before asking host */
+    /* Reject duplicate active/pending registration and reserve slot atomically under g_carbon_mu */
+    pthread_mutex_lock(&g_carbon_mu);
     for (int i = 0; i < MW_MAX_CARBON_HOTKEYS; i++) {
         if (g_carbon_hotkeys[i].active && g_carbon_hotkeys[i].key == key && g_carbon_hotkeys[i].ui_mods == ui_mods) {
+            pthread_mutex_unlock(&g_carbon_mu);
             if (kb_diag_on()) {
                 fprintf(stderr, "[kb-diag] RegisterEventHotKey duplicate key=0x%x mods=0x%x -> -9878\n", key, ui_mods);
                 fflush(stderr);
@@ -409,13 +428,22 @@ int RegisterEventHotKey(uint32_t key, uint32_t mods, uint64_t id, void *target, 
     for (int i = 0; i < MW_MAX_CARBON_HOTKEYS; i++) {
         if (!g_carbon_hotkeys[i].active) { free_idx = i; break; }
     }
-    if (free_idx < 0) return -108;
+    if (free_idx < 0) { pthread_mutex_unlock(&g_carbon_mu); return -108; }
 
     uint32_t host_id = g_next_host_hk_id++;
     if (host_id == 0) host_id = g_next_host_hk_id++;
+    g_carbon_hotkeys[free_idx].active = 2; /* pending host registration */
+    g_carbon_hotkeys[free_idx].host_id = host_id;
+    g_carbon_hotkeys[free_idx].key = key;
+    g_carbon_hotkeys[free_idx].ui_mods = ui_mods;
+    g_carbon_hotkeys[free_idx].hk_id = hkid;
+    pthread_mutex_unlock(&g_carbon_mu);
 
     int64_t r = _scion_ui(UI_HOTKEY, (uint64_t)host_id, 1, (uint64_t)key, (uint64_t)ui_mods, 0);
+    pthread_mutex_lock(&g_carbon_mu);
     if (r <= 0) {
+        g_carbon_hotkeys[free_idx].active = 0;
+        pthread_mutex_unlock(&g_carbon_mu);
         if (kb_diag_on()) {
             fprintf(stderr, "[kb-diag] RegisterEventHotKey host rejected id=%u key=0x%x mods=0x%x r=%lld\n",
                     host_id, key, ui_mods, (long long)r);
@@ -426,12 +454,9 @@ int RegisterEventHotKey(uint32_t key, uint32_t mods, uint64_t id, void *target, 
     }
 
     g_carbon_hotkeys[free_idx].active = 1;
-    g_carbon_hotkeys[free_idx].host_id = host_id;
-    g_carbon_hotkeys[free_idx].key = key;
-    g_carbon_hotkeys[free_idx].ui_mods = ui_mods;
-    g_carbon_hotkeys[free_idx].hk_id = hkid;
-    g_active_hk_count++;
+    atomic_fetch_add_explicit(&g_active_hk_count, 1, memory_order_release);
     if (out) *out = &g_carbon_hotkeys[free_idx];
+    pthread_mutex_unlock(&g_carbon_mu);
     if (kb_diag_on()) {
         fprintf(stderr, "[kb-diag] RegisterEventHotKey ok host_id=%u sig=0x%08x id=%u key=0x%x mods=0x%x\n",
                 host_id, hkid.signature, hkid.id, key, ui_mods);
@@ -442,10 +467,17 @@ int RegisterEventHotKey(uint32_t key, uint32_t mods, uint64_t id, void *target, 
 
 int UnregisterEventHotKey(void *ref) {
     MwCarbonHotKey *slot = (MwCarbonHotKey *)ref;
-    if (slot >= g_carbon_hotkeys && slot < g_carbon_hotkeys + MW_MAX_CARBON_HOTKEYS && slot->active) {
+    if (slot >= g_carbon_hotkeys && slot < g_carbon_hotkeys + MW_MAX_CARBON_HOTKEYS) {
+        pthread_mutex_lock(&g_carbon_mu);
+        if (slot->active != 1) {
+            pthread_mutex_unlock(&g_carbon_mu);
+            return -50;
+        }
         uint32_t host_id = slot->host_id;
         slot->active = 0;
-        if (g_active_hk_count > 0) g_active_hk_count--;
+        slot->host_id = 0;
+        atomic_fetch_sub_explicit(&g_active_hk_count, 1, memory_order_release);
+        pthread_mutex_unlock(&g_carbon_mu);
         _scion_ui(UI_HOTKEY, (uint64_t)host_id, 0, 0, 0, 0);
         if (kb_diag_on()) {
             fprintf(stderr, "[kb-diag] UnregisterEventHotKey host_id=%u\n", host_id);
@@ -458,39 +490,54 @@ int UnregisterEventHotKey(void *ref) {
 
 uint32_t _scion_hotkey_host_id(void *ref) {
     MwCarbonHotKey *slot = (MwCarbonHotKey *)ref;
-    if (slot >= g_carbon_hotkeys && slot < g_carbon_hotkeys + MW_MAX_CARBON_HOTKEYS && slot->active) {
-        return slot->host_id;
+    if (slot >= g_carbon_hotkeys && slot < g_carbon_hotkeys + MW_MAX_CARBON_HOTKEYS) {
+        pthread_mutex_lock(&g_carbon_mu);
+        uint32_t id = (slot->active == 1) ? slot->host_id : 0;
+        pthread_mutex_unlock(&g_carbon_mu);
+        return id;
     }
     return 0;
 }
 
 void _scion_dispatch_hotkey(uint32_t host_id) {
-    MwCarbonHotKey *found = 0;
+    MwCarbonEvent ev;
+    int found = 0;
+    MwCarbonHandler snap[MW_MAX_CARBON_HANDLERS];
+    int nsnap = 0;
+
+    pthread_mutex_lock(&g_carbon_mu);
     for (int i = 0; i < MW_MAX_CARBON_HOTKEYS; i++) {
-        if (g_carbon_hotkeys[i].active && g_carbon_hotkeys[i].host_id == host_id) {
-            found = &g_carbon_hotkeys[i];
+        if (g_carbon_hotkeys[i].active == 1 && g_carbon_hotkeys[i].host_id == host_id) {
+            ev.event_class = MW_EVENT_CLASS_KEYBOARD;
+            ev.event_kind = MW_EVENT_HOTKEY_PRESSED;
+            ev.hk_id = g_carbon_hotkeys[i].hk_id;
+            found = 1;
             break;
         }
     }
+    if (found) {
+        for (int i = 0; i < MW_MAX_CARBON_HANDLERS; i++) {
+            if (g_carbon_handlers[i].active && g_carbon_handlers[i].wants_hotkey_pressed && g_carbon_handlers[i].fn) {
+                snap[nsnap++] = g_carbon_handlers[i];
+            }
+        }
+    }
+    pthread_mutex_unlock(&g_carbon_mu);
+
     if (!found) return;
-    MwCarbonEvent ev;
-    ev.event_class = MW_EVENT_CLASS_KEYBOARD;
-    ev.event_kind = MW_EVENT_HOTKEY_PRESSED;
-    ev.hk_id = found->hk_id;
     if (kb_diag_on()) {
         fprintf(stderr, "[kb-diag] DispatchHotKey host_id=%u sig=0x%08x id=%u\n",
                 host_id, ev.hk_id.signature, ev.hk_id.id);
         fflush(stderr);
     }
-    for (int i = 0; i < MW_MAX_CARBON_HANDLERS; i++) {
-        if (g_carbon_handlers[i].active && g_carbon_handlers[i].wants_hotkey_pressed && g_carbon_handlers[i].fn) {
-            g_carbon_handlers[i].fn(0, &ev, g_carbon_handlers[i].user);
-        }
+    /* Invoke external callbacks with g_carbon_mu unlocked to permit reentrant register/unregister/remove. */
+    for (int i = 0; i < nsnap; i++) {
+        snap[i].fn(0, &ev, snap[i].user);
     }
 }
 
 void _scion_drain_hotkeys(void) {
-    if (g_active_hk_count <= 0) return;
+    if (atomic_load_explicit(&g_active_hk_count, memory_order_acquire) <= 0) return;
     for (int n = 0; n < 16; n++) {
         int64_t id = _scion_ui(UI_HOTKEY, 0, 2, 0, 0, 0);
         if (id <= 0) break;
@@ -507,17 +554,17 @@ uint32_t GetEventKind(void *e) {
 }
 
 int GetEventParameter(void *e, uint32_t name, uint32_t type, uint32_t *outType, unsigned long size, unsigned long *outSize, void *out) {
-    if (!e) return -9870;
+    if (!e) return -50; /* paramErr */
     const MwCarbonEvent *ev = (const MwCarbonEvent *)e;
-    if (name == MW_EVENT_PARAM_DIRECT_OBJ && (type == MW_TYPE_EVENT_HOTKEY_ID || type == 0)) {
-        if (outType) *outType = MW_TYPE_EVENT_HOTKEY_ID;
-        if (outSize) *outSize = sizeof(MwCarbonHotKeyID);
-        if (out && size >= sizeof(MwCarbonHotKeyID)) {
-            memcpy(out, &ev->hk_id, sizeof(MwCarbonHotKeyID));
-        }
-        return 0;
+    if (name != MW_EVENT_PARAM_DIRECT_OBJ) return -9870; /* eventParameterNotFoundErr */
+    if (type != 0 && type != MW_TYPE_EVENT_HOTKEY_ID) return -9870; /* eventParameterNotFoundErr */
+    if (outType) *outType = MW_TYPE_EVENT_HOTKEY_ID;
+    if (outSize) *outSize = sizeof(MwCarbonHotKeyID);
+    if (out) {
+        if (size < sizeof(MwCarbonHotKeyID)) return -50; /* paramErr: caller buffer too small; zero bytes written */
+        memcpy(out, &ev->hk_id, sizeof(MwCarbonHotKeyID));
     }
-    return -9870; /* eventParameterNotFoundErr */
+    return 0;
 }
 
 int CopySymbolicHotKeys(const void **out) { if (out) *out = 0; return -50; }
@@ -552,6 +599,7 @@ const void *kTISPropertyInputSourceIsEnabled = 0;
 const void *kTISPropertyInputSourceIsSelected = 0;
 
 void _scion_register_tis_hooks(MwTisCreateFn create_fn, MwTisPropFn prop_fn, const void *const *keys, int nkeys) {
+    pthread_mutex_lock(&g_carbon_mu);
     g_tis_create_fn = create_fn;
     g_tis_prop_fn = prop_fn;
     if (keys && nkeys >= 8) {
@@ -564,12 +612,25 @@ void _scion_register_tis_hooks(MwTisCreateFn create_fn, MwTisPropFn prop_fn, con
         kTISPropertyInputSourceIsEnabled = keys[6];
         kTISPropertyInputSourceIsSelected = keys[7];
     }
+    pthread_mutex_unlock(&g_carbon_mu);
 }
 
-void *TISCopyCurrentKeyboardInputSource(void) { return g_tis_create_fn ? g_tis_create_fn(0) : 0; }
-void *TISCopyCurrentKeyboardLayoutInputSource(void) { return g_tis_create_fn ? g_tis_create_fn(1) : 0; }
-void *TISCopyCurrentASCIICapableKeyboardLayoutInputSource(void) { return g_tis_create_fn ? g_tis_create_fn(2) : 0; }
-void *TISGetInputSourceProperty(void *src, const void *key) { return (src && key && g_tis_prop_fn) ? g_tis_prop_fn(src, key) : 0; }
+static void *tis_create_locked(int kind) {
+    pthread_mutex_lock(&g_carbon_mu);
+    MwTisCreateFn fn = g_tis_create_fn;
+    pthread_mutex_unlock(&g_carbon_mu);
+    return fn ? fn(kind) : 0;
+}
+void *TISCopyCurrentKeyboardInputSource(void) { return tis_create_locked(0); }
+void *TISCopyCurrentKeyboardLayoutInputSource(void) { return tis_create_locked(1); }
+void *TISCopyCurrentASCIICapableKeyboardLayoutInputSource(void) { return tis_create_locked(2); }
+void *TISGetInputSourceProperty(void *src, const void *key) {
+    if (!src || !key) return 0;
+    pthread_mutex_lock(&g_carbon_mu);
+    MwTisPropFn fn = g_tis_prop_fn;
+    pthread_mutex_unlock(&g_carbon_mu);
+    return fn ? fn(src, key) : 0;
+}
 
 /* UCKeyTranslate delegates to the host OS keyboard layout (Windows ToUnicodeEx / Linux X11 XKB)
  * using the layout_id embedded in Scion's UCKeyboardLayout descriptor.
@@ -619,7 +680,7 @@ const void *kLSSharedFileListItemLast = "kLSSharedFileListItemLast";
 const void *kLSSharedFileListItemBeforeFirst = "kLSSharedFileListItemBeforeFirst";
 void *LSSharedFileListCreate(const void *alloc, const void *type, const void *opts) { return 0; }
 const void *LSSharedFileListCopySnapshot(void *list, uint32_t *seed) { if (seed) *seed = 0; return 0; }
-void *LSSharedFileListInsertItemURL(void *list, void *after, const void *name, void *icon, const void *url, const void *props, const void *clear) { return 0; }
+void *LSSharedFileListInsertItemURL(void *list, void *after, const void *name, void *icon, void *url, void *props, const void *clear) { return 0; }
 const void *LSSharedFileListItemCopyResolvedURL(void *item, uint32_t flags, void **err) { if (err) *err = 0; return 0; }
 int LSSharedFileListItemRemove(void *list, void *item) { return -50; }
 const void *LSCopyDefaultRoleHandlerForContentType(const void *type, uint32_t role) { return 0; }
