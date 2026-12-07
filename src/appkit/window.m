@@ -414,7 +414,21 @@ static void set_size_limit(NSWindow *w, uint32_t wid, int what, NSSize s, CGFloa
     ui(UI_WINDOW_SET, _wid, UI_W_SHOW, (uint64_t)how, 0, 0);
     _isVisible = how != 0;
     if (_isVisible && !was) { g_needs_update = YES; [_contentView setNeedsLayout:YES]; [self _mwSetNeedsRender]; }
-    if (how == 2) [self _mwRefresh];
+    if (how == 2) {
+        [self _mwRefresh];
+        if (_isVisible && !_isKey && [self canBecomeKeyWindow]) {
+            for (NSWindow *other in [[g_windows copy] autorelease]) {
+                if (other != self && other->_isKey) {
+                    other->_isKey = NO;
+                    [other resignKeyWindow];
+                    [other resignMainWindow];
+                }
+            }
+            _isKey = YES;
+            [self becomeKeyWindow];
+            [self becomeMainWindow];
+        }
+    }
 
     if (how != 0 && !was) {
         if (vc) [vc _mwNotifyDidAppear];
