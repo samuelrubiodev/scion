@@ -176,6 +176,15 @@ static id<MTLRenderPipelineState> fx_pipeline(id<MTLDevice> dev, MTLPixelFormat 
 @end
 
 /* ====================================================================== CADisplayLink (QuartzCore, macOS 14) */
+static _Atomic int64_t g_dl_active;
+static _Atomic uint64_t g_dl_created, g_dl_inval;
+
+void _scion_dl_prof_stats(int64_t *active, uint64_t *created, uint64_t *inval) {
+    if (active) *active = __c11_atomic_load(&g_dl_active, __ATOMIC_RELAXED);
+    if (created) *created = __c11_atomic_load(&g_dl_created, __ATOMIC_RELAXED);
+    if (inval) *inval = __c11_atomic_load(&g_dl_inval, __ATOMIC_RELAXED);
+}
+
 @implementation CADisplayLink {
     id _target;
     SEL _sel;
@@ -184,6 +193,7 @@ static id<MTLRenderPipelineState> fx_pipeline(id<MTLDevice> dev, MTLPixelFormat 
     NSMutableArray *_timers;  /* active NSTimer*s (empty whenever paused or invalidated) */
     CFTimeInterval _ts, _dur;
     BOOL _invalidated;
+    BOOL _profActive;
 }
 @synthesize paused = _paused, preferredFramesPerSecond = _fps, preferredFrameRateRange = _range;
 + (CADisplayLink *)displayLinkWithTarget:(id)target selector:(SEL)sel {
@@ -197,6 +207,10 @@ static id<MTLRenderPipelineState> fx_pipeline(id<MTLDevice> dev, MTLPixelFormat 
     return [l autorelease];
 }
 - (void)dealloc {
+    if (_profActive) {
+        _profActive = NO;
+        __c11_atomic_fetch_sub(&g_dl_active, 1, __ATOMIC_RELAXED);
+    }
     [self _mwStopTimers];
     [_timers release];
     [_modes release];
@@ -269,6 +283,11 @@ static id<MTLRenderPipelineState> fx_pipeline(id<MTLDevice> dev, MTLPixelFormat 
 }
 - (void)addToRunLoop:(NSRunLoop *)rl forMode:(NSRunLoopMode)mode {
     if (_invalidated || !rl) return;
+    if (!_profActive) {
+        _profActive = YES;
+        __c11_atomic_fetch_add(&g_dl_active, 1, __ATOMIC_RELAXED);
+        __c11_atomic_fetch_add(&g_dl_created, 1, __ATOMIC_RELAXED);
+    }
     NSString *m = mode ? [mode copy] : [NSDefaultRunLoopMode copy];
     NSUInteger idx = [_loops indexOfObjectIdenticalTo:rl];
     NSMutableSet *mset = nil;
@@ -303,6 +322,11 @@ static id<MTLRenderPipelineState> fx_pipeline(id<MTLDevice> dev, MTLPixelFormat 
 - (void)invalidate {
     if (_invalidated) return;
     _invalidated = YES;
+    if (_profActive) {
+        _profActive = NO;
+        __c11_atomic_fetch_sub(&g_dl_active, 1, __ATOMIC_RELAXED);
+        __c11_atomic_fetch_add(&g_dl_inval, 1, __ATOMIC_RELAXED);
+    }
     [self _mwStopTimers];
     [_loops removeAllObjects];
     [_modes removeAllObjects];
