@@ -322,10 +322,9 @@ int main(void) {
         {
             extern int64_t _scion_ui(int op, uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e);
             const int kUI_TEST = 25;
-            /* Use PID-offset coordinates in the right half of the display and raise our pair
-             * before each real X11 hit-test so concurrent test processes on shared Xvfb cannot occlude them. */
-            int pidOff = (int)(getpid() % 5) * 24;
-            CGFloat bx = 560.0 + pidOff, by = 380.0 + (pidOff / 2);
+            /* Place overlay/underlay pair away from screen center and verify both real XShape ShapeInput
+             * server rectangles (UI_TEST 8) and real X11 XWarpPointer+XQueryPointer hit-testing (UI_TEST 7). */
+            CGFloat bx = 140.0, by = 140.0;
             NSWindow *underWin = [[NSWindow alloc] initWithContentRect:NSMakeRect(bx, by, 220, 180)
                                                              styleMask:NSWindowStyleMaskBorderless
                                                                backing:NSBackingStoreBuffered defer:NO];
@@ -342,7 +341,7 @@ int main(void) {
             overWin.ignoresMouseEvents = NO;
             [overWin makeKeyAndOrderFront:nil];
             [overWin display];
-            pump(0.05);
+            pump(0.03);
 
             /* Compute host screen center of the overlapping windows */
             NSScreen *scr = [NSScreen mainScreen];
@@ -351,44 +350,45 @@ int main(void) {
             int sx = (int)(NSMidX(f));
             int sy = (int)(scrH - NSMidY(f));
 
+            int64_t rectsBefore = _scion_ui(kUI_TEST, 8, (uint64_t)overWin.windowNumber, 0, 0, 0);
             [underWin orderFront:nil];
             [overWin orderFront:nil];
             int64_t hitBefore = _scion_ui(kUI_TEST, 7, (uint64_t)sx, (uint64_t)sy, 0, 0);
-            if (hitBefore != -2) {
-                /* Real X11 host (Linux native): verify XShape ShapeInput routes pointer to underlying window */
-                CHECK(hitBefore == (int64_t)overWin.windowNumber,
-                      "AUD-07 X11: overlay captures pointer when ignoresMouseEvents=NO (hit=%lld over=%ld under=%ld)",
-                      (long long)hitBefore, (long)overWin.windowNumber, (long)underWin.windowNumber);
+            if (hitBefore != -2 && rectsBefore != -2) {
+                /* Real X11 host (Linux native): verify XShape ShapeInput region + pointer routing */
+                CHECK(rectsBefore >= 1 && hitBefore == (int64_t)overWin.windowNumber,
+                      "AUD-07 X11: overlay captures pointer when ignoresMouseEvents=NO (rects=%lld hit=%lld over=%ld under=%ld)",
+                      (long long)rectsBefore, (long long)hitBefore, (long)overWin.windowNumber, (long)underWin.windowNumber);
 
                 overWin.ignoresMouseEvents = YES;
+                int64_t rectsEmpty = _scion_ui(kUI_TEST, 8, (uint64_t)overWin.windowNumber, 0, 0, 0);
                 [underWin orderFront:nil];
                 [overWin orderFront:nil];
-                pump(0.03);
                 int64_t hitThrough = _scion_ui(kUI_TEST, 7, (uint64_t)sx, (uint64_t)sy, 0, 0);
-                CHECK(hitThrough == (int64_t)underWin.windowNumber,
-                      "AUD-07 X11: pointer passes through overlay to underlying window when ignoresMouseEvents=YES (hit=%lld under=%ld)",
-                      (long long)hitThrough, (long)underWin.windowNumber);
+                CHECK(rectsEmpty == 0 && hitThrough == (int64_t)underWin.windowNumber,
+                      "AUD-07 X11: empty ShapeInput passes pointer through overlay when ignoresMouseEvents=YES (rects=%lld hit=%lld under=%ld)",
+                      (long long)rectsEmpty, (long long)hitThrough, (long)underWin.windowNumber);
 
                 /* Resize + hide/show reuse must preserve ignoresMouseEvents=YES */
                 [overWin setFrame:NSMakeRect(bx - 10, by - 10, 240, 200) display:YES];
                 [overWin orderOut:nil];
                 [underWin orderFront:nil];
                 [overWin orderFront:nil];
-                pump(0.03);
+                int64_t rectsReuse = _scion_ui(kUI_TEST, 8, (uint64_t)overWin.windowNumber, 0, 0, 0);
                 int64_t hitAfterResizeReuse = _scion_ui(kUI_TEST, 7, (uint64_t)sx, (uint64_t)sy, 0, 0);
-                CHECK(hitAfterResizeReuse == (int64_t)underWin.windowNumber,
-                      "AUD-07 X11: pointer still passes through after resize & hide/show reuse (hit=%lld under=%ld)",
-                      (long long)hitAfterResizeReuse, (long)underWin.windowNumber);
+                CHECK(rectsReuse == 0 && hitAfterResizeReuse == (int64_t)underWin.windowNumber,
+                      "AUD-07 X11: ShapeInput stays empty and passes through after resize & hide/show reuse (rects=%lld hit=%lld under=%ld)",
+                      (long long)rectsReuse, (long long)hitAfterResizeReuse, (long)underWin.windowNumber);
 
                 /* Disable ignoresMouseEvents: input region must be restored cleanly */
                 overWin.ignoresMouseEvents = NO;
+                int64_t rectsRestored = _scion_ui(kUI_TEST, 8, (uint64_t)overWin.windowNumber, 0, 0, 0);
                 [underWin orderFront:nil];
                 [overWin orderFront:nil];
-                pump(0.03);
                 int64_t hitRestored = _scion_ui(kUI_TEST, 7, (uint64_t)sx, (uint64_t)sy, 0, 0);
-                CHECK(hitRestored == (int64_t)overWin.windowNumber,
-                      "AUD-07 X11: input region restored when ignoresMouseEvents=NO (hit=%lld over=%ld)",
-                      (long long)hitRestored, (long)overWin.windowNumber);
+                CHECK(rectsRestored >= 1 && hitRestored == (int64_t)overWin.windowNumber,
+                      "AUD-07 X11: input region restored when ignoresMouseEvents=NO (rects=%lld hit=%lld over=%ld)",
+                      (long long)rectsRestored, (long long)hitRestored, (long)overWin.windowNumber);
             } else {
                 /* Non-X11 host (Windows/Wine): verify property toggle stays coherent */
                 overWin.ignoresMouseEvents = YES;

@@ -158,7 +158,7 @@ n=0
 queue() {  # NAME EXPECTED_OUT EXPECTED_EXIT ENV ARGS
   n=$((n + 1))
   printf '%s' "$1" > "$RES/$n.name"
-  case $5 in install*|uninstall*) printf '%s|%s|%s|%s|%s|%s\n' "$n" "$1" "$2" "$3" "$4" "$5" >> "$RES/serial"; return;; esac
+  case $5 in install*|uninstall*|*tooltips_*) printf '%s|%s|%s|%s|%s|%s\n' "$n" "$1" "$2" "$3" "$4" "$5" >> "$RES/serial"; return;; esac
   read -r _ <&3
   (run_case "$n" "$1" "$2" "$3" "$4" "$5" 3>&-; echo >&3) &
 }
