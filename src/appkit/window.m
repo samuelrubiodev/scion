@@ -2,7 +2,10 @@
  * A view whose layer is a CAMetalLayer presents into its window through Metal; the other views are drawn by the compositor
  * (draw.m) once per event-loop pass after something asked for display, and shown by the host or over the Metal image. */
 #import "internal.h"
+#include <stdio.h>
 #include <string.h>
+
+#define UI_DIAG(fmt, ...) do { if (mw_ui_diag_enabled()) fprintf(stderr, "[scion-ui-diag] " fmt "\n", ##__VA_ARGS__); } while (0)
 
 static NSMutableArray *g_windows;
 NSMutableArray *g_windows_list(void) { if (!g_windows) g_windows = [[NSMutableArray alloc] init]; return g_windows; }
@@ -18,7 +21,7 @@ static NSRect px2pt(int x, int y, int w, int h, CGFloat sc) {
 /* ======================================================================= NSWindow */
 @interface NSWindow () {
     uint32_t _wid; uint64_t _hwnd; MwWindowInfo _info; NSRect _frameRect, _contentRect; CGFloat _scale;
-    BOOL _isKey, _isVisible, _isMini, _isFS, _closed, _needsRender, _rendering, _accessibilityElement, _ignoresMouseEvents; NSString *_frameAutosaveName; NSResponder *_first; NSView *_mouseDownView; NSMutableSet *_inside; NSRect _unzoomed;
+    BOOL _isKey, _isVisible, _isMini, _isFS, _closed, _didReleaseOnClose, _needsRender, _rendering, _accessibilityElement, _ignoresMouseEvents; NSString *_frameAutosaveName; NSResponder *_first; NSView *_mouseDownView; NSMutableSet *_inside; NSRect _unzoomed;
 }
 @end
 
@@ -92,11 +95,16 @@ static const struct { const char *sel; NSString *const *name; } g_window_notes[]
     [self setContentView:v];
     [v release];
     _first = self;
+    UI_DIAG("Window create: wid=%u rect=%.0fx%.0f releasedWhenClosed=%d", _wid, r.size.width, r.size.height, (int)_releasedWhenClosed);
     return self;
 }
 - (void)dealloc {
+    UI_DIAG("Window dealloc: wid=%u closed=%d", _wid, (int)_closed);
+    [_contentView _mwDetachLayers];
     if (_wid) { ui(UI_WINDOW_SET, _wid, UI_W_CLOSE, 0, 0, 0); _wid = 0; }
+    [g_windows_list() removeObjectIdenticalTo:self];
     [[NSNotificationCenter defaultCenter] removeObserver:(id)_delegate name:nil object:self];
+    if (_toolbar && [_toolbar respondsToSelector:@selector(_mwSetWindow:)]) [(id)_toolbar _mwSetWindow:nil];
     [_contentView _mwSetWindow:nil];
     [_contentView release]; [_title release]; [_inside release]; [_backgroundColor release]; [_contentViewController release];
     [_subtitle release]; [_representedFilename release]; [_frameAutosaveName release]; [_representedURL release];
@@ -104,7 +112,16 @@ static const struct { const char *sel; NSString *const *name; } g_window_notes[]
     [super dealloc];
 }
 - (uint32_t)_mwId { return _wid; }
-- (NSView *)_mwRootView { return _contentView; }
+- (CGFloat)_mwToolbarHeight { return mw_toolbar_height_for_window(self); }
+- (void)_mwSyncToolbarHost { mw_window_sync_toolbar_host(self); }
+- (NSView *)_mwRootView {
+    if ([self _mwToolbarHeight] > 0) {
+        NSView *h = mw_window_host_view(self, YES);
+        [(id)h syncWithWindow:self];
+        return h;
+    }
+    return _contentView;
+}
 - (BOOL)_mwTransparent { return [objc_getAssociatedObject(self, "mw_transparent") boolValue]; }
 - (void)_mwSetTransparent:(BOOL)t { objc_setAssociatedObject(self, "mw_transparent", @(t), OBJC_ASSOCIATION_RETAIN_NONATOMIC); }
 - (uint64_t)_mwHwnd { return _hwnd; }
@@ -136,6 +153,11 @@ static const struct { const char *sel; NSString *const *name; } g_window_notes[]
         [_contentView layoutSubtreeIfNeeded];
         [self _mwPost:NSWindowDidResizeNotification];
     } else if (!NSEqualPoints(oldFrame.origin, _frameRect.origin)) [self _mwPost:NSWindowDidMoveNotification];
+    if ([self _mwToolbarHeight] > 0) {
+        NSView *h = mw_window_host_view(self, YES);
+        [(id)h syncWithWindow:self];
+        [_contentView layoutSubtreeIfNeeded];
+    }
 }
 - (void)_mwHandle:(const MwEvent *)e {
     switch (e->type) {
@@ -200,13 +222,51 @@ static const struct { const char *sel; NSString *const *name; } g_window_notes[]
     [v setFrame:NSMakeRect(0, 0, _contentRect.size.width, _contentRect.size.height)];
     [v setNextResponder:self];
     [v _mwSetWindow:self];
+    if ([self _mwToolbarHeight] > 0) [self _mwSyncToolbarHost];
+}
+- (void)setToolbar:(id)tb {
+    id oldTb = _toolbar;
+    CGFloat oldH = [self _mwToolbarHeight];
+    NSSize oldContent = [self contentRectForFrameRect:self.frame].size;
+    if (oldTb && [oldTb respondsToSelector:@selector(_mwSetWindow:)]) [(id)oldTb _mwSetWindow:nil];
+    [tb retain]; [_toolbar release]; _toolbar = tb;
+    if (tb) {
+        if ([tb respondsToSelector:@selector(_mwSetWindow:)]) [(id)tb _mwSetWindow:self];
+        if ([tb respondsToSelector:@selector(_mwEnsureItemsLoaded)]) [(id)tb _mwEnsureItemsLoaded];
+    }
+    CGFloat newH = [self _mwToolbarHeight];
+    UI_DIAG("Window setToolbar: items=%lu oldH=%.0f newH=%.0f content=%.0fx%.0f",
+            tb ? (unsigned long)[(NSArray *)[tb items] count] : 0ul, oldH, newH, oldContent.width, oldContent.height);
+    if (fabs(newH - oldH) > 0.5) {
+        /* Preserve Cocoa content size while adding/removing the toolbar strip at the top */
+        [self setContentSize:oldContent];
+    }
+    [self _mwSyncToolbarHost];
 }
 - (void)setContentViewController:(NSViewController *)vc {
+    NSViewController *oldVC = _contentViewController;
+    if (oldVC && oldVC != vc && _isVisible) {
+        [oldVC _mwNotifyWillDisappear];
+        [oldVC _mwNotifyDidDisappear];
+    }
     [vc retain]; [_contentViewController release]; _contentViewController = vc;
     if (vc) {
-        NSSize s = vc.view.frame.size;
+        NSView *v = vc.view;
+        NSSize s = v.frame.size;
+        if (s.width < 1 || s.height < 1) {
+            NSSize pref = vc.preferredContentSize;
+            if (pref.width >= 1 && pref.height >= 1) s = pref;
+            else s = [v fittingSize];
+        }
+        UI_DIAG("Window setContentViewController: %s size=%.0fx%.0f title=%s",
+                class_getName([vc class]), s.width, s.height, vc.title ? [vc.title UTF8String] : "");
         if (s.width >= 1 && s.height >= 1) [self setContentSize:s];
-        [self setContentView:vc.view];
+        [self setContentView:v];
+        if ([vc.title length] && ![_title length]) self.title = vc.title;
+        if (_isVisible) {
+            [vc _mwNotifyWillAppear];
+            [vc _mwNotifyDidAppear];
+        }
     }
 }
 - (void)_mwSetNoMenu:(BOOL)f { objc_setAssociatedObject(self, "mw_nomenu", f ? @YES : nil, OBJC_ASSOCIATION_RETAIN); self.styleMask = _styleMask; }   /* modal windows */
@@ -221,15 +281,23 @@ static const struct { const char *sel; NSString *const *name; } g_window_notes[]
 - (NSRect)contentLayoutRect { return NSMakeRect(0, 0, _contentRect.size.width, _contentRect.size.height); }
 - (CGFloat)titlebarHeight { return _frameRect.size.height - _contentRect.size.height; }
 - (NSRect)contentRectForFrameRect:(NSRect)r {
-    return NSMakeRect(r.origin.x + _contentRect.origin.x - _frameRect.origin.x, r.origin.y + _contentRect.origin.y - _frameRect.origin.y,
-                      r.size.width - (_frameRect.size.width - _contentRect.size.width), r.size.height - (_frameRect.size.height - _contentRect.size.height));
+    NSRect c = NSMakeRect(r.origin.x + _contentRect.origin.x - _frameRect.origin.x, r.origin.y + _contentRect.origin.y - _frameRect.origin.y,
+                          r.size.width - (_frameRect.size.width - _contentRect.size.width), r.size.height - (_frameRect.size.height - _contentRect.size.height));
+    CGFloat tbh = [self _mwToolbarHeight];
+    if (tbh > 0) c.size.height = fmax(1.0, c.size.height - tbh);
+    return c;
 }
 - (NSRect)frameRectForContentRect:(NSRect)r {
-    return NSMakeRect(r.origin.x - (_contentRect.origin.x - _frameRect.origin.x), r.origin.y - (_contentRect.origin.y - _frameRect.origin.y),
-                      r.size.width + (_frameRect.size.width - _contentRect.size.width), r.size.height + (_frameRect.size.height - _contentRect.size.height));
+    NSRect f = NSMakeRect(r.origin.x - (_contentRect.origin.x - _frameRect.origin.x), r.origin.y - (_contentRect.origin.y - _frameRect.origin.y),
+                          r.size.width + (_frameRect.size.width - _contentRect.size.width), r.size.height + (_frameRect.size.height - _contentRect.size.height));
+    CGFloat tbh = [self _mwToolbarHeight];
+    if (tbh > 0) f.size.height += tbh;
+    return f;
 }
 /* content rect in points -> host (pixels) */
 - (void)_mwSetContentRect:(NSRect)c {
+    CGFloat tbh = [self _mwToolbarHeight];
+    if (tbh > 0) c.size.height += tbh;
     if (!(_styleMask & NSWindowStyleMaskTitled)) c = mw_status_place(c);
     CGFloat s0 = mw_scale0();
     int64_t x = lround(c.origin.x * s0), y = lround((mw_height0() - c.origin.y - c.size.height) * s0);
@@ -251,8 +319,10 @@ static const struct { const char *sel; NSString *const *name; } g_window_notes[]
     return NSMakePoint(p.x + 20, p.y - 20);
 }
 - (void)setContentSize:(NSSize)s {  /* keeps the top-left corner */
-    NSRect c = _contentRect;
-    [self _mwSetContentRect:NSMakeRect(c.origin.x, NSMaxY(c) - s.height, s.width, s.height)];
+    NSRect c = [self contentRectForFrameRect:self.frame];
+    c.origin.y += c.size.height - s.height;
+    c.size = s;
+    [self setFrame:[self frameRectForContentRect:c] display:YES];
 }
 - (BOOL)setFrameUsingName:(NSString *)n { return NO; }
 - (void)saveFrameUsingName:(NSString *)n { }
@@ -312,13 +382,56 @@ static void set_size_limit(NSWindow *w, uint32_t wid, int what, NSSize s, CGFloa
 - (NSPoint)mouseLocationOutsideOfEventStream { return [self convertPointFromScreen:[NSEvent mouseLocation]]; }
 
 - (void)_mwShow:(int)how {
-    if (_closed) return;
     BOOL was = _isVisible;
-    if (!how) { [_mouseDownView release]; _mouseDownView = nil; }
+    BOOL reused = NO;
+    if (how != 0 && _closed) {
+        /* Reusable NSWindow reopened after -close: restore active state and re-register in window list */
+        _closed = NO;
+        _isMini = NO;
+        if (![g_windows_list() containsObject:self]) [g_windows_list() addObject:self];
+        reused = YES;
+        UI_DIAG("Window reuse(show=%d): wid=%u title=%s", how, _wid, _title ? [_title UTF8String] : "");
+    }
+    if (_closed) return;
+    if (!how) {
+        mw_tooltip_window_hidden(self);
+        if (was) mw_tracking_update(self, nil, YES);
+        if (_isKey) {
+            _isKey = NO;
+            [self resignKeyWindow];
+            [self resignMainWindow];
+        }
+        [_mouseDownView release]; _mouseDownView = nil;
+    }
+    if (how == 2 && _isMini && _wid) {
+        ui(UI_WINDOW_SET, _wid, UI_W_MINIMIZE, 0, 0, 0);
+        _isMini = NO;
+    }
+    NSViewController *vc = _contentViewController;
+    if (how != 0 && !was && vc) [vc _mwNotifyWillAppear];
+    else if (how == 0 && was && vc) [vc _mwNotifyWillDisappear];
+
     ui(UI_WINDOW_SET, _wid, UI_W_SHOW, (uint64_t)how, 0, 0);
     _isVisible = how != 0;
     if (_isVisible && !was) { g_needs_update = YES; [_contentView setNeedsLayout:YES]; [self _mwSetNeedsRender]; }
     if (how == 2) [self _mwRefresh];
+
+    if (how != 0 && !was) {
+        if (vc) [vc _mwNotifyDidAppear];
+        if ([self _mwToolbarHeight] > 0) [self _mwSyncToolbarHost];
+        [[self _mwRootView] layoutSubtreeIfNeeded];
+        [[self _mwRootView] setNeedsDisplay:YES];
+        [self _mwSetNeedsRender];
+    } else if (how == 0 && was && vc) {
+        [vc _mwNotifyDidDisappear];
+    }
+    if (was != _isVisible) {
+        mw_perf_note_visibility(self, was, _isVisible);
+    }
+    NSRect c = [self contentRectForFrameRect:self.frame];
+    UI_DIAG("Window show(%d): wid=%u reused=%d visible=%d->%d key=%d content=%.0fx%.0f tbh=%.0f title=%s",
+            how, _wid, (int)reused, (int)was, (int)_isVisible, (int)_isKey,
+            c.size.width, c.size.height, [self _mwToolbarHeight], _title ? [_title UTF8String] : "");
 }
 - (void)makeKeyAndOrderFront:(id)s { [self _mwShow:2]; }
 - (void)orderFront:(id)s { [self _mwShow:1]; }
@@ -334,24 +447,53 @@ static void set_size_limit(NSWindow *w, uint32_t wid, int what, NSSize s, CGFloa
 - (void)becomeMainWindow { [self _mwPost:NSWindowDidBecomeMainNotification]; }
 - (void)resignMainWindow { [self _mwPost:NSWindowDidResignMainNotification]; }
 - (void)close {
-    if (_closed) return;
+    mw_tooltip_window_hidden(self);
+    if (_closed) {
+        UI_DIAG("Window close(noop, already closed): wid=%u", _wid);
+        return;
+    }
+    BOOL wasVis = _isVisible;
     _closed = YES;
     [self retain];
+    if (wasVis) {
+        mw_tracking_update(self, nil, YES);
+    }
+    if (wasVis && _contentViewController) {
+        [_contentViewController _mwNotifyWillDisappear];
+        [_contentViewController _mwNotifyDidDisappear];
+    }
     [self _mwPost:NSWindowWillCloseNotification];
     [_mouseDownView release]; _mouseDownView = nil;
+    if (_isKey) {
+        _isKey = NO;
+        [self resignKeyWindow];
+        [self resignMainWindow];
+    }
     _isVisible = NO;
-    [_contentView _mwDetachLayers]; /* Metal stops presenting before the host window goes */
-    if (_wid) { ui(UI_WINDOW_SET, _wid, UI_W_CLOSE, 0, 0, 0); _wid = 0; }
-    [g_windows removeObjectIdenticalTo:self];
-    if (_releasedWhenClosed) [self autorelease];
+    _isMini = NO;
+    if (wasVis) {
+        mw_perf_note_visibility(self, YES, NO);
+    }
+    /* Hide the native host window instead of destroying it so reusable windows can be shown again;
+     * real native destruction (UI_W_CLOSE) happens in -dealloc. */
+    if (_wid) ui(UI_WINDOW_SET, _wid, UI_W_SHOW, 0, 0, 0);
+    [g_windows_list() removeObjectIdenticalTo:self];
+    BOOL willAutoRel = _releasedWhenClosed && !_didReleaseOnClose;
+    if (willAutoRel) {
+        _didReleaseOnClose = YES;
+        [self autorelease];
+    }
+    UI_DIAG("Window close: wid=%u releasedWhenClosed=%d autoreleased=%d title=%s",
+            _wid, (int)_releasedWhenClosed, (int)willAutoRel, _title ? [_title UTF8String] : "");
     [self release];
     BOOL any = NO;
-    for (NSWindow *w in g_windows) if (w.isVisible) any = YES;
+    for (NSWindow *w in g_windows_list()) if (w.isVisible) { any = YES; break; }
     id d = [NSApp delegate];
     if (!any && [d respondsToSelector:@selector(applicationShouldTerminateAfterLastWindowClosed:)] && [d applicationShouldTerminateAfterLastWindowClosed:NSApp])
         [NSApp performSelector:@selector(terminate:) withObject:nil afterDelay:0];
 }
 - (void)performClose:(id)s {
+    UI_DIAG("Window performClose: wid=%u visible=%d title=%s", _wid, (int)_isVisible, _title ? [_title UTF8String] : "");
     if ([(id)_delegate respondsToSelector:@selector(windowShouldClose:)] && ![_delegate windowShouldClose:self]) return;
     if ([self respondsToSelector:@selector(windowShouldClose:)] && ![(id)self windowShouldClose:self]) return;
     if ([self.windowController respondsToSelector:@selector(_mwWindowShouldClose)] && !((BOOL (*)(id, SEL))objc_msgSend)(self.windowController, @selector(_mwWindowShouldClose))) return;
@@ -383,6 +525,18 @@ static void set_size_limit(NSWindow *w, uint32_t wid, int what, NSSize s, CGFloa
 
 /* ---------------------------------------------------------------- events */
 - (void)sendEvent:(NSEvent *)e {
+    double prof_t0 = (mw_ui_prof_enabled() || mw_mem_prof_enabled()) ? mw_perf_event_begin() : 0.0;
+    if (mw_kb_diag_enabled()) mw_kb_diag_log_event(self, e);
+    mw_tooltip_window_pre_event(self, e);
+    CGFloat tbh = [self _mwToolbarHeight];
+    if (tbh > 0) {
+        [e _mwAdjustForToolbarHeight:tbh];
+        if (mw_window_handle_toolbar_event(self, e)) {
+            mw_tooltip_window_post_event(self, e);
+            if (prof_t0 > 0.0) mw_perf_event_end(self, prof_t0);
+            return;
+        }
+    }
     switch (e.type) { /* clicks and keys usually change what controls show */
     case NSEventTypeKeyDown: case NSEventTypeKeyUp: case NSEventTypeLeftMouseDown: case NSEventTypeLeftMouseUp: case NSEventTypeRightMouseDown:
     case NSEventTypeRightMouseUp: case NSEventTypeScrollWheel: [self _mwSetNeedsRender]; break;
@@ -427,6 +581,8 @@ static void set_size_limit(NSWindow *w, uint32_t wid, int what, NSSize s, CGFloa
     case NSEventTypeMouseExited: [(NSResponder *)e.trackingArea.owner mouseExited:e]; break;
     default: break;
     }
+    mw_tooltip_window_post_event(self, e);
+    if (prof_t0 > 0.0) mw_perf_event_end(self, prof_t0);
 }
 - (BOOL)performKeyEquivalent:(NSEvent *)e { return [_contentView performKeyEquivalent:e]; }
 - (NSEvent *)nextEventMatchingMask:(NSEventMask)m { return [NSApp nextEventMatchingMask:m untilDate:[NSDate distantFuture] inMode:NSEventTrackingRunLoopMode dequeue:YES]; }
@@ -445,14 +601,22 @@ static void set_size_limit(NSWindow *w, uint32_t wid, int what, NSSize s, CGFloa
 }
 - (void)_mwHandleMouse:(NSEvent *)e { [self sendEvent:e]; }
 - (BOOL)_mwIsRendering { return _rendering; }
-- (void)_mwSetNeedsRender { if (_rendering) { if (mw_ui_prof_enabled()) mw_ui_prof_inval(3); return; } _needsRender = YES; g_needs_update = YES; }
+- (void)_mwSetNeedsRender {
+    if (_rendering) { if (mw_ui_prof_enabled()) mw_ui_prof_inval(3); return; }
+    _needsRender = YES; g_needs_update = YES;
+    if (mw_ui_prof_enabled() || mw_mem_prof_enabled()) mw_perf_note_needs_render(self);
+}
 - (void)_mwRenderNow {
     if (!_isVisible || _closed) return;
+    double prof_t0 = (mw_ui_prof_enabled() || mw_mem_prof_enabled()) ? mw_perf_render_begin() : 0.0;
     _needsRender = NO;
     _rendering = YES;
     mw_render_window(self);
     _rendering = NO;
     [_contentView _mwClearNeedsDisplay];
+    NSView *root = [self _mwRootView];
+    if (root && root != _contentView) [root _mwClearNeedsDisplay];
+    if (prof_t0 > 0.0) mw_perf_render_end(self, prof_t0);
 }
 - (NSMutableSet *)_mwInside { return _inside; }
 
@@ -538,9 +702,37 @@ void mw_windows_update(void) {
     NSMutableArray *_subs, *_areas, *_cons;
     NSView *_super; NSWindow *_win;
     BOOL _backing; /* the layer is ours (makeBackingLayer) */
+    BOOL _needsTrackingUpdate;
     NSMutableDictionary *_prio;
 }
 @end
+
+static BOOL mw_subtree_needs_layout(NSView *v) {
+    if (v.needsLayout) return YES;
+    for (NSView *sub in v->_subs) {
+        if (mw_subtree_needs_layout(sub)) return YES;
+    }
+    return NO;
+}
+
+static void mw_mark_tracking_dirty(NSView *v) {
+    for (NSView *cur = v; cur; cur = cur->_super) {
+        if (cur->_needsTrackingUpdate) break;
+        cur->_needsTrackingUpdate = YES;
+    }
+}
+
+static void mw_flush_tracking_updates(NSView *v) {
+    if (!v || !v->_needsTrackingUpdate) return;
+    v->_needsTrackingUpdate = NO;
+    for (NSView *sub in [[v->_subs copy] autorelease]) {
+        mw_flush_tracking_updates(sub);
+    }
+    if (v->_win) {
+        mw_perf_note_tracking_update();
+        [v updateTrackingAreas];
+    }
+}
 
 typedef struct { NSTrackingArea *a; NSView *v; } _MWAreaPair;
 typedef struct {
@@ -712,6 +904,7 @@ cleanup:
 }
 - (instancetype)initWithCoder:(NSCoder *)c { return mw_nib_init_view(self, c); }
 - (void)dealloc {
+    mw_tooltip_view_dealloc(self);
     for (NSView *v in _subs) { v->_super = nil; [v setNextResponder:nil]; }
     [_subs release]; [_areas release]; [_cons release]; [_layer release]; [_prio release];
     [_identifier release]; [_toolTip release]; [_appearance release];
@@ -738,7 +931,7 @@ cleanup:
 - (void)setAppearance:(NSAppearance *)a { [a retain]; [_appearance release]; _appearance = a; }
 - (NSRect)visibleRect { return _bounds; }
 - (NSSize)intrinsicContentSize { return NSMakeSize(-1, -1); } /* NSViewNoIntrinsicMetric */
-- (NSSize)fittingSize { NSSize s = [self intrinsicContentSize]; return s.width >= 0 && s.height >= 0 ? s : _frame.size; }
+- (NSSize)fittingSize { return mw_fitting_size(self); }
 - (NSEdgeInsets)safeAreaInsets { return self.additionalSafeAreaInsets; }   /* no title bar overlaps the content here */
 - (NSEdgeInsets)additionalSafeAreaInsets { NSValue *v = objc_getAssociatedObject(self, @selector(additionalSafeAreaInsets)); NSEdgeInsets e = NSEdgeInsetsZero; if (v) [v getValue:&e]; return e; }
 - (void)setAdditionalSafeAreaInsets:(NSEdgeInsets)e {
@@ -750,7 +943,15 @@ cleanup:
     return NSMakeRect(b.origin.x + e.left, b.origin.y + (self.isFlipped ? e.top : e.bottom), b.size.width - e.left - e.right, b.size.height - e.top - e.bottom);
 }
 - (NSUserInterfaceLayoutDirection)userInterfaceLayoutDirection { return NSUserInterfaceLayoutDirectionLeftToRight; }
-- (NSViewController *)viewController { return nil; }
+- (NSViewController *)viewController { return objc_getAssociatedObject(self, "mw_vc"); }
+- (void)setToolTip:(NSString *)t {
+    BOOL had = ([_toolTip length] > 0);
+    NSString *copy = [t copy];
+    [_toolTip release];
+    _toolTip = copy;
+    BOOL has = ([_toolTip length] > 0);
+    mw_tooltip_note_set_tooltip(self, had, has);
+}
 - (CGFloat)firstBaselineOffsetFromTop { return 0; }
 - (CGFloat)lastBaselineOffsetFromBottom { return 0; }
 - (CGFloat)baselineOffsetFromBottom { return 0; }
@@ -769,6 +970,7 @@ cleanup:
 - (void)setFrameOrigin:(NSPoint)p {
     if (NSEqualPoints(p, _frame.origin)) return;
     _frame.origin = p;
+    mw_mark_tracking_dirty(self);
     [_win _mwSetNeedsRender];
     if (_postsFrameChangedNotifications) [[NSNotificationCenter defaultCenter] postNotificationName:NSViewFrameDidChangeNotification object:self];
 }
@@ -782,12 +984,15 @@ cleanup:
     if (_layer && _backing) _layer.frame = NSMakeRect(0, 0, s.width, s.height);
     _needsLayout = YES; g_needs_update = YES;
     _needsDisplay = YES;
+    mw_mark_tracking_dirty(self);
     if (_postsFrameChangedNotifications) [[NSNotificationCenter defaultCenter] postNotificationName:NSViewFrameDidChangeNotification object:self];
+    mw_tooltip_view_invalidated(self);
 }
 - (void)setBounds:(NSRect)b {
     _bounds = b;
     [_win _mwSetNeedsRender];
     if (_postsBoundsChangedNotifications) [[NSNotificationCenter defaultCenter] postNotificationName:NSViewBoundsDidChangeNotification object:self];
+    mw_tooltip_view_invalidated(self);
 }
 - (void)setBoundsOrigin:(NSPoint)p { [self setBounds:NSMakeRect(p.x, p.y, _bounds.size.width, _bounds.size.height)]; }
 - (void)setBoundsSize:(NSSize)s { [self setBounds:NSMakeRect(_bounds.origin.x, _bounds.origin.y, s.width, s.height)]; }
@@ -830,10 +1035,21 @@ static void spread(CGFloat delta, CGFloat *a, BOOL fa, CGFloat *b, BOOL fb, CGFl
     [v release];
     _needsLayout = YES; g_needs_update = YES;
     [_win _mwSetNeedsRender];
+    if (_win && _win.isVisible && v) {
+        NSViewController *vc = [v viewController];
+        if (vc) {
+            [vc _mwNotifyWillAppear];
+            [vc _mwNotifyDidAppear];
+        }
+    }
 }
 - (void)removeFromSuperview {
     NSView *s = _super;
     if (!s) return;
+    NSWindow *oldWin = _win;
+    NSViewController *vc = [self viewController];
+    BOOL wasVisVC = (oldWin && oldWin.isVisible && vc != nil);
+    if (wasVisVC) [vc _mwNotifyWillDisappear];
     [s willRemoveSubview:self];
     /* as in Cocoa: the ancestors' constraints that mention this view (or a view inside it) go away with it */
     for (NSView *a = s; a; a = a->_super) {
@@ -853,6 +1069,7 @@ static void spread(CGFloat delta, CGFloat *a, BOOL fa, CGFloat *b, BOOL fb, CGFl
     [self _mwSetWindow:nil];
     [s->_subs removeObjectIdenticalTo:self];
     [self viewDidMoveToSuperview];
+    if (wasVisVC) [vc _mwNotifyDidDisappear];
     [self release];
 }
 - (void)replaceSubview:(NSView *)old with:(NSView *)v {
@@ -891,6 +1108,7 @@ static void spread(CGFloat delta, CGFloat *a, BOOL fa, CGFloat *b, BOOL fb, CGFl
     if (_backing) _layer.contentsScale = _win.backingScaleFactor;
 }
 - (void)_mwSetWindow:(NSWindow *)w {
+    mw_tooltip_view_invalidated(self);
     if (w != _win) {
         [self viewWillMoveToWindow:w];
         if (_win && _areas) {
@@ -923,6 +1141,7 @@ static void spread(CGFloat delta, CGFloat *a, BOOL fa, CGFloat *b, BOOL fb, CGFl
     if (_layer) _layer.hidden = h;
     if (h) [self viewDidHide]; else [self viewDidUnhide];
     if (_super) { _super.needsLayout = YES; }
+    if (h) mw_tooltip_view_invalidated(self);
 }
 
 /* ---------------------------------------------------------------- layers */
@@ -964,8 +1183,36 @@ static void spread(CGFloat delta, CGFloat *a, BOOL fa, CGFloat *b, BOOL fb, CGFl
 - (void)layout { }
 - (void)layoutSubtreeIfNeeded {
     static int depth;
-    if (!depth++) mw_solve_layout(self); /* constraints first (whole subtree), then each view's -layout */
-    if (_needsLayout) { _needsLayout = NO; [self layout]; }
+    if (!depth) {
+        if (!mw_subtree_needs_layout(self)) {
+            if (_needsTrackingUpdate) mw_flush_tracking_updates(self);
+            if (mw_ui_prof_enabled()) mw_perf_note_layout_skip();
+            return;
+        }
+        double prof_t0 = mw_ui_prof_enabled() ? mw_perf_layout_begin() : 0.0;
+        depth++;
+        mw_solve_layout(self); /* constraints first (whole subtree), then each view's -layout */
+        if (_needsLayout) {
+            _needsLayout = NO;
+            NSViewController *vc = [self viewController];
+            if (vc) [vc viewWillLayout];
+            [self layout];
+            if (vc) [vc viewDidLayout];
+        }
+        for (NSView *v in [[_subs copy] autorelease]) [v layoutSubtreeIfNeeded];
+        depth--;
+        if (_needsTrackingUpdate) mw_flush_tracking_updates(self);
+        if (prof_t0 > 0.0) mw_perf_layout_end(prof_t0);
+        return;
+    }
+    depth++;
+    if (_needsLayout) {
+        _needsLayout = NO;
+        NSViewController *vc = [self viewController];
+        if (vc) [vc viewWillLayout];
+        [self layout];
+        if (vc) [vc viewDidLayout];
+    }
     for (NSView *v in [[_subs copy] autorelease]) [v layoutSubtreeIfNeeded];
     depth--;
 }
