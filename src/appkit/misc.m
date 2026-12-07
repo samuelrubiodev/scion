@@ -301,7 +301,13 @@ NSNotificationName const NSTextStorageWillProcessEditingNotification = @"NSTextS
 @interface _MWDefaultsValues : NSObject @end
 @implementation _MWDefaultsValues
 - (id)valueForKey:(NSString *)k { return [[NSUserDefaults standardUserDefaults] objectForKey:k]; }
-- (void)setValue:(id)v forKey:(NSString *)k { [[NSUserDefaults standardUserDefaults] setObject:v forKey:k]; }
+- (void)setValue:(id)v forKey:(NSString *)k {
+    if (k) {
+        id cur = [[NSUserDefaults standardUserDefaults] objectForKey:k];
+        if (cur == v || (cur && v && [cur isEqual:v])) return;
+    }
+    [[NSUserDefaults standardUserDefaults] setObject:v forKey:k];
+}
 @end
 @implementation NSUserDefaultsController { _MWDefaultsValues *_values; NSDictionary *_initial; }
 static NSUserDefaultsController *g_udc;
@@ -502,9 +508,46 @@ static void defaults_changed(NSString *k, BOOL did) {   /* observers of values.<
 @implementation NSOpenPanel (MWMore) - (void)setAccessoryViewDisclosed:(BOOL)f {} - (BOOL)isAccessoryViewDisclosed { return YES; } @end
 @implementation WebView (MWPrefs) - (id)preferences { return nil; } - (void)setPreferences:(id)p {} - (void)stopLoading:(id)s {} @end
 
+extern NSString *const NSNoSelectionPlaceholderBindingOption;
 /* ======================================================================= bindings: the bound value follows the model through KVO */
 @interface NSObject (MWBindingStore) - (NSMutableDictionary *)_mwBindings; @end
 @interface _MWBinding : NSObject { @public id target; NSString *binding, *keyPath; id observed; NSDictionary *options; BOOL applying; } @end
+
+static id mw_eval_binding_val(_MWBinding *bi) {
+    if (!bi || !bi->observed || !bi->keyPath) return nil;
+    id v = [bi->observed valueForKeyPath:bi->keyPath];
+    NSValueTransformer *t = bi->options[NSValueTransformerBindingOption];
+    if (!t && bi->options[NSValueTransformerNameBindingOption]) {
+        t = [NSValueTransformer valueTransformerForName:bi->options[NSValueTransformerNameBindingOption]];
+    }
+    if (t) v = [t transformedValue:v];
+    return v;
+}
+
+void mw_binding_push(id control, NSString *binding, id value) {
+    if (!control || !binding) return;
+    NSMutableDictionary *d = objc_getAssociatedObject(control, "mw_bindings");
+    if (!d) return;
+    _MWBinding *bi = d[binding];
+    if (!bi || bi->applying || !bi->observed || !bi->keyPath) return;
+    bi->applying = YES;
+    [[bi retain] autorelease];
+    @try {
+        id outVal = value;
+        NSValueTransformer *t = bi->options[NSValueTransformerBindingOption];
+        if (!t && bi->options[NSValueTransformerNameBindingOption]) {
+            t = [NSValueTransformer valueTransformerForName:bi->options[NSValueTransformerNameBindingOption]];
+        }
+        if (t && [[t class] allowsReverseTransformation]) {
+            outVal = [t reverseTransformedValue:outVal];
+        }
+        [bi->observed setValue:outVal forKeyPath:bi->keyPath];
+    } @catch (NSException *e) {
+    } @finally {
+        bi->applying = NO;
+    }
+}
+
 @implementation _MWBinding
 - (void)_mwInvalidate {
     if (observed) { [observed removeObserver:self forKeyPath:keyPath]; [observed release]; observed = nil; }
@@ -516,12 +559,48 @@ static void defaults_changed(NSString *k, BOOL did) {   /* observers of values.<
     applying = YES;
     [[self retain] autorelease];
     @try {
-        id v = [observed valueForKeyPath:keyPath];
-        NSValueTransformer *t = options[NSValueTransformerBindingOption];
-        if (!t && options[NSValueTransformerNameBindingOption]) t = [NSValueTransformer valueTransformerForName:options[NSValueTransformerNameBindingOption]];
-        if (t) v = [t transformedValue:v];
-        if (!v && options[NSNullPlaceholderBindingOption]) v = options[NSNullPlaceholderBindingOption];
         NSString *b = binding;
+        /* 1. Multi-predicate enabled / enabled2 / enabled3... logical AND */
+        if ([b isEqualToString:NSEnabledBinding] || [b hasPrefix:@"enabled"]) {
+            NSDictionary *all = [target _mwBindings];
+            BOOL enabled = YES;
+            for (NSString *k in all) {
+                if (![k isEqualToString:NSEnabledBinding] && ![k hasPrefix:@"enabled"]) continue;
+                id val = mw_eval_binding_val((_MWBinding *)all[k]);
+                if (![val boolValue]) { enabled = NO; break; }
+            }
+            [target setValue:@(enabled) forKey:@"enabled"];
+            return;
+        }
+        /* 2. NSSegmentedControl selectedIndex / selectedTag */
+        if ([target isKindOfClass:[NSSegmentedControl class]] &&
+            ([b isEqualToString:@"selectedIndex"] || [b isEqualToString:@"selectedTag"])) {
+            id v = mw_eval_binding_val(self);
+            if (!v && options[NSNullPlaceholderBindingOption]) v = options[NSNullPlaceholderBindingOption];
+            if (!v && options[NSNoSelectionPlaceholderBindingOption]) v = options[NSNoSelectionPlaceholderBindingOption];
+            NSSegmentedControl *sc = (NSSegmentedControl *)target;
+            if ([b isEqualToString:@"selectedTag"]) {
+                if (v && v != [NSNull null]) [sc selectSegmentWithTag:[v integerValue]];
+                else [sc setSelectedSegment:-1];
+            } else {
+                [sc setSelectedSegment:(v && v != [NSNull null]) ? [v integerValue] : -1];
+            }
+            return;
+        }
+        /* 3. NSTextField value with NSNullPlaceholderBindingOption keeps stringValue empty and sets placeholderString */
+        if ([b isEqualToString:NSValueBinding] && [target isKindOfClass:[NSTextField class]] && options[NSNullPlaceholderBindingOption]) {
+            id v = mw_eval_binding_val(self);
+            NSTextField *tf = (NSTextField *)target;
+            tf.placeholderString = [options[NSNullPlaceholderBindingOption] description];
+            if (!v || ([v isKindOfClass:[NSString class]] && ![(NSString *)v length])) {
+                tf.stringValue = @"";
+            } else {
+                tf.stringValue = [v description];
+            }
+            return;
+        }
+        id v = mw_eval_binding_val(self);
+        if (!v && options[NSNullPlaceholderBindingOption]) v = options[NSNullPlaceholderBindingOption];
         if ([b hasPrefix:@"displayPatternValue"] || [b hasPrefix:@"displayPatternTitle"]) {   /* "%{value1}@ of %{value2}@" */
             NSString *pattern = nil; NSMutableString *out = nil;
             BOOL title = [b hasPrefix:@"displayPatternTitle"];
@@ -545,9 +624,9 @@ static void defaults_changed(NSString *k, BOOL did) {   /* observers of values.<
         }
         if ([b isEqualToString:NSValueBinding] && [target isKindOfClass:[NSButton class]]) [(NSButton *)target setState:[v boolValue] ? NSControlStateValueOn : NSControlStateValueOff];
         else if ([b isEqualToString:NSValueBinding] && [target respondsToSelector:@selector(setObjectValue:)]) [target setObjectValue:v];
-        else if ([b isEqualToString:NSEnabledBinding] || [b hasPrefix:@"enabled"]) [target setValue:@([v boolValue]) forKey:@"enabled"];
         else if ([b isEqualToString:NSHiddenBinding]) [target setValue:@([v boolValue]) forKey:@"hidden"];
         else if ([b isEqualToString:@"selectedIndex"] && [target respondsToSelector:@selector(selectItemAtIndex:)]) [target selectItemAtIndex:[v integerValue]];
+        else if ([b isEqualToString:@"selectedIndex"] && [target respondsToSelector:@selector(setSelectedSegment:)]) [target setSelectedSegment:[v integerValue]];
         else if ([b isEqualToString:@"selectedTag"] && [target respondsToSelector:@selector(selectItemWithTag:)]) [target selectItemWithTag:[v integerValue]];
         else [target setValue:v forKey:b];
     } @catch (NSException *e) {
@@ -637,39 +716,7 @@ static CGAffineTransform affine(NSAffineTransform *t) { MWAffine a = [t transfor
 - (BOOL)setName:(NSString *)n { [_name release]; _name = [n copy]; return YES; }
 @end
 
-/* NSToolbar: kept as data; windows show no toolbar strip (ponytail: draw the items under the title bar) */
-@interface NSToolbarItem : NSObject <NSCopying>
-@property(readonly, copy) NSString *itemIdentifier; @property(copy) NSString *label, *paletteLabel, *toolTip;
-@property(retain) NSImage *image; @property(retain) NSView *view; @property(assign) id target; @property SEL action;
-@property NSInteger tag; @property(getter=isEnabled) BOOL enabled; @property(getter=isBordered) BOOL bordered;
-@end
-@implementation NSToolbarItem
-- (instancetype)initWithItemIdentifier:(NSString *)i { if ((self = [super init])) { _itemIdentifier = [i copy]; _enabled = YES; } return self; }
-- (void)dealloc { [_itemIdentifier release]; [_label release]; [_paletteLabel release]; [_toolTip release]; [_image release]; [_view release]; [super dealloc]; }
-- (id)copyWithZone:(NSZone *)z { return [self retain]; }
-- (void)validate {}
-@end
-@interface NSToolbar : NSObject
-@property(readonly, copy) NSString *identifier; @property(assign) id delegate; @property(getter=isVisible) BOOL visible;
-@property BOOL allowsUserCustomization, autosavesConfiguration, showsBaselineSeparator; @property NSInteger displayMode, sizeMode;
-@property(copy) NSString *selectedItemIdentifier;
-@end
-@implementation NSToolbar { NSMutableArray *_items; }
-- (instancetype)initWithIdentifier:(NSString *)i { if ((self = [super init])) { _identifier = [i copy]; _visible = YES; _items = [[NSMutableArray alloc] init]; } return self; }
-- (instancetype)init { return [self initWithIdentifier:@""]; }
-- (void)dealloc { [_identifier release]; [_items release]; [_selectedItemIdentifier release]; [super dealloc]; }
-- (void)setDelegate:(id)d {
-    _delegate = d;
-    [_items removeAllObjects];
-    if ([d respondsToSelector:@selector(toolbarDefaultItemIdentifiers:)] && [d respondsToSelector:@selector(toolbar:itemForItemIdentifier:willBeInsertedIntoToolbar:)])
-        for (NSString *i in [d toolbarDefaultItemIdentifiers:self]) { id it = [d toolbar:self itemForItemIdentifier:i willBeInsertedIntoToolbar:YES]; if (it) [_items addObject:it]; }
-}
-- (NSArray *)items { return [[_items copy] autorelease]; }
-- (NSArray *)visibleItems { return [self items]; }
-- (void)insertItemWithItemIdentifier:(NSString *)i atIndex:(NSInteger)n {}
-- (void)removeItemAtIndex:(NSInteger)n { if (n >= 0 && n < (NSInteger)_items.count) [_items removeObjectAtIndex:(NSUInteger)n]; }
-- (void)validateVisibleItems {}
-@end
+/* NSToolbar and NSToolbarItem are implemented in toolbar.m */
 
 /* NSDatePicker: shows the date as text (ponytail: no stepper or calendar to pick with) */
 @interface NSDatePicker : NSControl
@@ -733,73 +780,7 @@ static CGAffineTransform affine(NSAffineTransform *t) { MWAffine a = [t transfor
 @end
 
 /* Child view controller hierarchy (AppKit container view controllers) */
-@interface _MWChildControllers : NSObject { @public NSMutableArray *items; } @end
-@implementation _MWChildControllers
-- (instancetype)init { if ((self = [super init])) items = [[NSMutableArray alloc] init]; return self; }
-- (void)dealloc {
-    for (id c in items) objc_setAssociatedObject(c, "mw_parent", nil, OBJC_ASSOCIATION_ASSIGN);
-    [items release];
-    [super dealloc];
-}
-@end
-@implementation NSViewController (MWChildControllers)
-- (NSMutableArray *)_mwChildren:(BOOL)create {
-    _MWChildControllers *box = objc_getAssociatedObject(self, "mw_children");
-    if (!box && create) {
-        box = [[[_MWChildControllers alloc] init] autorelease];
-        objc_setAssociatedObject(self, "mw_children", box, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    }
-    return box ? box->items : nil;
-}
-- (NSArray *)childViewControllers {
-    NSMutableArray *a = [self _mwChildren:NO];
-    return a ? [[a copy] autorelease] : @[];
-}
-- (void)setChildViewControllers:(NSArray *)children {
-    NSMutableArray *a = [self _mwChildren:NO];
-    while ([a count]) [self removeChildViewControllerAtIndex:(NSInteger)[a count] - 1];
-    for (NSViewController *c in children) [self addChildViewController:c];
-}
-- (NSViewController *)parentViewController {
-    return objc_getAssociatedObject(self, "mw_parent");
-}
-- (void)insertChildViewController:(NSViewController *)c atIndex:(NSInteger)i {
-    if (!c || c == self) return;
-    if ([c parentViewController]) [c removeFromParentViewController];
-    NSMutableArray *a = [self _mwChildren:YES];
-    NSUInteger idx = i < 0 ? 0 : (NSUInteger)i > [a count] ? [a count] : (NSUInteger)i;
-    [a insertObject:c atIndex:idx];
-    objc_setAssociatedObject(c, "mw_parent", self, OBJC_ASSOCIATION_ASSIGN);
-}
-- (void)addChildViewController:(NSViewController *)c {
-    NSMutableArray *a = [self _mwChildren:YES];
-    [self insertChildViewController:c atIndex:(NSInteger)[a count]];
-}
-- (void)removeChildViewControllerAtIndex:(NSInteger)i {
-    NSMutableArray *a = [self _mwChildren:NO];
-    if (!a || i < 0 || (NSUInteger)i >= [a count]) return;
-    NSViewController *c = [a objectAtIndex:(NSUInteger)i];
-    objc_setAssociatedObject(c, "mw_parent", nil, OBJC_ASSOCIATION_ASSIGN);
-    [a removeObjectAtIndex:(NSUInteger)i];
-}
-- (void)removeFromParentViewController {
-    NSViewController *p = [self parentViewController];
-    if (!p) return;
-    NSMutableArray *a = [p _mwChildren:NO];
-    NSUInteger idx = [a indexOfObjectIdenticalTo:self];
-    if (idx != NSNotFound) [p removeChildViewControllerAtIndex:(NSInteger)idx];
-    else objc_setAssociatedObject(self, "mw_parent", nil, OBJC_ASSOCIATION_ASSIGN);
-}
-- (void)transitionFromViewController:(NSViewController *)fromVC toViewController:(NSViewController *)toVC options:(NSUInteger)opts completionHandler:(void (^)(void))h {
-    if (fromVC && toVC && fromVC != toVC) {
-        NSView *container = fromVC.view.superview ?: self.view;
-        toVC.view.frame = fromVC.view.frame;
-        if (fromVC.view.superview) [container replaceSubview:fromVC.view with:toVC.view];
-        else [container addSubview:toVC.view];
-    }
-    if (h) h();
-}
-@end
+/* NSViewController childViewControllers are integrated directly in widgets.m */
 @implementation NSLayoutConstraint (MWAnimator) - (instancetype)animator { return self; } @end
 /* -[NSImage setName:]: registers the image for +imageNamed: (ponytail: kept here, +imageNamed: does not consult it yet) */
 @implementation NSImage (MWName)
