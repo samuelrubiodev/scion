@@ -4,6 +4,7 @@
  * Prints "TOOLTIPS OK". ARC. */
 #import <Cocoa/Cocoa.h>
 #include <stdio.h>
+#include <unistd.h>
 #include <stdlib.h>
 #include <stdint.h>
 
@@ -321,14 +322,18 @@ int main(void) {
         {
             extern int64_t _scion_ui(int op, uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e);
             const int kUI_TEST = 25;
-            NSWindow *underWin = [[NSWindow alloc] initWithContentRect:NSMakeRect(100, 100, 220, 180)
+            /* Use PID-offset coordinates in the right half of the display and raise our pair
+             * before each real X11 hit-test so concurrent test processes on shared Xvfb cannot occlude them. */
+            int pidOff = (int)(getpid() % 5) * 24;
+            CGFloat bx = 560.0 + pidOff, by = 380.0 + (pidOff / 2);
+            NSWindow *underWin = [[NSWindow alloc] initWithContentRect:NSMakeRect(bx, by, 220, 180)
                                                              styleMask:NSWindowStyleMaskBorderless
                                                                backing:NSBackingStoreBuffered defer:NO];
             underWin.releasedWhenClosed = NO;
             [underWin makeKeyAndOrderFront:nil];
             [underWin display];
 
-            NSWindow *overWin = [[NSWindow alloc] initWithContentRect:NSMakeRect(100, 100, 220, 180)
+            NSWindow *overWin = [[NSWindow alloc] initWithContentRect:NSMakeRect(bx, by, 220, 180)
                                                             styleMask:NSWindowStyleMaskBorderless
                                                               backing:NSBackingStoreBuffered defer:NO];
             overWin.releasedWhenClosed = NO;
@@ -346,6 +351,8 @@ int main(void) {
             int sx = (int)(NSMidX(f));
             int sy = (int)(scrH - NSMidY(f));
 
+            [underWin orderFront:nil];
+            [overWin orderFront:nil];
             int64_t hitBefore = _scion_ui(kUI_TEST, 7, (uint64_t)sx, (uint64_t)sy, 0, 0);
             if (hitBefore != -2) {
                 /* Real X11 host (Linux native): verify XShape ShapeInput routes pointer to underlying window */
@@ -354,6 +361,8 @@ int main(void) {
                       (long long)hitBefore, (long)overWin.windowNumber, (long)underWin.windowNumber);
 
                 overWin.ignoresMouseEvents = YES;
+                [underWin orderFront:nil];
+                [overWin orderFront:nil];
                 pump(0.03);
                 int64_t hitThrough = _scion_ui(kUI_TEST, 7, (uint64_t)sx, (uint64_t)sy, 0, 0);
                 CHECK(hitThrough == (int64_t)underWin.windowNumber,
@@ -361,8 +370,9 @@ int main(void) {
                       (long long)hitThrough, (long)underWin.windowNumber);
 
                 /* Resize + hide/show reuse must preserve ignoresMouseEvents=YES */
-                [overWin setFrame:NSMakeRect(90, 90, 240, 200) display:YES];
+                [overWin setFrame:NSMakeRect(bx - 10, by - 10, 240, 200) display:YES];
                 [overWin orderOut:nil];
+                [underWin orderFront:nil];
                 [overWin orderFront:nil];
                 pump(0.03);
                 int64_t hitAfterResizeReuse = _scion_ui(kUI_TEST, 7, (uint64_t)sx, (uint64_t)sy, 0, 0);
@@ -372,6 +382,8 @@ int main(void) {
 
                 /* Disable ignoresMouseEvents: input region must be restored cleanly */
                 overWin.ignoresMouseEvents = NO;
+                [underWin orderFront:nil];
+                [overWin orderFront:nil];
                 pump(0.03);
                 int64_t hitRestored = _scion_ui(kUI_TEST, 7, (uint64_t)sx, (uint64_t)sy, 0, 0);
                 CHECK(hitRestored == (int64_t)overWin.windowNumber,

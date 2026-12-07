@@ -172,6 +172,8 @@ static void key(Win *w, uint8_t mac, uint32_t base, bool down, bool repeat) {
 }
 
 
+static std::thread::id g_ui_thread;
+
 /* ======================================================================= Coordinated X11 error handler (AUD-10) */
 namespace {
 struct X11ErrCapture {
@@ -195,7 +197,10 @@ static int scion_x11_coordinated_err_handler(Display *dpy, XErrorEvent *err) {
                 return 0;
             }
         }
-        if (dpy && dpy == g_x11_ui_dpy) {
+        if ((dpy && dpy == g_x11_ui_dpy) || std::this_thread::get_id() == g_ui_thread) {
+            /* Async X11 errors on Scion's UI/SDL thread (e.g. BadWindow on X_SendEvent during
+             * rapid window teardown) must not reach Xlib's default exit(1) handler, which would
+             * deadlock guest callers waiting in on_ui(). Unrelated displays/threads still chain. */
             TRACE("X11 UI error: code=%d req=%d minor=%d res=0x%lx serial=%lu\n",
                   (int)err->error_code, (int)err->request_code, (int)err->minor_code,
                   (unsigned long)err->resourceid, (unsigned long)err->serial);
@@ -375,7 +380,6 @@ static std::vector<MwMenuItem> g_menu; static std::vector<std::string> g_menu_st
 /* ======================================================================= UI thread */
 struct Req { int op; A a, b, c, d, e; A r; bool done; };
 static Uint32 g_req_event = (Uint32)-1;
-static std::thread::id g_ui_thread;
 static std::mutex g_reqmu;
 static std::condition_variable g_reqcv;
 static std::deque<Req *> g_reqs;
@@ -460,6 +464,7 @@ static void ui_start() {
     std::call_once(once, [] {
         std::mutex m; std::condition_variable cv; bool ready = false;
         std::thread([&] {
+            g_ui_thread = std::this_thread::get_id();
             SDL_SetHint(SDL_HINT_NO_SIGNAL_HANDLERS, "1");          /* signals belong to the guest */
             SDL_SetHint(SDL_HINT_VIDEODRIVER, "x11");               /* Metal layers draw into X11 windows (XWayland on Wayland) */
             XInitThreads();                                          /* Vulkan presents from other threads */
