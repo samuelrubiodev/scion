@@ -92,6 +92,8 @@ static int mw_kb_diag_enabled(void) {
 }
 @end
 
+extern void _scion_drain_hotkeys(void);
+
 @implementation NSRunLoop (MWHotkeyDrain)
 - (int)_mwHKPass {
     _scion_drain_hotkeys();

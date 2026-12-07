@@ -273,7 +273,6 @@ void CFDataGetBytes(CFDataRef d, CFRange r, uint8_t *buf) {
 
 /* ---------------- Text Input Sources (TIS) host bridge in Foundation (independent of AppKit, AUD-09) ---------------- */
 #include "../uibridge.h"
-#include <pthread.h>
 
 extern int64_t _scion_ui(int op, uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e);
 typedef void *(*MwTisCreateFn)(int kind);
@@ -336,7 +335,7 @@ typedef struct {
 }
 @end
 
-static pthread_mutex_t g_tis_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t g_tis_mu;
 static _MWTISInputSource *g_cached_tis;
 static _MWTISInputSource *g_cached_ascii_tis;
 

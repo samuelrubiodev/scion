@@ -204,6 +204,7 @@ static const char kSegRasterImgKey = 0;
 static const char kSegRasterMetaKey = 0;
 
 @interface NSImage (MWCacheGenDecl)
+- (BOOL)_mwDrawHandlerIn:(NSRect)r;
 - (uint64_t)_mwCacheGen;
 @end
 
@@ -242,7 +243,7 @@ static void mw_draw_seg_image(NSImage *img, NSRect dst, NSColor *tint, NSView *v
         NSGraphicsContext *g = [NSGraphicsContext graphicsContextWithBitmapImageRep:bm];
         [NSGraphicsContext saveGraphicsState];
         [NSGraphicsContext setCurrentContext:g];
-        BOOL ok = [(id)img _mwDrawHandlerIn:NSMakeRect(0, 0, img.size.width, img.size.height)];
+        BOOL ok = [img _mwDrawHandlerIn:NSMakeRect(0, 0, img.size.width, img.size.height)];
         [NSGraphicsContext restoreGraphicsState];
         NSImage *tmp = [[[NSImage alloc] initWithSize:img.size] autorelease];
         [tmp addRepresentation:bm];

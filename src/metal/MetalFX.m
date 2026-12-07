@@ -6,6 +6,7 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #import <MetalFX/MetalFX.h>
+extern id objc_msgSend(id, SEL, ...);
 
 static NSString *const kFXSource = @
     "#include <metal_stdlib>\n"
