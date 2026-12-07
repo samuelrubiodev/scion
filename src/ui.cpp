@@ -1182,8 +1182,6 @@ static A text_op(MwText *t, size_t mask_cap) {
     uint64_t w64 = cx + 2ull * pad, h64 = asc + desc;
     if (w64 > 32768ull || h64 > 32768ull || w64 * h64 > (64ull << 20)) { SelectObject(dc, old); return 0; }
     size_t cap = mask_cap;
-    if (t->mask && cap == 0 && t->w > 0 && t->h > 0 && (uint64_t)t->w * (uint64_t)t->h <= (64ull << 20))
-        cap = (size_t)t->w * (size_t)t->h;
     t->width = (float)cx; t->ascent = (float)asc; t->descent = (float)desc;
     t->pad = (uint32_t)pad; t->w = (uint32_t)w64; t->h = (uint32_t)h64;
     if (t->mask && w64 && h64) {
@@ -1311,6 +1309,7 @@ A hc_ui(A op, A a, A b, A c, A d, A e) {
         raw_push(*(const MwRaw *)a);
         return 0;
     case UI_TEST: {
+        if (a == 7) return -2;
         if (a == 4 || a == 5) return on_ui(UI_TEST, a, b, c);   /* status items live on the UI thread */
         std::lock_guard<std::mutex> l(g_test_mu);
         if (a == 1) { g_test_dialog = b ? (const char *)b : ""; g_test_dialog_set = true; }

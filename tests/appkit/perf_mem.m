@@ -249,12 +249,24 @@ int main(void) {
             for (size_t i = 0; i < sizeof tiny; i++) if (tiny[i] != 0xA5) { canaryIntact = 0; break; }
             CHECK(sr2 == -2 && canaryIntact, "UI_TEXT cache hit rejects too-small mask_cap=4 without overflow (r=%lld)", (long long)sr2);
 
-            /* Legacy cap=0 with zeroed w/h must also be rejected */
-            TestMwText tZeroCap = {0};
-            tZeroCap.font = ".AppleSystemUIFont"; tZeroCap.text = "AUD04a_Boundary_Text_123"; tZeroCap.size = 16.0f; tZeroCap.weight = 400;
-            tZeroCap.mask = tiny;
-            int64_t sr3 = _scion_ui(kUI_TEXT, (uint64_t)(uintptr_t)&tZeroCap, 0, 0, 0, 0);
-            CHECK(sr3 == -2, "UI_TEXT cap=0 with zeroed w/h rejected with -2 (r=%lld)", (long long)sr3);
+            /* cap=0 with mask != NULL must ALWAYS be rejected (even with pre-populated w/h) on both hit and miss */
+            memset(tiny, 0xA5, sizeof tiny);
+            TestMwText tZeroCapHit = tm; /* pre-populated w/h from prior measure, warm cache hit */
+            tZeroCapHit.mask = tiny;
+            int64_t sr3 = _scion_ui(kUI_TEXT, (uint64_t)(uintptr_t)&tZeroCapHit, 0, 0, 0, 0);
+            canaryIntact = 1;
+            for (size_t i = 0; i < sizeof tiny; i++) if (tiny[i] != 0xA5) { canaryIntact = 0; break; }
+            CHECK(sr3 == -2 && canaryIntact, "UI_TEXT cap=0 with pre-populated w/h rejected on cache hit without write (r=%lld)", (long long)sr3);
+
+            memset(tiny, 0xA5, sizeof tiny);
+            TestMwText tZeroCapMiss = {0};
+            tZeroCapMiss.font = ".AppleSystemUIFont"; tZeroCapMiss.text = "AUD04a_ZeroCap_Miss_Unique_987"; tZeroCapMiss.size = 16.0f; tZeroCapMiss.weight = 400;
+            tZeroCapMiss.w = 500; tZeroCapMiss.h = 500; /* caller lies about w/h with cap=0 */
+            tZeroCapMiss.mask = tiny;
+            int64_t sr4 = _scion_ui(kUI_TEXT, (uint64_t)(uintptr_t)&tZeroCapMiss, 0, 0, 0, 0);
+            canaryIntact = 1;
+            for (size_t i = 0; i < sizeof tiny; i++) if (tiny[i] != 0xA5) { canaryIntact = 0; break; }
+            CHECK(sr4 == -2 && canaryIntact, "UI_TEXT cap=0 with forged w/h rejected on cache miss without write (r=%lld)", (long long)sr4);
         }
 
         /* 2d. AUD-04b: Framebuffer lifecycle across create/destroy and hide/show (large & small windows) */

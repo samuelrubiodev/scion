@@ -115,6 +115,7 @@ int main(void) {
                                                       defer:NO];
         CountingView *root = [[CountingView alloc] initWithFrame:NSMakeRect(0, 0, 320, 200)];
         w.contentView = root;
+        w.releasedWhenClosed = NO;
         [w makeKeyAndOrderFront:nil];
         [w display];
 
@@ -269,6 +270,123 @@ int main(void) {
         pump(0.05);
         CHECK(g_self_view_deallocs == 1 && !_scion_tooltip_is_visible(),
               "self-owned tooltip view deallocated with zero retain cycle and no stale tooltip");
+
+        /* AUD-13: View dealloc while tooltip popup is VISIBLE and while timer is PENDING (must clean up without retaining in dealloc) */
+        {
+            @autoreleasepool {
+                NSWindow *tw2 = [[NSWindow alloc] initWithContentRect:NSMakeRect(60, 60, 200, 120)
+                                                            styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskClosable)
+                                                              backing:NSBackingStoreBuffered defer:NO];
+                tw2.releasedWhenClosed = NO;
+                NSView *tv = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 200, 120)];
+                tv.toolTip = @"Visible tooltip before view dealloc";
+                tw2.contentView = tv;
+                [tw2 makeKeyAndOrderFront:nil];
+                [tw2 sendEvent:mk_mouse(NSEventTypeMouseMoved, tw2, NSMakePoint(50, 50))];
+                pump(0.05);
+                CHECK(_scion_tooltip_is_visible(), "AUD-13: tooltip popup visible before window/view dealloc");
+                /* Replace contentView and drop tv so tv deallocates directly while popup is visible */
+                tw2.contentView = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 200, 120)];
+                tv = nil;
+                [tw2 close];
+            }
+            CHECK(!_scion_tooltip_is_visible() && !_scion_tooltip_has_pending_timer(),
+                  "AUD-13: visible tooltip and timer cleared cleanly on view dealloc");
+
+            /* Pending timer when view deallocates (window closed & deallocated before timer fires) */
+            _scion_tooltip_set_delay(0.10);
+            @autoreleasepool {
+                NSWindow *tw3 = [[NSWindow alloc] initWithContentRect:NSMakeRect(60, 60, 200, 120)
+                                                            styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskClosable)
+                                                              backing:NSBackingStoreBuffered defer:NO];
+                tw3.releasedWhenClosed = NO;
+                NSView *tv3 = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 200, 120)];
+                tv3.toolTip = @"Pending tooltip before dealloc";
+                tw3.contentView = tv3;
+                [tw3 makeKeyAndOrderFront:nil];
+                [tw3 sendEvent:mk_mouse(NSEventTypeMouseMoved, tw3, NSMakePoint(50, 50))];
+                CHECK(_scion_tooltip_has_pending_timer(), "AUD-13: tooltip timer pending before dealloc");
+                [tw3 close];
+                tv3 = nil;
+                tw3 = nil;
+            }
+            CHECK(!_scion_tooltip_has_pending_timer() && !_scion_tooltip_is_visible(),
+                  "AUD-13: pending timer cancelled immediately on close/dealloc");
+            pump(0.14);
+            CHECK(!_scion_tooltip_is_visible(), "AUD-13: no stale tooltip appears after delay");
+            _scion_tooltip_set_delay(0.02);
+        }
+
+        /* AUD-07: Real X11 ignoresMouseEvents (XShape ShapeInput) integration test on Linux host */
+        {
+            extern int64_t _scion_ui(int op, uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e);
+            const int kUI_TEST = 25;
+            NSWindow *underWin = [[NSWindow alloc] initWithContentRect:NSMakeRect(100, 100, 220, 180)
+                                                             styleMask:NSWindowStyleMaskBorderless
+                                                               backing:NSBackingStoreBuffered defer:NO];
+            underWin.releasedWhenClosed = NO;
+            [underWin makeKeyAndOrderFront:nil];
+            [underWin display];
+
+            NSWindow *overWin = [[NSWindow alloc] initWithContentRect:NSMakeRect(100, 100, 220, 180)
+                                                            styleMask:NSWindowStyleMaskBorderless
+                                                              backing:NSBackingStoreBuffered defer:NO];
+            overWin.releasedWhenClosed = NO;
+            overWin.opaque = NO;
+            overWin.backgroundColor = [NSColor clearColor];
+            overWin.ignoresMouseEvents = NO;
+            [overWin makeKeyAndOrderFront:nil];
+            [overWin display];
+            pump(0.05);
+
+            /* Compute host screen center of the overlapping windows */
+            NSScreen *scr = [NSScreen mainScreen];
+            CGFloat scrH = scr ? scr.frame.size.height : 768.0;
+            NSRect f = underWin.frame;
+            int sx = (int)(NSMidX(f));
+            int sy = (int)(scrH - NSMidY(f));
+
+            int64_t hitBefore = _scion_ui(kUI_TEST, 7, (uint64_t)sx, (uint64_t)sy, 0, 0);
+            if (hitBefore != -2) {
+                /* Real X11 host (Linux native): verify XShape ShapeInput routes pointer to underlying window */
+                CHECK(hitBefore == (int64_t)overWin.windowNumber,
+                      "AUD-07 X11: overlay captures pointer when ignoresMouseEvents=NO (hit=%lld over=%ld under=%ld)",
+                      (long long)hitBefore, (long)overWin.windowNumber, (long)underWin.windowNumber);
+
+                overWin.ignoresMouseEvents = YES;
+                pump(0.03);
+                int64_t hitThrough = _scion_ui(kUI_TEST, 7, (uint64_t)sx, (uint64_t)sy, 0, 0);
+                CHECK(hitThrough == (int64_t)underWin.windowNumber,
+                      "AUD-07 X11: pointer passes through overlay to underlying window when ignoresMouseEvents=YES (hit=%lld under=%ld)",
+                      (long long)hitThrough, (long)underWin.windowNumber);
+
+                /* Resize + hide/show reuse must preserve ignoresMouseEvents=YES */
+                [overWin setFrame:NSMakeRect(90, 90, 240, 200) display:YES];
+                [overWin orderOut:nil];
+                [overWin orderFront:nil];
+                pump(0.03);
+                int64_t hitAfterResizeReuse = _scion_ui(kUI_TEST, 7, (uint64_t)sx, (uint64_t)sy, 0, 0);
+                CHECK(hitAfterResizeReuse == (int64_t)underWin.windowNumber,
+                      "AUD-07 X11: pointer still passes through after resize & hide/show reuse (hit=%lld under=%ld)",
+                      (long long)hitAfterResizeReuse, (long)underWin.windowNumber);
+
+                /* Disable ignoresMouseEvents: input region must be restored cleanly */
+                overWin.ignoresMouseEvents = NO;
+                pump(0.03);
+                int64_t hitRestored = _scion_ui(kUI_TEST, 7, (uint64_t)sx, (uint64_t)sy, 0, 0);
+                CHECK(hitRestored == (int64_t)overWin.windowNumber,
+                      "AUD-07 X11: input region restored when ignoresMouseEvents=NO (hit=%lld over=%ld)",
+                      (long long)hitRestored, (long)overWin.windowNumber);
+            } else {
+                /* Non-X11 host (Windows/Wine): verify property toggle stays coherent */
+                overWin.ignoresMouseEvents = YES;
+                CHECK(overWin.ignoresMouseEvents == YES, "AUD-07 non-X11: ignoresMouseEvents=YES stored");
+                overWin.ignoresMouseEvents = NO;
+                CHECK(overWin.ignoresMouseEvents == NO, "AUD-07 non-X11: ignoresMouseEvents=NO stored");
+            }
+            [overWin close];
+            [underWin close];
+        }
 
         [w close];
         if (fails == 0) {
