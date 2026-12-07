@@ -161,14 +161,17 @@ static void *worker(void *a) {
 /* like GCD's overcommit: if work is queued but nothing was dequeued for 20 ms (every worker blocked, e.g. waiting
  * for another queued item), add a worker, up to 256 */
 int usleep(uint32_t);
+static pthread_cond_t watchdog_cv;
 static int watchdog_on;
 static void *watchdog(void *a) {
-    unsigned long last = 0;
     for (;;) {
+        pthread_mutex_lock(&pool_lock);
+        while (pool_len <= pool_idle) pthread_cond_wait(&watchdog_cv, &pool_lock);
+        unsigned long last = pool_taken;
+        pthread_mutex_unlock(&pool_lock);
         usleep(20000);
         pthread_mutex_lock(&pool_lock);
         if (pool_len && !pool_idle && pool_taken == last && pool_threads < 256) { void *t; pool_threads++; pthread_create(&t, 0, worker, 0); }
-        last = pool_taken;
         pthread_mutex_unlock(&pool_lock);
     }
     return a;
@@ -180,8 +183,15 @@ static void pool_push(dfunc fn, void *ctx) {
     pool_tail = it;
     pool_len++;
     long ncpu = sysconf(58); if (ncpu < 2) ncpu = 2;
-    if (pool_len > pool_idle && pool_threads < ncpu * 2) { void *t; pool_threads++; pthread_create(&t, 0, worker, 0); }
-    if (!watchdog_on) { void *t; watchdog_on = 1; pthread_create(&t, 0, watchdog, 0); }
+    if (pool_len > pool_idle) {
+        if (pool_threads < ncpu * 2) {
+            void *t; pool_threads++; pthread_create(&t, 0, worker, 0);
+        } else if (!watchdog_on) {
+            void *t; watchdog_on = 1; pthread_create(&t, 0, watchdog, 0);
+        } else {
+            pthread_cond_signal(&watchdog_cv);
+        }
+    }
     pthread_cond_signal(&pool_cv);
     pthread_mutex_unlock(&pool_lock);
 }
