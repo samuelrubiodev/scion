@@ -195,6 +195,21 @@ static NSString *const kTestSizeChangedNotif = @"ScionTestSizeChangedNotif";
 }
 @end
 
+@interface CustomTestPopover : NSPopover
+@end
+@implementation CustomTestPopover
+@end
+
+@interface TestPopoverDelegate : NSObject <NSPopoverDelegate>
+@property (nonatomic) NSInteger willShows, didShows, willCloses, didCloses;
+@end
+@implementation TestPopoverDelegate
+- (void)popoverWillShow:(NSNotification *)n { (void)n; _willShows++; }
+- (void)popoverDidShow:(NSNotification *)n { (void)n; _didShows++; }
+- (void)popoverWillClose:(NSNotification *)n { (void)n; _willCloses++; }
+- (void)popoverDidClose:(NSNotification *)n { (void)n; _didCloses++; }
+@end
+
 int main(void) {
     @autoreleasepool {
         [NSApplication sharedApplication];
@@ -578,6 +593,128 @@ int main(void) {
             [sizer unbind:@"sizePreference"];
             [calWin close];
             [tbWin close];
+        }
+
+        /* 13. NSPopover.hasFullSizeContent (macOS 14.0+ public API) on NSPopover and custom subclass */
+        {
+            CustomTestPopover *pop = [[CustomTestPopover alloc] init];
+            TestPopoverDelegate *pdel = [[TestPopoverDelegate alloc] init];
+            pop.delegate = pdel;
+            CHECK(pop.hasFullSizeContent == NO, "NSPopover.hasFullSizeContent defaults to NO");
+            pop.hasFullSizeContent = YES;
+            CHECK(pop.hasFullSizeContent == YES, "NSPopover.hasFullSizeContent setter/getter works on subclass");
+            [pop setValue:@NO forKey:@"hasFullSizeContent"];
+            CHECK(pop.hasFullSizeContent == NO, "NSPopover.hasFullSizeContent supports KVC");
+
+            NSViewController *pvc = [[NSViewController alloc] init];
+            pvc.view = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 140, 90)];
+            pop.contentViewController = pvc;
+            pop.contentSize = NSMakeSize(140, 90);
+            [pop showRelativeToRect:NSMakeRect(10, 10, 20, 20) ofView:win.contentView preferredEdge:NSRectEdgeMinY];
+            CHECK(pop.isShown && pdel.willShows == 1 && pdel.didShows == 1,
+                  "NSPopover shows and notifies delegate (shown=%d will=%ld did=%ld)",
+                  pop.isShown, (long)pdel.willShows, (long)pdel.didShows);
+            pop.hasFullSizeContent = YES;
+            CHECK(pop.isShown && pop.hasFullSizeContent == YES,
+                  "toggling hasFullSizeContent while shown keeps popover valid");
+            [pop close];
+            CHECK(!pop.isShown && pdel.willCloses == 1 && pdel.didCloses == 1,
+                  "NSPopover closes and notifies delegate (shown=%d will=%ld did=%ld)",
+                  pop.isShown, (long)pdel.willCloses, (long)pdel.didCloses);
+        }
+
+        /* 14. AUD-14: NSButtonCell attributedTitle multi-run rendering & NSImage drawingHandler cache invalidation */
+        {
+            /* 14a. NSButtonCell attributed title preserves per-run foreground colors & styles */
+            NSBitmapImageRep *rep = [[NSBitmapImageRep alloc] initWithBitmapDataPlanes:NULL
+                                                                            pixelsWide:160 pixelsHigh:40
+                                                                         bitsPerSample:8 samplesPerPixel:4
+                                                                              hasAlpha:YES isPlanar:NO
+                                                                        colorSpaceName:NSCalibratedRGBColorSpace
+                                                                           bytesPerRow:0 bitsPerPixel:0];
+            NSGraphicsContext *gc = [NSGraphicsContext graphicsContextWithBitmapImageRep:rep];
+            [NSGraphicsContext saveGraphicsState];
+            [NSGraphicsContext setCurrentContext:gc];
+            [[NSColor blackColor] setFill];
+            NSRectFill(NSMakeRect(0, 0, 160, 40));
+
+            NSMutableAttributedString *at = [[NSMutableAttributedString alloc] initWithString:@"MMMM NNNN"];
+            [at addAttributes:@{ NSFontAttributeName: [NSFont boldSystemFontOfSize:16],
+                                 NSForegroundColorAttributeName: [NSColor colorWithRed:1.0 green:0.0 blue:0.0 alpha:1.0],
+                                 NSUnderlineStyleAttributeName: @(NSUnderlineStyleSingle) }
+                        range:NSMakeRange(0, 4)];
+            [at addAttributes:@{ NSFontAttributeName: [NSFont systemFontOfSize:16],
+                                 NSForegroundColorAttributeName: [NSColor colorWithRed:0.0 green:0.0 blue:1.0 alpha:1.0] }
+                        range:NSMakeRange(5, 4)];
+
+            NSButtonCell *bc = [[NSButtonCell alloc] init];
+            bc.bordered = NO;
+            bc.attributedTitle = at;
+            [bc drawInteriorWithFrame:NSMakeRect(0, 0, 160, 40) inView:win.contentView];
+            [NSGraphicsContext restoreGraphicsState];
+
+            int redPx = 0, bluePx = 0;
+            unsigned char *raw = [rep bitmapData];
+            NSInteger bpr = [rep bytesPerRow];
+            for (int y = 0; y < 40; y++) {
+                for (int x = 0; x < 160; x++) {
+                    unsigned char *px = raw + y * bpr + x * 4;
+                    if (px[0] > 140 && px[1] < 60 && px[2] < 60) redPx++;
+                    if (px[2] > 140 && px[0] < 60 && px[1] < 60) bluePx++;
+                }
+            }
+            CHECK(redPx > 10 && bluePx > 10,
+                  "AUD-14: NSButtonCell renders multi-run attributedTitle colors (redPx=%d bluePx=%d)", redPx, bluePx);
+
+            /* 14b. NSSegmentedControl + NSImage drawingHandler cache: hits on static, invalidates on recache/size/appearance/CacheNever */
+            __block int staticCalls = 0;
+            NSImage *staticImg = [NSImage imageWithSize:NSMakeSize(14, 14) flipped:NO drawingHandler:^BOOL(NSRect dst) {
+                staticCalls++;
+                [[NSColor whiteColor] setFill];
+                NSRectFill(dst);
+                return YES;
+            }];
+            staticImg.template = YES;
+
+            __block int dynCalls = 0;
+            NSImage *dynImg = [NSImage imageWithSize:NSMakeSize(14, 14) flipped:NO drawingHandler:^BOOL(NSRect dst) {
+                dynCalls++;
+                [[NSColor whiteColor] setFill];
+                NSRectFill(dst);
+                return YES;
+            }];
+            dynImg.template = YES;
+            dynImg.cacheMode = NSImageCacheNever;
+
+            NSSegmentedControl *scTest = [[NSSegmentedControl alloc] initWithFrame:NSMakeRect(10, 10, 100, 26)];
+            scTest.segmentCount = 2;
+            [scTest setImage:staticImg forSegment:0];
+            [scTest setImage:dynImg forSegment:1];
+            [win.contentView addSubview:scTest];
+
+            for (int d = 0; d < 3; d++) {
+                scTest.needsDisplay = YES;
+                [win display];
+            }
+            CHECK(staticCalls == 1, "AUD-14: static template drawingHandler cached across 3 draws (calls=%d)", staticCalls);
+            CHECK(dynCalls == 3, "AUD-14: NSImageCacheNever drawingHandler re-rasterizes every draw (calls=%d)", dynCalls);
+
+            [staticImg recache];
+            scTest.needsDisplay = YES;
+            [win display];
+            CHECK(staticCalls == 2, "AUD-14: [NSImage recache] invalidates drawingHandler cache (calls=%d)", staticCalls);
+
+            staticImg.size = NSMakeSize(16, 16);
+            scTest.needsDisplay = YES;
+            [win display];
+            CHECK(staticCalls == 3, "AUD-14: changing NSImage.size invalidates drawingHandler cache (calls=%d)", staticCalls);
+
+            scTest.appearance = [NSAppearance appearanceNamed:NSAppearanceNameVibrantDark];
+            scTest.needsDisplay = YES;
+            [win display];
+            CHECK(staticCalls == 4, "AUD-14: changing appearance invalidates drawingHandler cache (calls=%d)", staticCalls);
+
+            [scTest removeFromSuperview];
         }
 
         [win close];

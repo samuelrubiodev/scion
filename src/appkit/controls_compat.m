@@ -201,25 +201,38 @@ static NSRect mw_seg_center(NSRect b, CGFloat w, CGFloat h) {
 }
 
 static const char kSegRasterImgKey = 0;
-static const char kSegRasterScaleKey = 0;
-static const char kSegRasterSizeKey = 0;
+static const char kSegRasterMetaKey = 0;
 
-static void mw_draw_seg_image(NSImage *img, NSRect dst, NSColor *tint) {
+@interface NSImage (MWCacheGenDecl)
+- (uint64_t)_mwCacheGen;
+@end
+
+static void mw_draw_seg_image(NSImage *img, NSRect dst, NSColor *tint, NSView *view) {
     if (!img || dst.size.width <= 0 || dst.size.height <= 0) return;
     BOOL isHandlerTemplate = img.isTemplate && ![img _mwSymbol]
         && [img respondsToSelector:@selector(_mwBitmap)] && ![(id)img _mwBitmap]
         && [img respondsToSelector:@selector(_mwDrawHandlerIn:)] && img.isValid
         && img.size.width > 0 && img.size.height > 0;
     if (isHandlerTemplate) {
-        CGFloat sc = mw_scale0();
-        NSImage *cached = objc_getAssociatedObject(img, &kSegRasterImgKey);
-        NSNumber *cachedScale = objc_getAssociatedObject(img, &kSegRasterScaleKey);
-        NSValue *cachedSize = objc_getAssociatedObject(img, &kSegRasterSizeKey);
-        if (cached && cachedScale && fabs([cachedScale doubleValue] - sc) < 1e-3 &&
-            cachedSize && NSEqualSizes([cachedSize sizeValue], img.size)) {
-            mw_ctrl_prof_tick(1);
-            mw_draw_image(cached, dst, tint, 1.0);
-            return;
+        CGFloat sc = (view && view.window && view.window.backingScaleFactor > 0.0) ? view.window.backingScaleFactor : mw_scale0();
+        if (sc <= 0.0) sc = 1.0;
+        NSAppearance *app = view ? ([view respondsToSelector:@selector(effectiveAppearance)] ? view.effectiveAppearance : view.appearance) : nil;
+        if (!app && view.window && [view.window respondsToSelector:@selector(effectiveAppearance)]) app = view.window.effectiveAppearance;
+        NSString *appName = app.name ?: @"default";
+        uint64_t gen = [img respondsToSelector:@selector(_mwCacheGen)] ? [img _mwCacheGen] : 0;
+        BOOL allowCache = (img.cacheMode != NSImageCacheNever);
+        NSString *metaKey = [NSString stringWithFormat:@"%.3f|%.2fx%.2f|%@|%llu|%d",
+                             (double)sc, (double)img.size.width, (double)img.size.height,
+                             appName, (unsigned long long)gen, (int)img.isTemplate];
+
+        if (allowCache) {
+            NSImage *cached = objc_getAssociatedObject(img, &kSegRasterImgKey);
+            NSString *cachedMeta = objc_getAssociatedObject(img, &kSegRasterMetaKey);
+            if (cached && cachedMeta && [cachedMeta isEqualToString:metaKey]) {
+                mw_ctrl_prof_tick(1);
+                mw_draw_image(cached, dst, tint, 1.0);
+                return;
+            }
         }
         mw_ctrl_prof_tick(0);
         size_t pw = (size_t)fmax(1.0, ceil(img.size.width * sc));
@@ -229,14 +242,18 @@ static void mw_draw_seg_image(NSImage *img, NSRect dst, NSColor *tint) {
         NSGraphicsContext *g = [NSGraphicsContext graphicsContextWithBitmapImageRep:bm];
         [NSGraphicsContext saveGraphicsState];
         [NSGraphicsContext setCurrentContext:g];
-        [(id)img _mwDrawHandlerIn:NSMakeRect(0, 0, img.size.width, img.size.height)];
+        BOOL ok = [(id)img _mwDrawHandlerIn:NSMakeRect(0, 0, img.size.width, img.size.height)];
         [NSGraphicsContext restoreGraphicsState];
         NSImage *tmp = [[[NSImage alloc] initWithSize:img.size] autorelease];
         [tmp addRepresentation:bm];
         tmp.template = YES;
-        objc_setAssociatedObject(img, &kSegRasterImgKey, tmp, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        objc_setAssociatedObject(img, &kSegRasterScaleKey, @(sc), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        objc_setAssociatedObject(img, &kSegRasterSizeKey, [NSValue valueWithSize:img.size], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        if (allowCache && ok) {
+            objc_setAssociatedObject(img, &kSegRasterImgKey, tmp, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            objc_setAssociatedObject(img, &kSegRasterMetaKey, metaKey, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        } else {
+            objc_setAssociatedObject(img, &kSegRasterImgKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            objc_setAssociatedObject(img, &kSegRasterMetaKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
         mw_draw_image(tmp, dst, tint, 1.0);
         return;
     }
@@ -407,7 +424,7 @@ static const char kSegMenusKey = 0;
             CGFloat iw = isz.width > 0 ? isz.width : fmin(16.0, maxW);
             CGFloat ih = isz.height > 0 ? isz.height : fmin(16.0, maxH);
             CGFloat scale = fmin(1.0, fmin(maxW / iw, maxH / ih));
-            mw_draw_seg_image(img, mw_seg_center(seg, iw * scale, ih * scale), c);
+            mw_draw_seg_image(img, mw_seg_center(seg, iw * scale, ih * scale), c, self);
         } else {
             NSString *lbl = [self labelForSegment:i];
             mw_draw_text_in(lbl ? lbl : @"", NSInsetRect(seg, 4, 0), f, c, NSTextAlignmentCenter, NSLineBreakByTruncatingTail, NO, YES);

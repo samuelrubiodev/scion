@@ -231,14 +231,54 @@ static NSColor *named_color(NSString *name) { /* catalog colors: the NSColor cla
     mw_fill_round(NSInsetRect(f, 1, 1), 5, self.isHighlighted ? [NSColor colorWithWhite:0.5 alpha:0.45] : [NSColor colorWithWhite:0.5 alpha:0.25]);
 }
 - (void)drawImage:(NSImage *)i withFrame:(NSRect)f inView:(NSView *)v { mw_draw_image(i, f, nil, self.isEnabled ? 1 : 0.5); }
+/* ponytail: NSButtonCell attributed title rendering delegates to mw_attr_draw (CoreText), supporting per-run font,
+ * size, foreground color, paragraph alignment, underline, strikethrough, and multi-run segments. Attributes not yet
+ * implemented in coretext.m (such as NSShadowAttributeName, NSKernAttributeName, NSObliquenessAttributeName, and
+ * NSStrokeWidthAttributeName) are ignored. */
 - (NSRect)drawTitle:(NSAttributedString *)t withFrame:(NSRect)f inView:(NSView *)v {
-    mw_draw_text_in(t.string, f, self.font ?: [NSFont systemFontOfSize:13], self.isEnabled ? [NSColor controlTextColor] : [NSColor disabledControlTextColor], NSTextAlignmentCenter, NSLineBreakByTruncatingTail, NO, YES);
-    return f;
+    (void)v;
+    NSTextAlignment align = self.alignment;
+    NSRect tf = f;
+    if (align == NSTextAlignmentRight) {
+        tf.size.width = fmax(0.0, tf.size.width - 6.0);
+    } else if (align == NSTextAlignmentLeft) {
+        tf.origin.x += 6.0;
+        tf.size.width = fmax(0.0, tf.size.width - 6.0);
+    } else {
+        align = NSTextAlignmentCenter;
+    }
+    NSUInteger len = [t length];
+    if (!len || tf.size.width <= 0.0 || tf.size.height <= 0.0) return tf;
+    NSFont *defFont = self.font ?: [NSFont systemFontOfSize:13];
+    NSColor *defCol = self.isEnabled ? [NSColor controlTextColor] : [NSColor disabledControlTextColor];
+    NSMutableParagraphStyle *defStyle = [[[NSMutableParagraphStyle alloc] init] autorelease];
+    defStyle.alignment = align;
+    defStyle.lineBreakMode = NSLineBreakByTruncatingTail;
+
+    NSMutableAttributedString *resolved = [[t mutableCopy] autorelease];
+    NSUInteger pos = 0;
+    while (pos < len) {
+        NSRange r = NSMakeRange(0, 0);
+        NSDictionary *attrs = [t attributesAtIndex:pos effectiveRange:&r];
+        if (r.length == 0) break;
+        if (!attrs[NSFontAttributeName]) [resolved addAttribute:NSFontAttributeName value:defFont range:r];
+        if (!self.isEnabled || !attrs[NSForegroundColorAttributeName])
+            [resolved addAttribute:NSForegroundColorAttributeName value:defCol range:r];
+        if (!attrs[NSParagraphStyleAttributeName])
+            [resolved addAttribute:NSParagraphStyleAttributeName value:defStyle range:r];
+        pos = NSMaxRange(r);
+    }
+    NSSize sz = mw_attr_size(resolved, tf.size.width);
+    CGFloat drawH = sz.height > 0.0 ? sz.height : tf.size.height;
+    CGFloat y = tf.origin.y + (tf.size.height - drawH) * 0.5;
+    mw_attr_draw(resolved, NSMakeRect(tf.origin.x, y, tf.size.width, drawH), NO);
+    return tf;
 }
 - (void)drawWithFrame:(NSRect)f inView:(NSView *)v { [self drawBezelWithFrame:f inView:v]; [self drawInteriorWithFrame:f inView:v]; }
 - (void)drawInteriorWithFrame:(NSRect)f inView:(NSView *)v {
     if (self.image) { NSSize is = self.image.size; [self drawImage:self.image withFrame:NSMakeRect(NSMidX(f) - is.width / 2, NSMidY(f) - is.height / 2, is.width, is.height) inView:v]; }
-    else if ([self.title length]) [self drawTitle:self.attributedTitle ?: [[[NSAttributedString alloc] initWithString:self.title] autorelease] withFrame:f inView:v];
+    else if ([self.attributedTitle length]) [self drawTitle:self.attributedTitle withFrame:f inView:v];
+    else if ([self.title length]) [self drawTitle:[[[NSAttributedString alloc] initWithString:self.title] autorelease] withFrame:f inView:v];
 }
 - (void)mouseEntered:(NSEvent *)e {} - (void)mouseExited:(NSEvent *)e {}
 @end
