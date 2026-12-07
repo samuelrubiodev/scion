@@ -17,7 +17,7 @@ JOBS=${JOBS:-$(nproc 2>/dev/null || echo 4)}
 
 # compile jobs run in the background, JOBS at a time (a FIFO holds one token per free slot); `finish` waits for them
 # and fails if any did
-mkfifo $T/slots; exec 3<>$T/slots; rm $T/slots; i=0; while [ $i -lt $JOBS ]; do echo >&3; i=$((i+1)); done   # one token per free slot
+mkfifo $T/slots; exec 3<>$T/slots; rm $T/slots; i=0; while [ $i -lt $JOBS ]; do echo >&3; i=$((i+1)); done
 job() {  # command...
   read -r _ <&3
   ("$@" 3>&- || { echo "failed: $*" >&2; touch $T/FAILED; }; echo >&3) &
@@ -51,8 +51,10 @@ for a in x86_64 arm64; do
   done
   for f in Metal MetalFX; do job clang $G $KIT $OBJC -c metal/$f.m -o $T/mtl_${f}_$a.o; done
   for f in $APPKIT; do
+    extra=
+    [ "$f" = draw ] && extra="-Dmw_draw_text_line=mw_draw_text_line_uncached"
     job clang $G $KIT -Wno-atomic-property-with-user-defined-accessor -Wno-objc-missing-super-calls -Wno-deprecated-declarations \
-      $OBJC -c appkit/$f.m -o $T/ak_${f}_$a.o
+      $OBJC $extra -c appkit/$f.m -o $T/ak_${f}_$a.o
   done
   job clang $G $KIT -Wno-atomic-property-with-user-defined-accessor $OBJC -c gamecontroller/gc.m -o $T/gc_$a.o
   job clang $G -isysroot ../sdk/darwin -isystem ../sdk/include -fblocks $W -Wno-four-char-constants -c audio/audiotoolbox.c -o $T/at_$a.o

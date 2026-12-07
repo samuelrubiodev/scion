@@ -1,9 +1,97 @@
-/* perf_compat.m — Layout dirty-checking, visibility lifecycle, SCION_UI_PROF, and SCION_MEM_PROF telemetry.
+/* perf_compat.m — Layout dirty-checking, visibility lifecycle, text-mask cache, SCION_UI_PROF, and SCION_MEM_PROF telemetry.
  * Guest Objective-C MRC (-fno-objc-arc). Clean-room implementation. */
 #import "internal.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+extern void mw_draw_text_line_uncached(CGContextRef c, NSString *s, NSFont *f, CGColorRef col, CGPoint p);
+
+/* ======================================================================= Bounded text-line alpha-mask cache
+ * Avoids repeated UI_TEXT hostcalls and GDI/FreeType rasterization when redrawing unchanged strings. */
+@interface _MWPerfTextMask : NSObject {
+    @public
+    CGImageRef img;
+    uint32_t w, h, pad;
+    float descent;
+    size_t bytes;
+}
+@end
+@implementation _MWPerfTextMask
+- (void)dealloc { CGImageRelease(img); [super dealloc]; }
+@end
+
+static NSMutableDictionary *g_text_mask_cache;
+static uint64_t g_text_mask_bytes;
+#define MW_TEXT_CACHE_MAX_ENTRIES 512
+#define MW_TEXT_CACHE_MAX_BYTES (4ull * 1024ull * 1024ull)
+
+static void mw_perf_free_mask(void *info, const void *data, size_t size) {
+    (void)info; (void)size;
+    free((void *)data);
+}
+
+static uint32_t mw_perf_css_weight(NSFont *f) {
+    CGFloat w = f.weight;
+    return w <= -0.6 ? 200 : w <= -0.3 ? 300 : w < 0.2 ? 400 : w < 0.28 ? 500 : w < 0.35 ? 600 : w < 0.5 ? 700 : 800;
+}
+
+void mw_draw_text_line(CGContextRef c, NSString *s, NSFont *f, CGColorRef col, CGPoint p) {
+    if (!c || ![s length]) return;
+    if ([s length] > 256) {
+        mw_draw_text_line_uncached(c, s, f, col, p);
+        return;
+    }
+    if (!f) f = [NSFont systemFontOfSize:[NSFont systemFontSize]];
+    CGAffineTransform m = CGContextGetCTM(c);
+    CGFloat sc = sqrt(fabs(m.a * m.d - m.b * m.c));
+    if (sc <= 0) return;
+    uint32_t weight = mw_perf_css_weight(f);
+    uint32_t flags = f.isFixedPitch ? UI_TEXT_MONO : 0;
+    NSString *k = [NSString stringWithFormat:@"%@\x1f%.2f\x1f%u\x1f%u\x1f%@",
+                   f.fontName, f.pointSize * sc, weight, flags, s];
+    _MWPerfTextMask *tm = g_text_mask_cache[k];
+    if (!tm) {
+        MwText t;
+        memset(&t, 0, sizeof t);
+        t.font = [f.fontName UTF8String];
+        t.text = [s UTF8String];
+        t.size = (float)(f.pointSize * sc);
+        t.weight = weight;
+        t.flags = flags;
+        if (ui(UI_TEXT, U(&t), 0, 0, 0, 0) != 1 || !t.w || !t.h) return;
+        size_t sz = (size_t)t.w * t.h;
+        t.mask = malloc(sz);
+        if (!t.mask) return;
+        ui(UI_TEXT, U(&t), 0, 0, 0, 0);
+        CGDataProviderRef dp = CGDataProviderCreateWithData(NULL, t.mask, sz, mw_perf_free_mask);
+        CGImageRef img = CGImageCreate(t.w, t.h, 8, 8, t.w, NULL, kCGImageAlphaOnly, dp, NULL, false, 0);
+        CGDataProviderRelease(dp);
+        if (!img) return;
+        tm = [[[_MWPerfTextMask alloc] init] autorelease];
+        tm->img = img;
+        tm->w = t.w;
+        tm->h = t.h;
+        tm->pad = t.pad;
+        tm->descent = t.descent;
+        tm->bytes = sz;
+        if (!g_text_mask_cache || [g_text_mask_cache count] >= MW_TEXT_CACHE_MAX_ENTRIES ||
+            g_text_mask_bytes + sz > MW_TEXT_CACHE_MAX_BYTES) {
+            [g_text_mask_cache release];
+            g_text_mask_cache = [[NSMutableDictionary alloc] init];
+            g_text_mask_bytes = 0;
+        }
+        g_text_mask_cache[k] = tm;
+        g_text_mask_bytes += sz;
+    }
+    CGPoint d = CGPointApplyAffineTransform(p, m);
+    CGRect r = CGRectMake(round(d.x) - tm->pad, round(d.y) - tm->descent, tm->w, tm->h);
+    CGContextSaveGState(c);
+    _mwCGContextSetCTM(c, CGAffineTransformIdentity);
+    if (col) CGContextSetFillColorWithColor(c, col);
+    CGContextDrawImage(c, r, tm->img);
+    CGContextRestoreGState(c);
+}
 
 struct ScionObjcMemStats {
     uint64_t obj_alloc, obj_dealloc;
@@ -188,8 +276,10 @@ static void mw_mem_prof_dump(const char *tag) {
     NSUInteger win_total = [g_windows_list() count], win_vis = 0;
     for (NSWindow *w in g_windows_list()) if (w.isVisible) win_vis++;
     fprintf(stderr,
-            "  [mem-prof-ui] wins(guest=%lu/%lu) dl=%lld\n",
-            (unsigned long)win_vis, (unsigned long)win_total, (long long)g_prof_dl_active);
+            "  [mem-prof-ui] wins(guest=%lu/%lu) text_cache=(%lu/%.1fKB) dl=%lld\n",
+            (unsigned long)win_vis, (unsigned long)win_total,
+            (unsigned long)[g_text_mask_cache count], to_kb(g_text_mask_bytes),
+            (long long)g_prof_dl_active);
     fflush(stderr);
     g_mp_prev_ws = hm.working_set;
     g_mp_prev_priv = hm.private_bytes;
