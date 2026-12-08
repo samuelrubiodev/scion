@@ -69,6 +69,7 @@ static NSMutableDictionary *class_map; /* +setClass:forClassName: */
     NSUInteger _top;          /* the object $top/"root" lives in (keyed archives: a pseudo object for $top) */
     NSMutableDictionary *_classes;
     id _delegate; BOOL _secure; NSError *_error;
+    NSSet *_allowedClasses;   /* active secure-coding allowlist during decode */
     NSMutableArray *_decoded; /* every object made, kept alive with the unarchiver */
 }
 - (BOOL)allowsKeyedCoding { return YES; }
@@ -235,6 +236,24 @@ static mwval *find(mwobj *o, NSString *k) {
     if (n) *n = [d length];
     return [d bytes];
 }
+- (id)decodeObjectOfClass:(Class)c forKey:(NSString *)k {
+    return [self decodeObjectOfClasses:(c ? [NSSet setWithObject:c] : nil) forKey:k];
+}
+- (id)decodeObjectOfClasses:(NSSet *)cs forKey:(NSString *)k {
+    NSSet *prev = _allowedClasses;
+    if (cs) _allowedClasses = cs;
+    id r = [self decodeObjectForKey:k];
+    _allowedClasses = prev;
+    return r;
+}
+- (id)decodeTopLevelObjectOfClasses:(NSSet *)cs forKey:(NSString *)k error:(NSError **)e {
+    id o = [self decodeObjectOfClasses:cs forKey:k];
+    if (!o && _error && e) *e = _error;
+    return o;
+}
+- (id)decodeTopLevelObjectOfClass:(Class)c forKey:(NSString *)k error:(NSError **)e {
+    return [self decodeTopLevelObjectOfClasses:(c ? [NSSet setWithObject:c] : nil) forKey:k error:e];
+}
 - (id)decodeObjectForKey:(NSString *)k {
     mwval *v = [self _val:k]; if (!v) return nil;
     if (v->type == V_OBJ) return [self _object:v->ref];
@@ -265,15 +284,55 @@ static mwval *find(mwobj *o, NSString *k) {
     return c;
 }
 /* Foundation's own classes are rebuilt here; anything else gets alloc + initWithCoder: */
+static BOOL mw_class_in_allowed(Class c, NSSet *allowed) {
+    if (!allowed) return YES;
+    if (!c) return NO;
+    for (Class a in allowed) if ([c isSubclassOfClass:a]) return YES;
+    return NO;
+}
+static BOOL mw_builtin_secure_class(NSString *cn) {
+    return [cn isEqualToString:@"NSString"] || [cn isEqualToString:@"NSMutableString"] || [cn isEqualToString:@"NSLocalizableString"]
+        || [cn isEqualToString:@"NSNumber"] || [cn isEqualToString:@"NSArray"] || [cn isEqualToString:@"NSMutableArray"]
+        || [cn isEqualToString:@"NSSet"] || [cn isEqualToString:@"NSMutableSet"] || [cn isEqualToString:@"NSOrderedSet"]
+        || [cn isEqualToString:@"NSMutableOrderedSet"] || [cn isEqualToString:@"NSDictionary"] || [cn isEqualToString:@"NSMutableDictionary"]
+        || [cn isEqualToString:@"NSData"] || [cn isEqualToString:@"NSMutableData"] || [cn isEqualToString:@"NSDate"]
+        || [cn isEqualToString:@"NSURL"] || [cn isEqualToString:@"NSUUID"] || [cn isEqualToString:@"NSNull"];
+}
+static BOOL mw_class_supports_secure_coding(Class c) {
+    if (!c) return NO;
+    if (mw_builtin_secure_class(NSStringFromClass(c))) return YES;
+    return [c respondsToSelector:@selector(supportsSecureCoding)] && [(id)c supportsSecureCoding];
+}
 - (id)_object:(NSUInteger)ref {
     if (ref >= _n) return nil;
+    if (_secure && _error) return nil;
     mwobj *o = &_o[ref];
-    if (o->state == 2) return o->literal ? o->literal : o->inst;
+    if (o->state == 2) {
+        id lit = o->literal ? o->literal : o->inst;
+        if (_secure && _allowedClasses && lit && !mw_class_in_allowed([lit class], _allowedClasses)) {
+            [self failWithError:[NSError errorWithDomain:NSCocoaErrorDomain code:4864 userInfo:@{NSDebugDescriptionErrorKey: [NSString stringWithFormat:@"value for key was of unexpected class %@", NSStringFromClass([lit class])]}]];
+            return nil;
+        }
+        return lit;
+    }
     if (o->state == 1) return o->inst; /* a cycle: the object being decoded */
+    NSString *cn = o->cls;
+    if (_secure) {
+        Class resolved = [self _classNamed:cn];
+        if (!resolved && [cn isEqualToString:@"NSLocalizableString"]) resolved = [NSString class];
+        if (_allowedClasses && !mw_class_in_allowed(resolved, _allowedClasses)) {
+            [self failWithError:[NSError errorWithDomain:NSCocoaErrorDomain code:4864 userInfo:@{NSDebugDescriptionErrorKey: [NSString stringWithFormat:@"value for key was of unexpected class %@", cn ?: @"(null)"]}]];
+            return nil;
+        }
+        if (!mw_builtin_secure_class(cn) && !mw_class_supports_secure_coding(resolved)) {
+            [self failWithError:[NSError errorWithDomain:NSCocoaErrorDomain code:4864 userInfo:@{NSDebugDescriptionErrorKey: [NSString stringWithFormat:@"class %@ does not support NSSecureCoding", cn ?: @"(null)"]}]];
+            return nil;
+        }
+    }
     o->state = 1;
     if (_depth == _cap) _stack = realloc(_stack, (_cap *= 2) * sizeof *_stack);
     _stack[_depth++] = ref;
-    NSString *cn = o->cls; id result = nil;
+    id result = nil;
     BOOL mutableKind = [cn hasPrefix:@"NSMutable"];
     if ([cn isEqualToString:@"NSString"] || [cn isEqualToString:@"NSMutableString"] || [cn isEqualToString:@"NSLocalizableString"]) {
         NSUInteger len; const uint8_t *b = [self decodeBytesForKey:@"NS.bytes" returnedLength:&len];
@@ -354,8 +413,15 @@ static mwval *find(mwobj *o, NSString *k) {
 + (id)unarchivedObjectOfClass:(Class)c fromData:(NSData *)d error:(NSError **)e { return [self unarchivedObjectOfClasses:[NSSet setWithObject:c] fromData:d error:e]; }
 + (id)unarchivedObjectOfClasses:(NSSet *)cs fromData:(NSData *)d error:(NSError **)e {
     NSKeyedUnarchiver *u = [[[self alloc] initForReadingFromData:d error:e] autorelease];
-    id o = [u decodeTopLevelObjectForKey:NSKeyedArchiveRootObjectKey error:e];
-    if (o && cs) { BOOL ok = NO; for (Class c in cs) ok |= [o isKindOfClass:c]; if (!ok) { if (e) *e = [NSError errorWithDomain:NSCocoaErrorDomain code:4864 userInfo:nil]; return nil; } }
+    if (!u) return nil;
+    id o = nil;
+    if (cs) {
+        u.requiresSecureCoding = YES;
+        o = [u decodeTopLevelObjectOfClasses:cs forKey:NSKeyedArchiveRootObjectKey error:e];
+        if ([u error]) { if (e) *e = [u error]; return nil; }
+    } else {
+        o = [u decodeTopLevelObjectForKey:NSKeyedArchiveRootObjectKey error:e];
+    }
     return [[o retain] autorelease];
 }
 + (id)unarchivedArrayOfObjectsOfClass:(Class)c fromData:(NSData *)d error:(NSError **)e { return [self unarchivedObjectOfClasses:nil fromData:d error:e]; }
@@ -444,7 +510,13 @@ static NSDictionary *uid_of(NSUInteger u) { return @{@"CF$UID": [NSNumber number
     else if ([o isKindOfClass:[NSURL class]]) { d[@"NS.base"] = [self _encode:[o baseURL]]; d[@"NS.relative"] = [self _encode:[o relativeString]]; cls = [NSURL class]; }
     else if ([o isKindOfClass:[NSUUID class]]) { unsigned char b[16]; [o getUUIDBytes:b]; d[@"NS.uuidbytes"] = [NSData dataWithBytes:b length:16]; cls = [NSUUID class]; }
     else if ([o isKindOfClass:[NSNull class]]) cls = [NSNull class];
-    else if ([o respondsToSelector:@selector(encodeWithCoder:)]) [o encodeWithCoder:self];
+    else if ([o respondsToSelector:@selector(encodeWithCoder:)]) {
+        if (_secure && !mw_class_supports_secure_coding([o class])) {
+            [_stack removeLastObject];
+            [NSException raise:NSInvalidArchiveOperationException format:@"*** -[NSKeyedArchiver encodeObject:]: %@ does not support NSSecureCoding", NSStringFromClass([o class])];
+        }
+        [o encodeWithCoder:self];
+    }
     else { [_stack removeLastObject]; [NSException raise:NSInvalidArchiveOperationException format:@"*** -[NSKeyedArchiver encodeObject:]: %@ does not implement encodeWithCoder:", NSStringFromClass([o class])]; }
     d[@"$class"] = [self _classRef:cls];
     [_stack removeLastObject];
@@ -504,7 +576,31 @@ static NSDictionary *uid_of(NSUInteger u) { return @{@"CF$UID": [NSNumber number
     @catch (NSException *e) { return nil; }
 }
 @end
-@interface NSSecureUnarchiveFromData : NSKeyedUnarchiveFromData @end
-@implementation NSSecureUnarchiveFromData @end
+@interface NSSecureUnarchiveFromData : NSValueTransformer
++ (NSArray *)allowedTopLevelClasses;
+@end
+@implementation NSSecureUnarchiveFromData
++ (NSArray *)allowedTopLevelClasses {
+    return @[[NSArray class], [NSDictionary class], [NSSet class], [NSString class],
+             [NSNumber class], [NSDate class], [NSData class], [NSURL class], [NSUUID class], [NSNull class]];
+}
++ (Class)transformedValueClass { return [NSObject class]; }
++ (BOOL)allowsReverseTransformation { return YES; }
+- (id)transformedValue:(id)v {
+    if (![v isKindOfClass:[NSData class]]) return nil;
+    NSSet *allowed = [NSSet setWithArray:[[self class] allowedTopLevelClasses]];
+    NSError *err = nil;
+    @try { return [NSKeyedUnarchiver unarchivedObjectOfClasses:allowed fromData:v error:&err]; }
+    @catch (NSException *e) { return nil; }
+}
+- (id)reverseTransformedValue:(id)v {
+    if (!v || v == [NSNull null]) return nil;
+    NSSet *allowed = [NSSet setWithArray:[[self class] allowedTopLevelClasses]];
+    if (!mw_class_in_allowed([v class], allowed)) return nil;
+    NSError *err = nil;
+    @try { return [NSKeyedArchiver archivedDataWithRootObject:v requiringSecureCoding:YES error:&err]; }
+    @catch (NSException *e) { return nil; }
+}
+@end
 @interface NSUnarchiveFromData : NSKeyedUnarchiveFromData @end
 @implementation NSUnarchiveFromData @end

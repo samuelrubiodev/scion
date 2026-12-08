@@ -85,7 +85,9 @@ static int test_hk_handler(void *next, void *ev, void *user) {
     [c encodeInt32:(int32_t)_keyCode forKey:@"k"];
     [c encodeInt32:(int32_t)_carbonMods forKey:@"m"];
 }
+static int g_combo_init_coder_calls;
 - (instancetype)initWithCoder:(NSCoder *)c {
+    g_combo_init_coder_calls++;
     return [self initWithKey:(uint32_t)[c decodeInt32ForKey:@"k"] mods:(uint32_t)[c decodeInt32ForKey:@"m"]];
 }
 - (BOOL)isEqual:(id)o {
@@ -155,6 +157,22 @@ static void *conc_worker(void *p) {
         /* Trigger a pending event right before unregistering to verify stale fire purge */
         if (i % 3 == 0) (void)_scion_ui(kUI_TEST, 6, hid, 0, 0, 0);
         if (UnregisterEventHotKey(ref) != 0) a->failures++;
+    }
+    return NULL;
+}
+
+typedef struct {
+    __unsafe_unretained NSUserDefaults *ud;
+    int workerId;
+} UdConcArgs;
+
+static void *ud_conc_worker(void *p) {
+    @autoreleasepool {
+        UdConcArgs *a = (UdConcArgs *)p;
+        for (int i = 0; i < 12; i++) {
+            NSString *k = [NSString stringWithFormat:@"w%d_k%d", a->workerId, i];
+            [a->ud setObject:@(a->workerId * 100 + i) forKey:k];
+        }
     }
     return NULL;
 }
@@ -392,6 +410,76 @@ int main(int argc, char **argv) {
                   a0.failures, a1.failures);
             CHECK(g_fired_count == beforeDrain, "no stale callbacks delivered after concurrent unregister (delta=%d)",
                   g_fired_count - beforeDrain);
+        }
+
+        /* 5. NSSecureUnarchiveFromData enforcement (pre-instantiation rejection) & NSUserDefaults concurrency/no-op writes */
+        {
+            NSValueTransformer *sec = [NSValueTransformer valueTransformerForName:NSSecureUnarchiveFromDataTransformerName];
+            CHECK(sec != nil && [[sec class] allowsReverseTransformation],
+                  "NSSecureUnarchiveFromDataTransformerName is built-in and reversible");
+
+            /* Allowed secure plist/Foundation graph succeeds */
+            NSDictionary *safeObj = @{ @"name": @"shortcut", @"count": @42 };
+            NSData *safeData = [sec reverseTransformedValue:safeObj];
+            CHECK([safeData isKindOfClass:[NSData class]] && [safeData length] > 0,
+                  "NSSecureUnarchiveFromData archives allowed Foundation dictionary");
+            id safeOut = [sec transformedValue:safeData];
+            CHECK([safeOut isKindOfClass:[NSDictionary class]] && [safeOut[@"count"] isEqual:@42],
+                  "NSSecureUnarchiveFromData unarchives allowed Foundation dictionary");
+
+            /* Unallowlisted / non-NSSecureCoding class MUST be rejected BEFORE initWithCoder: runs */
+            ScionTestCombo *unsafeObj = [[ScionTestCombo alloc] initWithKey:0x29u mods:kPrimaryMods];
+            CHECK([sec reverseTransformedValue:unsafeObj] == nil,
+                  "NSSecureUnarchiveFromData rejects non-allowlisted class on reverseTransformedValue");
+            NSData *unsafeTop = [NSKeyedArchiver archivedDataWithRootObject:unsafeObj];
+            NSData *unsafeNested = [NSKeyedArchiver archivedDataWithRootObject:@[unsafeObj]];
+            int beforeCalls = g_combo_init_coder_calls;
+            CHECK([sec transformedValue:unsafeTop] == nil,
+                  "NSSecureUnarchiveFromData rejects non-allowlisted top-level class");
+            CHECK([sec transformedValue:unsafeNested] == nil,
+                  "NSSecureUnarchiveFromData rejects non-allowlisted nested class inside NSArray");
+            CHECK(g_combo_init_coder_calls == beforeCalls,
+                  "NSSecureUnarchiveFromData never invokes initWithCoder: on rejected class (delta=%d)",
+                  g_combo_init_coder_calls - beforeCalls);
+
+            /* NSUserDefaults concurrent writes + no-op write avoidance */
+            NSString *csuite = [NSString stringWithFormat:@"dev.scion.test.udconc.%d", getpid()];
+            NSUserDefaults *cud = [[NSUserDefaults alloc] initWithSuiteName:csuite];
+            NSString *cplist = [[[NSHomeDirectory() stringByAppendingPathComponent:@"Library/Preferences"]
+                stringByAppendingPathComponent:csuite] stringByAppendingPathExtension:@"plist"];
+            [[NSFileManager defaultManager] removeItemAtPath:cplist error:nil];
+
+            /* No-op removal of absent key must not write plist to disk */
+            [cud removeObjectForKey:@"NeverExisted"];
+            CHECK(![[NSFileManager defaultManager] fileExistsAtPath:cplist],
+                  "NSUserDefaults no-op removeObjectForKey on absent key skips disk write");
+
+            /* Write a value, remove file on disk, then set identical value -> must skip redundant disk write */
+            [cud setObject:@"same" forKey:@"StableKey"];
+            CHECK([[NSFileManager defaultManager] fileExistsAtPath:cplist],
+                  "NSUserDefaults actual mutation writes plist to disk");
+            [[NSFileManager defaultManager] removeItemAtPath:cplist error:nil];
+            [cud setObject:@"same" forKey:@"StableKey"];
+            CHECK(![[NSFileManager defaultManager] fileExistsAtPath:cplist],
+                  "NSUserDefaults no-op setObject with unchanged value skips disk write");
+
+            /* Two threads writing 12 distinct keys each concurrently -> all 24 keys must survive on disk */
+            UdConcArgs u0 = { cud, 0 }, u1 = { cud, 1 };
+            pthread_t ut0, ut1;
+            pthread_create(&ut0, NULL, ud_conc_worker, &u0);
+            pthread_create(&ut1, NULL, ud_conc_worker, &u1);
+            pthread_join(ut0, NULL);
+            pthread_join(ut1, NULL);
+            NSDictionary *disk = [NSDictionary dictionaryWithContentsOfFile:cplist];
+            int missing = 0;
+            for (int w = 0; w < 2; w++) {
+                for (int i = 0; i < 12; i++) {
+                    NSString *k = [NSString stringWithFormat:@"w%d_k%d", w, i];
+                    if (![disk[k] isEqual:@(w * 100 + i)]) missing++;
+                }
+            }
+            CHECK(missing == 0, "concurrent NSUserDefaults writes preserve all 24 keys on disk (missing=%d)", missing);
+            [[NSFileManager defaultManager] removeItemAtPath:cplist error:nil];
         }
 
         RemoveEventHandler(hRef);
