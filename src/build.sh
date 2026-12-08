@@ -45,6 +45,7 @@ for a in x86_64 arm64; do
   # libobjc: runtime (C) + msgSend (asm) + root classes (ObjC, MRC)
   O="$G -ffreestanding -funwind-tables -fexceptions $W -Wno-deprecated-non-prototype"
   job clang $O -std=c11 -c objc/objc.c -o $T/objc_$a.o
+  job clang $O -std=c11 -c objc/cache.c -o $T/objc_cache_$a.o
   job clang $O -fobjc-runtime=macosx-11 -fno-objc-arc -fobjc-exceptions -Wno-objc-root-class -c objc/NSObject.m -o $T/nsobject_$a.o
   job clang -target $a-apple-macos11 -c objc/msgsend_$a.s -o $T/msgsend_$a.o
   for f in $FOUNDATION; do
@@ -85,7 +86,7 @@ for a in x86_64 arm64; do
   dylib $a /usr/lib/libSystem.B.dylib $T/ls_$a.dylib $T/libsystem_$a.o $T/dispatch_$a.o $T/libc_$a.o $T/libc_ext_$a.o $T/stubs_$a.o $RT/$a/unwind/*.o
   # libc++.1.dylib = LLVM libc++ + libc++abi (libc++abi.dylib is aliased onto it by the loader)
   dylib $a /usr/lib/libc++.1.dylib $T/cxx_$a.dylib $RT/$a/cxx/*.o $RT/$a/cxxabi/*.o $T/ls_$a.dylib
-  dylib $a /usr/lib/libobjc.A.dylib $T/objc_$a.dylib $T/objc_$a.o $T/nsobject_$a.o $T/msgsend_$a.o $T/cxx_$a.dylib $T/ls_$a.dylib
+  dylib $a /usr/lib/libobjc.A.dylib $T/objc_$a.dylib $T/objc_$a.o $T/objc_cache_$a.o $T/nsobject_$a.o $T/msgsend_$a.o $T/cxx_$a.dylib $T/ls_$a.dylib
   # Foundation (CoreFoundation/CoreServices alias onto it): NSString, collections, system classes, CF basics
   dylib $a $F/Foundation.framework/Versions/A/Foundation $T/fnd_$a.dylib $T/f_*_$a.o $T/objc_$a.dylib $T/ls_$a.dylib
   # Metal (guest Objective-C half of Metal + QuartzCore + MetalFX; the host half is scion-metal.dll, see build_metal.sh)
