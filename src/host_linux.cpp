@@ -418,7 +418,7 @@ HC hc_futex(A addr, A op, A val, A timeout, A, A) {
 }
 /* ======================================================================= threads */
 /* host-private per-thread state, in gthread.handle (gthread.host is the arm64 JIT's) */
-struct HostThread { pthread_t pt; std::atomic<uint64_t> pending{0}; std::atomic<int> suspend{0}; ucontext_t *uc = nullptr; std::atomic<int> parked{0}; };
+struct HostThread { pthread_t pt; std::atomic<uint64_t> pending{0}; std::atomic<int> suspend{0}; ucontext_t *uc = nullptr; std::atomic<int> parked{0}; void *alt_stack = nullptr; };
 static thread_local struct gthread *tl_self;
 struct gthread *cur_gthread() { return tl_self; }
 static HostThread *ht(struct gthread *t) { return (HostThread *)t->handle; }
@@ -445,16 +445,33 @@ static struct gthread *enter_gthread(struct gthread *t) {
     pthread_attr_t a; void *lo; size_t sz;
     if (!pthread_getattr_np(pthread_self(), &a)) { pthread_attr_getstack(&a, &lo, &sz); pthread_attr_destroy(&a); t->stack_top = (uint64_t)lo + sz; t->stack_size = sz; }
     if (syscall(SYS_arch_prctl, ARCH_SET_GS, (unsigned long)t)) die("arch_prctl(ARCH_SET_GS) failed");
-    stack_t ss = {mmap(nullptr, 65536, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0), 0, 65536};
-    sigaltstack(&ss, nullptr);   /* host handlers run here, so a guest stack overflow is still reported */
+    void *alt = mmap(nullptr, 65536, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (alt != MAP_FAILED) {
+        ht(t)->alt_stack = alt;
+        stack_t ss = {alt, 0, 65536};
+        sigaltstack(&ss, nullptr);   /* host handlers run here, so a guest stack overflow is still reported */
+    }
     return t;
+}
+static void leave_gthread(struct gthread *t) {
+    HostThread *h = ht(t);
+    if (h && h->alt_stack) {
+        stack_t dis = {nullptr, SS_DISABLE, 0};
+        sigaltstack(&dis, nullptr);
+        munmap(h->alt_stack, 65536);
+        h->alt_stack = nullptr;
+    }
 }
 HC hc_self(A, A, A, A, A, A) { return (A)tl_self; }
 struct ThreadStart { A start, arg, stacksize; struct gthread *t; };
 static void *thread_entry(void *p) {
     ThreadStart ts = *(ThreadStart *)p; delete (ThreadStart *)p;
     struct gthread *t = enter_gthread(ts.t);
-    if (!g_guest_arm) { ((SYSV void *(*)(void *))ts.start)((void *)ts.arg); return nullptr; }
+    if (!g_guest_arm) {
+        ((SYSV void *(*)(void *))ts.start)((void *)ts.arg);
+        leave_gthread(t);
+        return nullptr;
+    }
     /* arm64 guests run on a stack of their own; the host thread's small stack is the JIT's */
     uint8_t *stk = (uint8_t *)low_alloc((size_t)ts.stacksize, 0, 0);
     t->stack_top = (uint64_t)(stk + ts.stacksize); t->stack_size = (uint64_t)ts.stacksize;
@@ -464,6 +481,7 @@ static void *thread_entry(void *p) {
     munmap(stk, (size_t)ts.stacksize);   /* games and servers start and end threads all the time */
     maps_changed((uint64_t)stk, (uint64_t)ts.stacksize);
     t->stack_top = 0;
+    leave_gthread(t);
     return nullptr;
 }
 HC hc_thread(A start, A arg, A stacksize, A, A, A) {
@@ -471,9 +489,15 @@ HC hc_thread(A start, A arg, A stacksize, A, A, A) {
     struct gthread *t = alloc_gthread();
     pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setstacksize(&a, g_guest_arm ? 1 << 20 : (size_t)stacksize);
     pthread_t pt;
-    int r = pthread_create(&pt, &a, thread_entry, new ThreadStart{start, arg, stacksize, t});
+    ThreadStart *ts = new ThreadStart{start, arg, stacksize, t};
+    int r = pthread_create(&pt, &a, thread_entry, ts);
     pthread_attr_destroy(&a);
-    if (r) return -D_EAGAIN;
+    if (r) {
+        delete ts;
+        delete ht(t);
+        t->handle = 0;
+        return -D_EAGAIN;
+    }
     ht(t)->pt = pt;
     return (A)t;
 }
@@ -632,7 +656,7 @@ static void *signal_pump(void *) {
             struct timespec ms = {0, 1000000}; nanosleep(&ms, nullptr);
             std::lock_guard<std::mutex> l(g_thrmu);
             any = false;
-            for (struct gthread *t : g_threads) if (ht(t)->pending.load() && t->tid) { pthread_kill(ht(t)->pt, SIG_GUEST); any = true; }
+            for (struct gthread *t : g_threads) if (ht(t) && ht(t)->pending.load() && t->tid) { pthread_kill(ht(t)->pt, SIG_GUEST); any = true; }
         }
     }
 }
