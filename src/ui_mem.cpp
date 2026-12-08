@@ -11,9 +11,12 @@
 #include <mutex>
 #include <unordered_map>
 
+#include <atomic>
 #ifndef _WIN32
+#include <linux/membarrier.h>
 #include <malloc.h>
 #include <sys/resource.h>
+#include <sys/syscall.h>
 #endif
 
 namespace {
@@ -367,7 +370,42 @@ static A handle_mem_stats(MwMemStats *o) {
 
 } /* namespace */
 
+static A handle_membarrier(A query_only) {
+    static std::atomic<int> state{-1}; /* -1 = uninitialized, 0 = unavailable, 1 = available */
+    int st = state.load(std::memory_order_acquire);
+    if (st < 0) {
+        int ok = 0;
+#ifdef _WIN32
+        /* FlushProcessWriteBuffers is kernel-guaranteed on native Windows. Under Wine it may be a stub
+         * that does not issue a Linux membarrier IPI, so report 0 under Wine to enable safe reader fences. */
+        HMODULE ntdll = GetModuleHandleA("ntdll.dll");
+        bool is_wine = ntdll && GetProcAddress(ntdll, "wine_get_version") != nullptr;
+        ok = is_wine ? 0 : 1;
+#else
+        long caps = syscall(SYS_membarrier, MEMBARRIER_CMD_QUERY, 0, 0);
+        if (caps >= 0 && (caps & MEMBARRIER_CMD_PRIVATE_EXPEDITED) &&
+            (caps & MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED)) {
+            if (syscall(SYS_membarrier, MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED, 0, 0) == 0)
+                ok = 1;
+        }
+#endif
+        state.store(ok, std::memory_order_release);
+        st = ok;
+    }
+    if (query_only) return st;
+    if (!st) return 0;
+#ifdef _WIN32
+    FlushProcessWriteBuffers();
+    return 1;
+#else
+    return syscall(SYS_membarrier, MEMBARRIER_CMD_PRIVATE_EXPEDITED, 0, 0) == 0 ? 1 : 0;
+#endif
+}
+
 HCABI A hc_ui(A op, A a, A b, A c, A d, A e) {
+    if (op == UI_MEMBARRIER) {
+        return handle_membarrier(a);
+    }
     if (op == UI_MEM_STATS) {
         return handle_mem_stats((MwMemStats *)a);
     }
