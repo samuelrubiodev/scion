@@ -816,13 +816,15 @@ static void flush_all(void) { @synchronized([NSUserDefaults class]) { for (NSUse
     if (!k) return;
     if (o && ![NSPropertyListSerialization propertyList:o isValidForFormat:NSPropertyListBinaryFormat_v1_0])
         mw_raise("NSInvalidArgumentException", "Attempt to insert non-property list object for key");
-    [self willChangeValueForKey:k]; if (mw_defaults_change_hook) mw_defaults_change_hook(k, NO);
+    [self willChangeValueForKey:k]; if (mw_defaults_change_hook) mw_defaults_change_hook(self, k, NO);
     [_l lock]; id copy = [o copy]; [_d setObject:copy forKeyedSubscript:k]; [copy release]; _dirty = YES; [_l unlock];
-    [self didChangeValueForKey:k]; if (mw_defaults_change_hook) mw_defaults_change_hook(k, YES);
+    /* Persist mutations and deletions immediately (matching macOS cfprefsd durability across SIGINT/Ctrl+C). */
+    [self synchronize];
+    [self didChangeValueForKey:k]; if (mw_defaults_change_hook) mw_defaults_change_hook(self, k, YES);
     [[NSNotificationCenter defaultCenter] postNotificationName:NSUserDefaultsDidChangeNotification object:self];
 }
 - (void)removeObjectForKey:(NSString *)k { [self setObject:nil forKey:k]; }
-void (*mw_defaults_change_hook)(NSString *key, BOOL did);
+void (*mw_defaults_change_hook)(NSUserDefaults *defaults, NSString *key, BOOL did);
 - (id)valueForKey:(NSString *)k { return [self objectForKey:k]; }
 - (void)setValue:(id)v forKey:(NSString *)k { [self setObject:v forKey:k]; }
 - (NSString *)stringForKey:(NSString *)k { id o = [self objectForKey:k]; return [o isKindOfClass:[NSString class]] ? o : [o isKindOfClass:[NSNumber class]] ? [o stringValue] : nil; }

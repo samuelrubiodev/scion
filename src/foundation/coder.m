@@ -486,3 +486,25 @@ static NSDictionary *uid_of(NSUInteger u) { return @{@"CF$UID": [NSNumber number
 + (NSInteger)version { return 0; }
 + (void)setVersion:(NSInteger)v {}
 @end
+
+/* ======================================================================= built-in archiving NSValueTransformers
+ * Found automatically by +[NSValueTransformer valueTransformerForName:] via NSClassFromString. */
+@interface NSKeyedUnarchiveFromData : NSValueTransformer @end
+@implementation NSKeyedUnarchiveFromData
++ (Class)transformedValueClass { return [NSObject class]; }
++ (BOOL)allowsReverseTransformation { return YES; }
+- (id)transformedValue:(id)v {
+    if (![v isKindOfClass:[NSData class]]) return nil;
+    @try { return [NSKeyedUnarchiver unarchiveObjectWithData:v]; }
+    @catch (NSException *e) { return nil; }
+}
+- (id)reverseTransformedValue:(id)v {
+    if (!v || v == [NSNull null]) return nil;
+    @try { return [NSKeyedArchiver archivedDataWithRootObject:v]; }
+    @catch (NSException *e) { return nil; }
+}
+@end
+@interface NSSecureUnarchiveFromData : NSKeyedUnarchiveFromData @end
+@implementation NSSecureUnarchiveFromData @end
+@interface NSUnarchiveFromData : NSKeyedUnarchiveFromData @end
+@implementation NSUnarchiveFromData @end
