@@ -956,38 +956,47 @@ void os_unfair_lock_lock(uint32_t *l) { while (__atomic_exchange_n(l, 1, __ATOMI
 int os_unfair_lock_trylock(uint32_t *l) { return !__atomic_exchange_n(l, 1, __ATOMIC_ACQUIRE); }
 void os_unfair_lock_unlock(uint32_t *l) { __atomic_store_n(l, 0, __ATOMIC_RELEASE); }
 
-/* ---------- libdispatch: semaphores only ---------- */
-struct dsema { void *isa; uint64_t lock, cv; int64_t value; };
-void *_scion_dispatch_isa(int kind);
-void *dispatch_semaphore_create(long v) { struct dsema *s = calloc(1, sizeof *s); if (s) { s->isa = _scion_dispatch_isa(2 /* semaphore */); s->value = v; } return s; }
-long dispatch_semaphore_signal(struct dsema *s) {
-    H(lock, &s->lock, 0); s->value++; H(lock, &s->lock, 1); H(cond, &s->cv, 0, 1, 0); return 0;
-}
-long dispatch_semaphore_wait(struct dsema *s, uint64_t timeout) {
-    H(lock, &s->lock, 0);
-    while (s->value <= 0) {
-        int64_t t = timeout == ~0ull ? -1 : (int64_t)(timeout - (uint64_t)H(clock, 1));
-        if (t != -1 && t <= 0) { H(lock, &s->lock, 1); return -1; }
-        H(cond, &s->cv, &s->lock, 0, t);
-    }
-    s->value--; H(lock, &s->lock, 1); return 0;
-}
+/* ---------- libdispatch semaphores live in dispatch.c (unified dobj_hdr lifecycle) ---------- */
+void *dispatch_semaphore_create(long v);
+long dispatch_semaphore_signal(void *s);
+long dispatch_semaphore_wait(void *s, uint64_t timeout);
+void dispatch_release(void *o);
 
 /* Mach semaphores: the port name indexes a table of dispatch semaphores. ponytail: 1024 live semaphores */
-static struct dsema *msema[1024];
+static void *msema[1024];
 int semaphore_create(unsigned task, unsigned *s, int policy, int value) {
     (void)task; (void)policy;
-    for (unsigned i = 1; i < 1024; i++) if (!msema[i]) {
-        struct dsema *d = dispatch_semaphore_create(value);
+    for (unsigned i = 1; i < 1024; i++) if (!__atomic_load_n(&msema[i], __ATOMIC_ACQUIRE)) {
+        void *d = dispatch_semaphore_create(value);
         if (!d) break;
-        if (__atomic_compare_exchange_n(&msema[i], &(struct dsema *){0}, d, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) { *s = i; return 0; }
-        free(d);
+        void *z = 0;
+        if (__atomic_compare_exchange_n(&msema[i], &z, d, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) { *s = i; return 0; }
+        dispatch_release(d);
     }
     return 6; /* KERN_RESOURCE_SHORTAGE */
 }
-int semaphore_destroy(unsigned task, unsigned s) { (void)task; if (s >= 1024 || !msema[s]) return 4; free(__atomic_exchange_n(&msema[s], 0, __ATOMIC_ACQ_REL)); return 0; }
-int semaphore_signal(unsigned s) { if (s >= 1024 || !msema[s]) return 4; dispatch_semaphore_signal(msema[s]); return 0; }
-int semaphore_wait(unsigned s) { if (s >= 1024 || !msema[s]) return 4; dispatch_semaphore_wait(msema[s], ~0ull); return 0; }
+int semaphore_destroy(unsigned task, unsigned s) {
+    (void)task;
+    if (s >= 1024) return 4;
+    void *d = __atomic_exchange_n(&msema[s], 0, __ATOMIC_ACQ_REL);
+    if (!d) return 4;
+    dispatch_release(d);
+    return 0;
+}
+int semaphore_signal(unsigned s) {
+    if (s >= 1024) return 4;
+    void *d = __atomic_load_n(&msema[s], __ATOMIC_ACQUIRE);
+    if (!d) return 4;
+    dispatch_semaphore_signal(d);
+    return 0;
+}
+int semaphore_wait(unsigned s) {
+    if (s >= 1024) return 4;
+    void *d = __atomic_load_n(&msema[s], __ATOMIC_ACQUIRE);
+    if (!d) return 4;
+    dispatch_semaphore_wait(d, ~0ull);
+    return 0;
+}
 
 /* ---------- libm through the host (doubles travel as bit patterns) ---------- */
 static uint64_t d2b(double d) { uint64_t b; memcpy(&b, &d, 8); return b; }
