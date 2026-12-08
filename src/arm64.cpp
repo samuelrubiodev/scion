@@ -160,14 +160,46 @@ struct ArmEnv final : Dynarmic::A64::UserCallbacks {
         if (!faulted) { faulted = true; fault_addr = a; fault_write = w; jit->HaltExecution(Dynarmic::HaltReason::MemoryAbort); }
     }
     void invalidate_ok() { ok_lo = okw_lo = 1; ok_hi = okw_hi = 0; }
-    /* Single-copy atomic load/store for naturally aligned <= 8-byte accesses, with explicit memory ordering.
-     * Unaligned accesses (permitted on Normal memory for LRCPC2/general loads) use fenced memcpy. */
+    /* Architectural single-copy atomic load/store (Arm ARM B2.2.1 + FEAT_LSE2):
+     *  - Naturally aligned <= 8-byte accesses: direct __atomic_load_n / __atomic_store_n.
+     *  - Unaligned <= 8-byte accesses within an 8-byte aligned word: single-copy atomic 64-bit load / CAS.
+     *  - Unaligned <= 8-byte accesses crossing 8B but within a 16-byte aligned granule (FEAT_LSE2):
+     *    single-copy atomic 128-bit lock cmpxchg16b on writable pages (same 4 KB page as `a`);
+     *    read-only pages cannot tear under concurrent writes and fall through to fenced memcpy.
+     *  - Accesses crossing a 16-byte boundary (or 16-byte vector ops): not single-copy atomic on ARM64;
+     *    fenced memcpy preserves ordering without claiming cross-granule atomicity. */
     template <class T> T rd_ordered(uint64_t a, int memorder) {
         callbacks.fetch_add(1, std::memory_order_relaxed);
         a = arm64_translate(a);
         if (!valid(a, sizeof(T), false)) { fault(a, false); return T{}; }
         if constexpr (sizeof(T) <= 8) {
             if ((a & (sizeof(T) - 1)) == 0) return __atomic_load_n((const T *)a, memorder);
+            if constexpr (sizeof(T) > 1) {
+                uint64_t end = a + sizeof(T) - 1;
+                if ((a & ~7ull) == (end & ~7ull)) {
+                    uint64_t base = a & ~7ull;
+                    unsigned shift = (unsigned)(a & 7ull) * 8u;
+                    uint64_t w = __atomic_load_n((const uint64_t *)base, memorder);
+                    return (T)(w >> shift);
+                }
+                if ((a & ~15ull) == (end & ~15ull)) {
+                    uint64_t base16 = a & ~15ull;
+                    unsigned off = (unsigned)(a & 15ull);
+                    if (valid(base16, 16, true)) {
+                        uint64_t lo = 0, hi = 0;
+                        asm volatile("lock cmpxchg16b %0"
+                                     : "+m"(*(volatile unsigned __int128 *)base16), "+a"(lo), "+d"(hi)
+                                     : "b"(0ull), "c"(0ull)
+                                     : "memory", "cc");
+                        uint8_t buf[16];
+                        memcpy(buf, &lo, 8);
+                        memcpy(buf + 8, &hi, 8);
+                        T v;
+                        memcpy(&v, buf + off, sizeof(T));
+                        return v;
+                    }
+                }
+            }
         }
         T v;
         memcpy(&v, (const void *)a, sizeof v);
@@ -183,6 +215,44 @@ struct ArmEnv final : Dynarmic::A64::UserCallbacks {
         if (!valid(a, sizeof(T), true)) { fault(a, true); return; }
         if constexpr (sizeof(T) <= 8) {
             if ((a & (sizeof(T) - 1)) == 0) { __atomic_store_n((T *)a, v, memorder); return; }
+            if constexpr (sizeof(T) > 1) {
+                uint64_t end = a + sizeof(T) - 1;
+                if constexpr (sizeof(T) < 8) {
+                    if ((a & ~7ull) == (end & ~7ull)) {
+                        uint64_t base = a & ~7ull;
+                        unsigned shift = (unsigned)(a & 7ull) * 8u;
+                        uint64_t mask = ((1ull << (sizeof(T) * 8)) - 1ull) << shift;
+                        uint64_t ins = ((uint64_t)v) << shift;
+                        uint64_t old = __atomic_load_n((const uint64_t *)base, __ATOMIC_RELAXED);
+                        while (!__atomic_compare_exchange_n((uint64_t *)base, &old, (old & ~mask) | ins, false, memorder, __ATOMIC_RELAXED)) ;
+                        return;
+                    }
+                }
+                if ((a & ~15ull) == (end & ~15ull)) {
+                    uint64_t base16 = a & ~15ull;
+                    unsigned off = (unsigned)(a & 15ull);
+                    uint64_t lo = 0, hi = 0;
+                    asm volatile("lock cmpxchg16b %0"
+                                 : "+m"(*(volatile unsigned __int128 *)base16), "+a"(lo), "+d"(hi)
+                                 : "b"(0ull), "c"(0ull)
+                                 : "memory", "cc");
+                    for (;;) {
+                        uint8_t buf[16];
+                        memcpy(buf, &lo, 8);
+                        memcpy(buf + 8, &hi, 8);
+                        memcpy(buf + off, &v, sizeof(T));
+                        uint64_t nlo, nhi;
+                        memcpy(&nlo, buf, 8);
+                        memcpy(&nhi, buf + 8, 8);
+                        bool ok;
+                        asm volatile("lock cmpxchg16b %1"
+                                     : "=@ccz"(ok), "+m"(*(volatile unsigned __int128 *)base16), "+a"(lo), "+d"(hi)
+                                     : "b"(nlo), "c"(nhi)
+                                     : "memory");
+                        if (ok) return;
+                    }
+                }
+            }
         }
         if (memorder == __ATOMIC_RELEASE || memorder == __ATOMIC_ACQ_REL)
             std::atomic_thread_fence(std::memory_order_release);
