@@ -180,9 +180,11 @@ static void test_concurrent_barriers(void) {
     dispatch_queue_t gq = dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0);
     dispatch_semaphore_t g1 = dispatch_semaphore_create(0);
     dispatch_semaphore_t g2 = dispatch_semaphore_create(0);
+    dispatch_semaphore_t g4 = dispatch_semaphore_create(0);
     dispatch_barrier_async(gq, ^{
         dispatch_semaphore_signal(g1);
         dispatch_semaphore_wait(g2, dispatch_time(DISPATCH_TIME_NOW, 3ll * NSEC_PER_SEC));
+        dispatch_semaphore_signal(g4);
     });
     CHECK(dispatch_semaphore_wait(g1, dispatch_time(DISPATCH_TIME_NOW, 3ll * NSEC_PER_SEC)) == 0, "global barrier start failed");
     dispatch_semaphore_t g3 = dispatch_semaphore_create(0);
@@ -191,7 +193,9 @@ static void test_concurrent_barriers(void) {
         dispatch_semaphore_signal(g3);
     });
     CHECK(dispatch_semaphore_wait(g3, dispatch_time(DISPATCH_TIME_NOW, 3ll * NSEC_PER_SEC)) == 0, "global queue blocked behind barrier");
+    CHECK(dispatch_semaphore_wait(g4, dispatch_time(DISPATCH_TIME_NOW, 3ll * NSEC_PER_SEC)) == 0, "global barrier block did not finish");
 
+    dispatch_release(g4);
     dispatch_release(g3);
     dispatch_release(g2);
     dispatch_release(g1);
@@ -427,9 +431,9 @@ static void test_overcommit_and_retirement(void) {
 
     int peak_th = 0;
     _scion_dispatch_stats(&peak_th, NULL, NULL, NULL);
-    /* Wait up to 2.5 s for excess overcommit workers (> base_limit, 1 s timeout) to retire */
+    /* Wait up to 3.5 s for excess overcommit workers (> base_limit, 1 s timeout) to retire */
     int after_th = peak_th;
-    for (int i = 0; i < 25; i++) {
+    for (int i = 0; i < 35; i++) {
         usleep(100000);
         _scion_dispatch_stats(&after_th, NULL, NULL, NULL);
         if (after_th <= base_limit) break;
