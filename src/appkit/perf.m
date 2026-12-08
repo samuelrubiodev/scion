@@ -16,7 +16,21 @@ struct ScionObjcMemStats {
     uint64_t pool_pushes, pool_pops, pool_drained, pool_cur_depth, pool_max_depth, pool_buf_bytes;
 };
 extern void _scion_objc_mem_tracking_set(int on);
+struct ScionObjcCacheStats {
+    uint64_t active_tables, active_capacity, active_used, active_bytes;
+    uint64_t retired_pending, retired_pending_bytes, retired_peak_bytes;
+    uint64_t reclaimed_tables, reclaimed_bytes;
+    uint64_t freed_tables, freed_bytes;
+    uint64_t reused_tables, reused_bytes;
+    uint64_t pool_tables, pool_bytes;
+    uint64_t flushes, grows;
+    uint64_t readers_registered, readers_total_slots, readers_active_now;
+    uint64_t current_epoch, min_active_epoch;
+    uint32_t reclaim_mode;
+    uint32_t retention_reason;
+};
 extern void _scion_objc_mem_stats(struct ScionObjcMemStats *out);
+extern void _scion_objc_cache_stats(struct ScionObjcCacheStats *out);
 extern void _scion_dl_prof_stats(int64_t *active, uint64_t *created, uint64_t *inval);
 
 int mw_ui_diag_enabled(void) {
@@ -205,6 +219,9 @@ static void mw_mem_prof_dump(const char *tag) {
     struct ScionObjcMemStats om;
     memset(&om, 0, sizeof om);
     _scion_objc_mem_stats(&om);
+    struct ScionObjcCacheStats cm;
+    memset(&cm, 0, sizeof cm);
+    _scion_objc_cache_stats(&cm);
     int64_t dl_active = 0;
     _scion_dl_prof_stats(&dl_active, NULL, NULL);
 
@@ -272,6 +289,23 @@ static void mw_mem_prof_dump(const char *tag) {
             (unsigned long long)om.weak_live, to_kb(om.weak_bytes), (unsigned long long)om.synclock_count,
             (unsigned long long)om.pool_cur_depth, (unsigned long long)om.pool_max_depth,
             (unsigned long long)om.pool_drained, to_kb(om.pool_buf_bytes));
+    const char *mode_s = cm.reclaim_mode == 1 ? "ebr-membarrier" : "ebr-fence";
+    const char *ret_s = cm.retention_reason == 1 ? "active-reader" :
+                        (cm.retention_reason == 2 ? "barrier-fallback" : "none");
+    fprintf(stderr,
+            "  [mem-prof-objc-cache] active=%llu(cap=%llu used=%llu %.1fKB) retired=%llu(%.1fKB peak=%.1fKB) "
+            "reclaimed=%llu(%.1fKB freed=%llu/%.1fKB reused=%llu/%.1fKB pool=%llu/%.1fKB) "
+            "flush=%llu grow=%llu readers=%llu/%llu(active=%llu) mode=%s retain=%s\n",
+            (unsigned long long)cm.active_tables, (unsigned long long)cm.active_capacity,
+            (unsigned long long)cm.active_used, to_kb(cm.active_bytes),
+            (unsigned long long)cm.retired_pending, to_kb(cm.retired_pending_bytes), to_kb(cm.retired_peak_bytes),
+            (unsigned long long)cm.reclaimed_tables, to_kb(cm.reclaimed_bytes),
+            (unsigned long long)cm.freed_tables, to_kb(cm.freed_bytes),
+            (unsigned long long)cm.reused_tables, to_kb(cm.reused_bytes),
+            (unsigned long long)cm.pool_tables, to_kb(cm.pool_bytes),
+            (unsigned long long)cm.flushes, (unsigned long long)cm.grows,
+            (unsigned long long)cm.readers_registered, (unsigned long long)cm.readers_total_slots,
+            (unsigned long long)cm.readers_active_now, mode_s, ret_s);
     NSUInteger win_total = [g_windows_list() count], win_vis = 0;
     for (NSWindow *w in g_windows_list()) if (w.isVisible) win_vis++;
     fprintf(stderr,
