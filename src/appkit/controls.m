@@ -118,11 +118,20 @@ static NSColor *mw_wcolor_gray(CGFloat a) { return [NSColor colorWithWhite:0.5 a
 - (void)dealloc { [_stringValue release]; [_attributedStringValue release]; [_objectValue release]; [_font release]; [_formatter release]; [_cell release]; [super dealloc]; }
 - (void)setStringValue:(NSString *)s {
     s = [[s ? s : @"" copy] autorelease];
-    if ([s isEqualToString:_stringValue] && [_objectValue isEqual:s]) return;
+    BOOL hadAttr = (_attributedStringValue != nil);
+    if (hadAttr) { [_attributedStringValue release]; _attributedStringValue = nil; }
+    if (!hadAttr && [s isEqualToString:_stringValue] && [_objectValue isEqual:s]) return;
     [_stringValue release]; _stringValue = [s retain]; [_objectValue release]; _objectValue = [s retain];
     [self invalidateIntrinsicContentSize]; self.needsDisplay = YES;
 }
-- (void)setAttributedStringValue:(NSAttributedString *)s { [_attributedStringValue release]; _attributedStringValue = [s copy]; self.stringValue = s.string; }
+- (void)setAttributedStringValue:(NSAttributedString *)s {
+    NSAttributedString *cp = [s copy];
+    [_attributedStringValue release]; _attributedStringValue = cp;
+    NSString *plain = cp ? cp.string : @"";
+    [_stringValue release]; _stringValue = [plain copy];
+    [_objectValue release]; _objectValue = [_stringValue retain];
+    [self invalidateIntrinsicContentSize]; self.needsDisplay = YES;
+}
 - (void)setObjectValue:(id)o { [o retain]; [_objectValue release]; _objectValue = o; [_stringValue release]; _stringValue = [([o description] ? [o description] : @"") copy]; self.needsDisplay = YES; }
 - (int)intValue { return [_stringValue intValue]; }
 - (void)setIntValue:(int)v { self.stringValue = [NSString stringWithFormat:@"%d", v]; }
@@ -168,8 +177,17 @@ SET_VAL(LineBreakMode, _lineBreakMode, NSLineBreakMode)
     [_bezelColor release]; [_contentTintColor release]; [super dealloc];
 }
 - (void)setButtonType:(NSButtonType)t { _type = t; [self invalidateIntrinsicContentSize]; self.needsDisplay = YES; }
-- (void)setTitle:(NSString *)t { [_title release]; _title = [t ? t : @"" copy]; [self invalidateIntrinsicContentSize]; self.needsDisplay = YES; }
-- (void)setAttributedTitle:(NSAttributedString *)t { [_attributedTitle release]; _attributedTitle = [t copy]; self.title = t.string; }
+- (void)setTitle:(NSString *)t {
+    [_attributedTitle release]; _attributedTitle = nil;
+    [_title release]; _title = [t ? t : @"" copy];
+    [self invalidateIntrinsicContentSize]; self.needsDisplay = YES;
+}
+- (void)setAttributedTitle:(NSAttributedString *)t {
+    NSAttributedString *cp = [t copy];
+    [_attributedTitle release]; _attributedTitle = cp;
+    [_title release]; _title = [cp ? cp.string : @"" copy];
+    [self invalidateIntrinsicContentSize]; self.needsDisplay = YES;
+}
 - (void)setImage:(NSImage *)i { [i retain]; [_image release]; _image = i; [self invalidateIntrinsicContentSize]; self.needsDisplay = YES; }
 SET_OBJ(ContentTintColor, _contentTintColor, NSColor *)
 SET_OBJ(BezelColor, _bezelColor, NSColor *)
@@ -308,8 +326,29 @@ SET_VAL(ImagePosition, _imagePosition, NSInteger)
         if (self.isHighlighted) mw_fill_round(bezel, fmin(5, ch / 2), W(0.15));
     } else if (self.isHighlighted) text = [text colorWithAlphaComponent:text.alphaComponent * 0.6];
     NSColor *content = _contentTintColor ? (en ? _contentTintColor : [_contentTintColor colorWithAlphaComponent:0.3]) : text;
+    NSAttributedString *attrTitle = (_imagePosition != NSImageOnly && [_attributedTitle length]) ? _attributedTitle : nil;
     NSString *title = _imagePosition == NSImageOnly ? @"" : _title;
-    CGFloat tw = [title length] ? text_size(title, f).width : 0;
+    NSMutableAttributedString *resolvedAttr = nil;
+    CGFloat tw = 0;
+    if (attrTitle) {
+        resolvedAttr = [[attrTitle mutableCopy] autorelease];
+        NSUInteger alen = [attrTitle length], pos = 0;
+        NSMutableParagraphStyle *ps = [[[NSMutableParagraphStyle alloc] init] autorelease];
+        ps.alignment = NSTextAlignmentLeft;
+        ps.lineBreakMode = NSLineBreakByClipping;
+        while (pos < alen) {
+            NSRange rng = NSMakeRange(0, 0);
+            NSDictionary *a = [attrTitle attributesAtIndex:pos effectiveRange:&rng];
+            if (rng.length == 0) break;
+            if (!a[NSFontAttributeName]) [resolvedAttr addAttribute:NSFontAttributeName value:f range:rng];
+            if (!en || !a[NSForegroundColorAttributeName]) [resolvedAttr addAttribute:NSForegroundColorAttributeName value:content range:rng];
+            if (!a[NSParagraphStyleAttributeName]) [resolvedAttr addAttribute:NSParagraphStyleAttributeName value:ps range:rng];
+            pos = NSMaxRange(rng);
+        }
+        tw = mw_attr_size(resolvedAttr, 0).width;
+    } else {
+        tw = [title length] ? text_size(title, f).width : 0;
+    }
     NSSize is = _image ? _image.size : NSZeroSize;
     if (_image && [_image respondsToSelector:@selector(_mwSymbol)] && [(id)_image _mwSymbol]) { /* symbols scale with the control */
         CGFloat side = fmin(fmin(bezel.size.width, bezel.size.height) - 4, f.pointSize * 1.3);
@@ -317,8 +356,15 @@ SET_VAL(ImagePosition, _imagePosition, NSInteger)
     }
     CGFloat gap = _image && tw > 0 ? 4 : 0, total = is.width + gap + tw, x = bezel.origin.x + (bezel.size.width - total) / 2;
     if (_image) mw_draw_image(_image, NSMakeRect(round(x), bezel.origin.y + (bezel.size.height - is.height) / 2, is.width, is.height), content, 1);
-    if (tw > 0) mw_draw_text_in(title, NSMakeRect(x + is.width + gap, bezel.origin.y, tw + 1, bezel.size.height), f, content, NSTextAlignmentLeft,
-                                NSLineBreakByClipping, NO, YES);
+    if (resolvedAttr && tw > 0) {
+        CGFloat drawH = mw_attr_size(resolvedAttr, tw + 2).height;
+        if (drawH <= 0) drawH = bezel.size.height;
+        CGFloat ty = bezel.origin.y + (bezel.size.height - drawH) * 0.5;
+        mw_attr_draw(resolvedAttr, NSMakeRect(x + is.width + gap, ty, tw + 2, drawH), NO);
+    } else if (tw > 0) {
+        mw_draw_text_in(title, NSMakeRect(x + is.width + gap, bezel.origin.y, tw + 1, bezel.size.height), f, content, NSTextAlignmentLeft,
+                        NSLineBreakByClipping, NO, YES);
+    }
 }
 @end
 
@@ -444,6 +490,32 @@ SET_VAL(Bordered, _bordered, BOOL)
     if (![s length] && [_placeholderString length]) { s = _placeholderString; c = [NSColor placeholderTextColor]; }
     BOOL wrap = [self _mwWrapping] && !field;
     NSRect t = field ? NSInsetRect(b, 4, 1) : NSInsetRect(b, 2, 0);
+    NSAttributedString *attr = [self attributedStringValue];
+    if ([attr length] && [s isEqualToString:attr.string]) {
+        NSMutableAttributedString *resolved = [[attr mutableCopy] autorelease];
+        NSUInteger alen = [attr length], pos = 0;
+        NSMutableParagraphStyle *ps = [[[NSMutableParagraphStyle alloc] init] autorelease];
+        ps.alignment = self.alignment;
+        ps.lineBreakMode = wrap ? self.lineBreakMode : (self.lineBreakMode == NSLineBreakByWordWrapping ? NSLineBreakByClipping : self.lineBreakMode);
+        while (pos < alen) {
+            NSRange rng = NSMakeRange(0, 0);
+            NSDictionary *a = [attr attributesAtIndex:pos effectiveRange:&rng];
+            if (rng.length == 0) break;
+            if (!a[NSFontAttributeName]) [resolved addAttribute:NSFontAttributeName value:f range:rng];
+            if (!en || !a[NSForegroundColorAttributeName]) [resolved addAttribute:NSForegroundColorAttributeName value:c range:rng];
+            if (!a[NSParagraphStyleAttributeName]) [resolved addAttribute:NSParagraphStyleAttributeName value:ps range:rng];
+            pos = NSMaxRange(rng);
+        }
+        if (field || !wrap) {
+            CGFloat drawH = mw_attr_size(resolved, t.size.width).height;
+            if (drawH <= 0) drawH = t.size.height;
+            CGFloat ty = t.origin.y + (t.size.height - drawH) * 0.5;
+            mw_attr_draw(resolved, NSMakeRect(t.origin.x, ty, t.size.width, drawH), NO);
+        } else {
+            mw_attr_draw(resolved, t, YES);
+        }
+        return;
+    }
     mw_draw_text_in(s, t, f, c, self.alignment, wrap ? self.lineBreakMode : (self.lineBreakMode == NSLineBreakByWordWrapping ? NSLineBreakByClipping : self.lineBreakMode),
                     wrap, field || !wrap);
 }
