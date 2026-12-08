@@ -95,7 +95,7 @@ static uint64_t g_cache_active_cap, g_cache_active_bytes;
 static uint64_t g_cache_reclaimed_tables, g_cache_reclaimed_bytes;
 static uint64_t g_cache_freed_tables, g_cache_freed_bytes;
 static uint64_t g_cache_reused_tables, g_cache_reused_bytes;
-static uint64_t g_cache_flushes, g_cache_grows;
+static uint64_t g_cache_flushes, g_cache_grows, g_cache_flush_seq;
 static struct ctable *g_reuse_table; /* bounded 1-table reuse pool for steady-state invalidations */
 static size_t g_reuse_cap, g_reuse_bytes;
 static int g_cache_poison;           /* SCION_CACHE_POISON=1 (test-only): disable reuse pool and poison freed tables */
@@ -296,8 +296,17 @@ void _scion_objc_cache_init(void) {
     atexit(cache_atexit);
 }
 
-void _scion_objc_cache_fill(Class c, SEL s, IMP imp) {
+uint64_t _scion_objc_cache_flush_seq(void) {
+    return __atomic_load_n(&g_cache_flush_seq, __ATOMIC_ACQUIRE);
+}
+
+void _scion_objc_cache_fill(Class c, SEL s, IMP imp, uint64_t expected_flush_seq) {
     pthread_mutex_lock(&cache_lock);
+    /* If any cache_flush() occurred after find_method() began, skip caching a potentially stale IMP. */
+    if (__atomic_load_n(&g_cache_flush_seq, __ATOMIC_RELAXED) != expected_flush_seq) {
+        pthread_mutex_unlock(&cache_lock);
+        return;
+    }
     struct ctable *t = _scion_objc_cache;
     if ((t->used + 1) * 4 > (t->mask + 1) * 3) {
         size_t new_cap = (t->mask + 1) * 2;
@@ -333,6 +342,7 @@ void _scion_objc_cache_flush(void) {
     struct ctable *n = cache_alloc_table_locked(cap);
     if (n) {
         g_cache_flushes++;
+        __atomic_store_n(&g_cache_flush_seq, g_cache_flushes, __ATOMIC_RELEASE);
         cache_publish_and_retire_locked(n, cap);
     }
     pthread_mutex_unlock(&cache_lock);

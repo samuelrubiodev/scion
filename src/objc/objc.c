@@ -147,9 +147,10 @@ static SEL S(const char *n) { return sel_registerName(n); }
 /* ===================================================================== method cache (implemented in cache.c) */
 void _scion_objc_cache_init(void);
 void _scion_objc_cache_reader_ensure(void);
-void _scion_objc_cache_fill(Class c, SEL s, IMP imp);
+uint64_t _scion_objc_cache_flush_seq(void);
+void _scion_objc_cache_fill(Class c, SEL s, IMP imp, uint64_t expected_flush_seq);
 void _scion_objc_cache_flush(void);
-static void cache_fill(Class c, SEL s, IMP imp) { _scion_objc_cache_fill(c, s, imp); }
+static void cache_fill(Class c, SEL s, IMP imp, uint64_t seq) { _scion_objc_cache_fill(c, s, imp, seq); }
 static void cache_flush(void) { _scion_objc_cache_flush(); }
 
 /* ===================================================================== classes */
@@ -280,6 +281,7 @@ IMP _scion_objc_lookup(id self, SEL sel, Class cls) {
     if (IS_META(cls) && self && self->isa == cls) realize((Class)self);
     realize(cls);
     initialize_class(cls);
+    uint64_t fseq = _scion_objc_cache_flush_seq();
     IMP imp = find_method(cls, sel);
     static int trace = -1;   /* SCION_TRACE_MSG=1: the first send of each selector to each class (a cache miss) */
     if (trace < 0) trace = getenv("SCION_TRACE_MSG") != 0;
@@ -288,10 +290,13 @@ IMP _scion_objc_lookup(id self, SEL sel, Class cls) {
         int meta = IS_META(cls);
         SEL r = S(meta ? "resolveClassMethod:" : "resolveInstanceMethod:");
         IMP ri = find_method(meta ? cls : cls->isa, r);
-        if (ri && sel != r && ((BOOL(*)(id, SEL, SEL))ri)(meta ? (id)cls->rw->nonmeta : (id)cls, r, sel)) imp = find_method(cls, sel);
+        if (ri && sel != r && ((BOOL(*)(id, SEL, SEL))ri)(meta ? (id)cls->rw->nonmeta : (id)cls, r, sel)) {
+            fseq = _scion_objc_cache_flush_seq();
+            imp = find_method(cls, sel);
+        }
     }
     if (!imp) return (IMP)_objc_msgForward;
-    cache_fill(cls, sel, imp);
+    cache_fill(cls, sel, imp, fseq);
     return imp;
 }
 /* message forwarding: -forwardingTargetForSelector:, else -forwardInvocation: through Foundation's hook (which makes an

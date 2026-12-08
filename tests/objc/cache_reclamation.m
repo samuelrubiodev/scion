@@ -425,9 +425,9 @@ static void test_memory_and_growth(void) {
     id inst[32];
     SEL *sels = (SEL *)malloc((size_t)nsels * sizeof(SEL));
     for (int s = 0; s < nsels; s++) {
-        char sname[32];
-        snprintf(sname, sizeof sname, "_cr_grow_sel_%d", s);
-        sels[s] = sel_registerName(sname);
+        char *sname = (char *)malloc(32);
+        snprintf(sname, 32, "_cr_grow_sel_%d", s);
+        sels[s] = sel_registerName(sname); /* sel_registerName interns the pointer; keep alive */
     }
     for (int c = 0; c < ncls; c++) {
         char cname[32];
