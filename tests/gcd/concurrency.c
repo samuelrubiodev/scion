@@ -10,6 +10,8 @@
 #include <string.h>
 #include <unistd.h>
 
+extern void *os_retain(void *);
+extern void os_release(void *);
 extern void _scion_dispatch_stats(int *threads, int *idle, int *watchdog_active, int64_t *live_objs);
 
 static _Atomic int g_fail = 0;
@@ -269,6 +271,74 @@ static void test_primitives(void) {
     CHECK(atomic_load(&apply_sum) == 124750, "dispatch_apply sum=%ld expected 124750", atomic_load(&apply_sum));
 }
 
+/* ---- 4b. Semaphore lifecycle: dobj_hdr, negative init, signal return value, os_retain/release, finalizer ---- */
+static _Atomic int g_sem_fin = 0;
+static void sem_finalizer(void *ctx) {
+    if (ctx == (void *)0x5E4A) atomic_fetch_add(&g_sem_fin, 1);
+}
+
+static void test_semaphore_lifecycle(void) {
+    CHECK(dispatch_semaphore_create(-1) == NULL, "dispatch_semaphore_create(-1) must return NULL");
+
+    int64_t live_before = 0, live_after = 0;
+    _scion_dispatch_stats(NULL, NULL, NULL, &live_before);
+
+    /* Signal return value: 0 with no waiters, non-zero when waking a blocked waiter */
+    dispatch_semaphore_t s = dispatch_semaphore_create(0);
+    CHECK(s != NULL, "dispatch_semaphore_create(0) returned NULL");
+    CHECK(dispatch_semaphore_wait(s, DISPATCH_TIME_NOW) != 0, "DISPATCH_TIME_NOW wait on 0 must time out");
+    CHECK(dispatch_semaphore_signal(s) == 0, "signal with no waiter must return 0");
+    CHECK(dispatch_semaphore_wait(s, DISPATCH_TIME_NOW) == 0, "wait after signal must succeed");
+
+    dispatch_semaphore_t ready = dispatch_semaphore_create(0);
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    dispatch_queue_t gq = dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0);
+    dispatch_async(gq, ^{
+        dispatch_semaphore_signal(ready);
+        dispatch_semaphore_wait(s, DISPATCH_TIME_FOREVER);
+        dispatch_semaphore_signal(done);
+    });
+    dispatch_semaphore_wait(ready, DISPATCH_TIME_FOREVER);
+    usleep(15000);
+    long woke = dispatch_semaphore_signal(s);
+    CHECK(woke != 0, "signal waking a blocked waiter must return non-zero (got %ld)", woke);
+    CHECK(dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 3ll * NSEC_PER_SEC)) == 0, "waiter timed out");
+    dispatch_release(done);
+    dispatch_release(ready);
+
+    /* Unified dobj_hdr ownership: dispatch_retain/os_retain + finalizer */
+    dispatch_set_context(s, (void *)0x5E4A);
+    dispatch_set_finalizer_f(s, sem_finalizer);
+    dispatch_retain(s);
+    os_retain(s);
+    dispatch_release(s);
+    CHECK(atomic_load(&g_sem_fin) == 0, "semaphore finalized early (refcount still 2)");
+    os_release(s);
+    CHECK(atomic_load(&g_sem_fin) == 0, "semaphore finalized early (refcount still 1)");
+    dispatch_release(s);
+    CHECK(atomic_load(&g_sem_fin) == 1, "semaphore finalizer did not run on final release");
+
+    /* Repeated create -> concurrent signal/wait -> release cycle */
+    for (int i = 0; i < 80; i++) {
+        dispatch_semaphore_t ls = dispatch_semaphore_create(0);
+        dispatch_retain(ls);
+        dispatch_async(gq, ^{
+            dispatch_semaphore_signal(ls);
+            dispatch_release(ls);
+        });
+        CHECK(dispatch_semaphore_wait(ls, dispatch_time(DISPATCH_TIME_NOW, 3ll * NSEC_PER_SEC)) == 0, "loop sem wait %d", i);
+        dispatch_release(ls);
+    }
+
+    for (int i = 0; i < 100; i++) {
+        _scion_dispatch_stats(NULL, NULL, NULL, &live_after);
+        if (live_after <= live_before) break;
+        usleep(2000);
+    }
+    CHECK(live_after <= live_before, "semaphore leak detected: before=%lld after=%lld",
+          (long long)live_before, (long long)live_after);
+}
+
 /* ---- 5. Ownership, release with pending work, repeated create/destroy ---- */
 static _Atomic int g_fin_done = 0;
 static void queue_finalizer(void *ctx) {
@@ -366,6 +436,17 @@ static void test_overcommit_and_retirement(void) {
     }
     CHECK(after_th <= base_limit, "overcommit workers did not retire (peak=%d after=%d base_limit=%d)",
           peak_th, after_th, base_limit);
+
+    /* Second normal burst reuses base workers without growing past base_limit */
+    dispatch_group_t grp2 = dispatch_group_create();
+    for (int i = 0; i < base_limit * 2; i++) {
+        dispatch_group_async(grp2, gq, ^{ usleep(1000); });
+    }
+    CHECK(dispatch_group_wait(grp2, dispatch_time(DISPATCH_TIME_NOW, 5ll * NSEC_PER_SEC)) == 0, "second burst timed out");
+    dispatch_release(grp2);
+    int after2_th = 0;
+    _scion_dispatch_stats(&after2_th, NULL, NULL, NULL);
+    CHECK(after2_th <= base_limit, "second normal burst grew past base_limit (%d > %d)", after2_th, base_limit);
 }
 
 int main(void) {
@@ -373,6 +454,7 @@ int main(void) {
     test_serial_and_target();
     test_concurrent_barriers();
     test_primitives();
+    test_semaphore_lifecycle();
     test_lifecycle_and_leaks();
     test_overcommit_and_retirement();
 

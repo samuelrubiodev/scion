@@ -8,7 +8,10 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <signal.h>
 #include <string.h>
+#include <sys/mman.h>
+#include <sys/ucontext.h>
 
 static _Atomic int g_fail = 0;
 #define CHECK(cond, fmt, ...) do { \
@@ -278,6 +281,118 @@ static void test_arm64_litmus_sb_rcsc(void) {
     pthread_join(t1, NULL);
     CHECK(forbidden == 0, "ARM64 SB RCsc litmus (STLUR -> LDAR) forbidden outcomes=%d", forbidden);
 }
+
+/* Torn-value detection under contention for single-copy atomic accesses (Arm ARM B2.2.1 + FEAT_LSE2):
+ *  - unaligned 32-bit STLUR/LDAPUR within an 8-byte aligned word (offset +2)
+ *  - unaligned 64-bit STLUR/LDAPUR crossing 8B within a 16-byte aligned granule (offset +4) */
+static _Alignas(16) uint8_t g_tear_buf[32];
+static _Atomic int g_tear_stop = 0;
+#define TEAR_VAL64_A 0x1122334455667788ull
+#define TEAR_VAL64_B 0xAABBCCDDEEFF0011ull
+#define TEAR_VAL32_A 0x11223344u
+#define TEAR_VAL32_B 0xAABBCCDDu
+
+static void *tear_writer(void *arg) {
+    (void)arg;
+    uint32_t *u32_in8 = (uint32_t *)(g_tear_buf + 2);    /* [2..5] within 8B word [0..7] */
+    uint64_t *u64_in16 = (uint64_t *)(g_tear_buf + 20);  /* [20..27] crossing 8B within 16B granule [16..31] */
+    uint64_t iter = 0;
+    while (!atomic_load_explicit(&g_tear_stop, memory_order_relaxed)) {
+        int flip = (int)(iter++ & 1);
+        uint32_t v32 = flip ? TEAR_VAL32_B : TEAR_VAL32_A;
+        uint64_t v64 = flip ? TEAR_VAL64_B : TEAR_VAL64_A;
+        __asm__ volatile(".arch armv8.4-a\n stlur %w0, [%1, #0]" : : "r"(v32), "r"(u32_in8) : "memory");
+        __asm__ volatile(".arch armv8.4-a\n stlur %0, [%1, #0]" : : "r"(v64), "r"(u64_in16) : "memory");
+    }
+    return NULL;
+}
+
+static void test_arm64_single_copy_no_tear(void) {
+    uint32_t *u32_in8 = (uint32_t *)(g_tear_buf + 2);
+    uint64_t *u64_in16 = (uint64_t *)(g_tear_buf + 20);
+    __asm__ volatile(".arch armv8.4-a\n stlur %w0, [%1, #0]" : : "r"(TEAR_VAL32_A), "r"(u32_in8) : "memory");
+    __asm__ volatile(".arch armv8.4-a\n stlur %0, [%1, #0]" : : "r"(TEAR_VAL64_A), "r"(u64_in16) : "memory");
+    atomic_store(&g_tear_stop, 0);
+
+    pthread_t w;
+    CHECK(pthread_create(&w, NULL, tear_writer, NULL) == 0, "pthread_create tear_writer");
+    int torn32 = 0, torn64 = 0;
+    for (int i = 0; i < 40000; i++) {
+        uint32_t r32;
+        uint64_t r64;
+        __asm__ volatile(".arch armv8.4-a\n ldapur %w0, [%1, #0]" : "=r"(r32) : "r"(u32_in8) : "memory");
+        __asm__ volatile(".arch armv8.4-a\n ldapur %0, [%1, #0]" : "=r"(r64) : "r"(u64_in16) : "memory");
+        if (r32 != TEAR_VAL32_A && r32 != TEAR_VAL32_B) torn32++;
+        if (r64 != TEAR_VAL64_A && r64 != TEAR_VAL64_B) torn64++;
+    }
+    atomic_store_explicit(&g_tear_stop, 1, memory_order_release);
+    pthread_join(w, NULL);
+    CHECK(torn32 == 0, "unaligned 32-bit within 8B word tore %d times", torn32);
+    CHECK(torn64 == 0, "unaligned 64-bit within 16B granule (FEAT_LSE2) tore %d times", torn64);
+}
+
+/* Fault semantics for InterpreterFallback LRCPC2 instructions:
+ * Verify precise faulting PC and unmodified destination register Rt on SIGSEGV. */
+static volatile int g_fault_count = 0;
+static volatile uint64_t g_fault_pc = 0;
+static volatile uint64_t g_fault_x19 = 0;
+
+static void arm64_fault_handler(int sig, siginfo_t *si, void *ucv) {
+    (void)sig; (void)si;
+    ucontext_t *uc = (ucontext_t *)ucv;
+    g_fault_count++;
+    g_fault_pc = uc->uc_mcontext->__ss.__pc;
+    g_fault_x19 = uc->uc_mcontext->__ss.__x[19];
+    uc->uc_mcontext->__ss.__pc += 4; /* skip the 4-byte faulting ARM64 instruction */
+}
+
+static void test_arm64_fault_pc_and_rt(void) {
+    void *page = mmap(NULL, 16384, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    CHECK(page != MAP_FAILED, "mmap PROT_NONE failed");
+    if (page == MAP_FAILED) return;
+
+    struct sigaction sa, old_sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_sigaction = arm64_fault_handler;
+    sa.sa_flags = SA_SIGINFO;
+    CHECK(sigaction(SIGSEGV, &sa, &old_sa) == 0, "sigaction SIGSEGV failed");
+
+    g_fault_count = 0; g_fault_pc = 0; g_fault_x19 = 0;
+    const uint64_t sentinel = 0xCAFEBABE12345678ull;
+    register uint64_t x19_val __asm__("x19") = sentinel;
+    register void *x20_ptr __asm__("x20") = page;
+    uint64_t expected_ldapur_pc = 0;
+    __asm__ volatile(
+        ".arch armv8.4-a\n"
+        "adr %1, 1f\n"
+        "1: ldapur x19, [x20, #0]\n"
+        : "+r"(x19_val), "=r"(expected_ldapur_pc)
+        : "r"(x20_ptr)
+        : "memory");
+    CHECK(g_fault_count == 1, "faulting ldapur did not raise SIGSEGV (count=%d)", g_fault_count);
+    CHECK(g_fault_pc == expected_ldapur_pc, "faulting ldapur PC mismatch: got 0x%llx expected 0x%llx",
+          (unsigned long long)g_fault_pc, (unsigned long long)expected_ldapur_pc);
+    CHECK(g_fault_x19 == sentinel && x19_val == sentinel,
+          "faulting ldapur modified destination register Rt (ctx=0x%llx post=0x%llx)",
+          (unsigned long long)g_fault_x19, (unsigned long long)x19_val);
+
+    /* Faulting STLUR on a read-only page must report exact faulting PC */
+    CHECK(mprotect(page, 16384, PROT_READ) == 0, "mprotect PROT_READ failed");
+    uint64_t expected_stlur_pc = 0;
+    __asm__ volatile(
+        ".arch armv8.4-a\n"
+        "adr %0, 2f\n"
+        "2: stlur x19, [x20, #0]\n"
+        : "=r"(expected_stlur_pc)
+        : "r"(x19_val), "r"(x20_ptr)
+        : "memory");
+    CHECK(g_fault_count == 2, "faulting stlur did not raise SIGSEGV (count=%d)", g_fault_count);
+    CHECK(g_fault_pc == expected_stlur_pc, "faulting stlur PC mismatch: got 0x%llx expected 0x%llx",
+          (unsigned long long)g_fault_pc, (unsigned long long)expected_stlur_pc);
+
+    sigaction(SIGSEGV, &old_sa, NULL);
+    munmap(page, 16384);
+}
 #endif /* __aarch64__ */
 
 /* Cross-architecture C11 shared-memory atomics & litmus tests (x86_64 and arm64) */
@@ -340,6 +455,8 @@ int main(void) {
     test_arm64_lse_llsc_contention();
     test_arm64_litmus_mp();
     test_arm64_litmus_sb_rcsc();
+    test_arm64_single_copy_no_tear();
+    test_arm64_fault_pc_and_rt();
 #endif
     if (atomic_load(&g_fail)) {
         fprintf(stderr, "ARM64 ATOMICS FAIL (%d)\n", atomic_load(&g_fail));
