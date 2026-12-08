@@ -139,7 +139,7 @@ struct ArmEnv final : Dynarmic::A64::UserCallbacks {
     uint64_t tpidrro = 0, tpidr = 0;
     std::atomic<uint64_t> pending{0};      /* async signals (bit n = signal n) */
     uint64_t fault_addr = 0; bool fault_write = false, faulted = false;
-    uint64_t callbacks = 0, code_reads = 0, interp_fb = 0, ex_writes = 0, svcs = 0; /* slow mem, code fetch, InterpreterFallback, exclusive CAS, SVCs */
+    std::atomic<uint64_t> callbacks{0}, code_reads{0}, interp_fb{0}, ex_writes{0}, svcs{0}; /* slow mem, code fetch, InterpreterFallback, exclusive CAS, SVCs */
     uint64_t ok_lo = 1, ok_hi = 0, okw_lo = 1, okw_hi = 0; /* last validated readable / writable region */
     /* Callback accesses are validated; a bad one halts the JIT precisely (check_halt_on_memory_access)
      * and becomes SIGSEGV/SIGBUS for the guest. Fastmem accesses fault in JIT code and land here too. */
@@ -160,10 +160,48 @@ struct ArmEnv final : Dynarmic::A64::UserCallbacks {
         if (!faulted) { faulted = true; fault_addr = a; fault_write = w; jit->HaltExecution(Dynarmic::HaltReason::MemoryAbort); }
     }
     void invalidate_ok() { ok_lo = okw_lo = 1; ok_hi = okw_hi = 0; }
-    template <class T> T rd(uint64_t a) { callbacks++; a = arm64_translate(a); if (!valid(a, sizeof(T), false)) { fault(a, false); return T{}; } T v; memcpy(&v, (void *)a, sizeof v); return v; }
-    template <class T> void wr(uint64_t a, T v) { callbacks++; a = arm64_translate(a); if (!valid(a, sizeof(T), true)) { fault(a, true); return; } memcpy((void *)a, &v, sizeof v); }
+    /* Single-copy atomic load/store for naturally aligned <= 8-byte accesses, with explicit memory ordering.
+     * Unaligned accesses (permitted on Normal memory for LRCPC2/general loads) use fenced memcpy. */
+    template <class T> T rd_ordered(uint64_t a, int memorder) {
+        callbacks.fetch_add(1, std::memory_order_relaxed);
+        a = arm64_translate(a);
+        if (!valid(a, sizeof(T), false)) { fault(a, false); return T{}; }
+        if constexpr (sizeof(T) <= 8) {
+            if ((a & (sizeof(T) - 1)) == 0) return __atomic_load_n((const T *)a, memorder);
+        }
+        T v;
+        memcpy(&v, (const void *)a, sizeof v);
+        if (memorder == __ATOMIC_ACQUIRE || memorder == __ATOMIC_ACQ_REL)
+            std::atomic_thread_fence(std::memory_order_acquire);
+        else if (memorder == __ATOMIC_SEQ_CST)
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+        return v;
+    }
+    template <class T> void wr_ordered(uint64_t a, T v, int memorder) {
+        callbacks.fetch_add(1, std::memory_order_relaxed);
+        a = arm64_translate(a);
+        if (!valid(a, sizeof(T), true)) { fault(a, true); return; }
+        if constexpr (sizeof(T) <= 8) {
+            if ((a & (sizeof(T) - 1)) == 0) { __atomic_store_n((T *)a, v, memorder); return; }
+        }
+        if (memorder == __ATOMIC_RELEASE || memorder == __ATOMIC_ACQ_REL)
+            std::atomic_thread_fence(std::memory_order_release);
+        else if (memorder == __ATOMIC_SEQ_CST)
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+        memcpy((void *)a, &v, sizeof v);
+        if (memorder == __ATOMIC_SEQ_CST)
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+    }
+    uint32_t rd_code(uint64_t a) {
+        a = arm64_translate(a);
+        if (!valid(a, 4, false)) { fault(a, false); return 0; }
+        if ((a & 3) == 0) return __atomic_load_n((const uint32_t *)a, __ATOMIC_RELAXED);
+        uint32_t v; memcpy(&v, (const void *)a, sizeof v); return v;
+    }
+    template <class T> T rd(uint64_t a) { return rd_ordered<T>(a, __ATOMIC_RELAXED); }
+    template <class T> void wr(uint64_t a, T v) { wr_ordered<T>(a, v, __ATOMIC_RELAXED); }
     template <class T> bool cas(uint64_t a, T v, T exp) {
-        ex_writes++;
+        ex_writes.fetch_add(1, std::memory_order_relaxed);
         a = arm64_translate(a);
         if (!valid(a, sizeof(T), true)) { fault(a, true); return false; }
         return __atomic_compare_exchange_n((T *)a, &exp, v, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
@@ -172,7 +210,7 @@ struct ArmEnv final : Dynarmic::A64::UserCallbacks {
     uint8_t MemoryRead8(uint64_t a) override { return rd<uint8_t>(a); }
     uint16_t MemoryRead16(uint64_t a) override { return rd<uint16_t>(a); }
     uint32_t MemoryRead32(uint64_t a) override { return rd<uint32_t>(a); }
-    std::optional<uint32_t> MemoryReadCode(uint64_t a) override { code_reads++; callbacks--; return rd<uint32_t>(a); }
+    std::optional<uint32_t> MemoryReadCode(uint64_t a) override { code_reads.fetch_add(1, std::memory_order_relaxed); return rd_code(a); }
     uint64_t MemoryRead64(uint64_t a) override { return rd<uint64_t>(a); }
     Dynarmic::A64::Vector MemoryRead128(uint64_t a) override { return rd<Dynarmic::A64::Vector>(a); }
     void MemoryWrite8(uint64_t a, uint8_t v) override { wr(a, v); }
@@ -185,23 +223,23 @@ struct ArmEnv final : Dynarmic::A64::UserCallbacks {
     bool MemoryWriteExclusive32(uint64_t a, uint32_t v, uint32_t e) override { return cas(a, v, e); }
     bool MemoryWriteExclusive64(uint64_t a, uint64_t v, uint64_t e) override { return cas(a, v, e); }
     bool MemoryWriteExclusive128(uint64_t a, Dynarmic::A64::Vector v, Dynarmic::A64::Vector e) override {
-        ex_writes++;
+        ex_writes.fetch_add(1, std::memory_order_relaxed);
         a = arm64_translate(a);
-        if (!valid(a, 16, true)) { fault(a, true); return false; }
+        if ((a & 15) != 0 || !valid(a, 16, true)) { fault(a, true); return false; }
         uint64_t lo = e[0], hi = e[1]; bool ok;
         asm volatile("lock cmpxchg16b %1" : "=@ccz"(ok), "+m"(*(volatile unsigned __int128 *)a), "+a"(lo), "+d"(hi) : "b"(v[0]), "c"(v[1]) : "memory");
         return ok;
     }
     void InterpreterFallback(uint64_t pc, size_t) override {
-        interp_fb++;
-        callbacks--; /* exclude instruction fetch from slow memory callback count */
-        uint32_t insn = rd<uint32_t>(pc);
+        interp_fb.fetch_add(1, std::memory_order_relaxed);
+        uint32_t insn = rd_code(pc);
+        if (faulted) { jit->SetPC(pc); return; }
         if (lse(pc, insn)) { if (!faulted) jit->SetPC(pc + 4); else jit->SetPC(pc); return; }
         /* ARMv8.3 pointer authentication on registers (PACIA..AUTDZB, XPACI/XPACD): arm64 (not arm64e) code never
            signs, so adding, checking or stripping a signature leaves the value as it is (clang emits XPACI for
            __builtin_return_address on Apple targets) */
         if ((insn & 0xffff0000) == 0xdac10000 && ((insn >> 10) & 0x3f) <= 0x11) { jit->SetPC(pc + 4); return; }
-        fprintf(stderr, "scion: unsupported arm64 instruction %08x at pc=%llx\n", rd<uint32_t>(pc), (unsigned long long)pc);
+        fprintf(stderr, "scion: unsupported arm64 instruction %08x at pc=%llx\n", insn, (unsigned long long)pc);
         hc_exit(126, 0, 0, 0, 0, 0);
     }
     /* ARMv8.1 LSE atomics (Apple Silicon code uses them everywhere; dynarmic only knows v8.0 LL/SC).
@@ -241,30 +279,50 @@ struct ArmEnv final : Dynarmic::A64::UserCallbacks {
     }
     bool lse(uint64_t pc, uint32_t i) {
         int size = i >> 30;
-        if ((i & 0x3F200C00) == 0x38200000) { /* LDADD/LDCLR/LDEOR/LDSET/LD{S,U}{MAX,MIN}/SWP/LDAPR */
+        if ((i & 0x3FFFFC00) == 0x38BFC000) { /* ARMv8.3 LRCPC: LDAPR{B,H,} (Load-Acquire RCpc) */
+            int rn = (i >> 5) & 31, rt = i & 31;
+            uint64_t a = rn == 31 ? jit->GetSP() : jit->GetRegister(rn);
+            uint64_t v = size == 3 ? rd_ordered<uint64_t>(a, __ATOMIC_ACQUIRE)
+                       : size == 2 ? rd_ordered<uint32_t>(a, __ATOMIC_ACQUIRE)
+                       : size == 1 ? rd_ordered<uint16_t>(a, __ATOMIC_ACQUIRE)
+                                   : rd_ordered<uint8_t>(a, __ATOMIC_ACQUIRE);
+            if (!faulted) setreg(rt, v);
+            return true;
+        }
+        if ((i & 0x3F200C00) == 0x38200000) { /* ARMv8.1 LSE: LDADD/LDCLR/LDEOR/LDSET/LD{S,U}{MAX,MIN}/SWP */
             int opc = (i >> 12) & 7; bool o3 = (i >> 15) & 1;
-            if (o3 && opc == 4) { /* LDAPR: plain acquire load */
-                int rn = (i >> 5) & 31; uint64_t a = rn == 31 ? jit->GetSP() : jit->GetRegister(rn);
-                setreg(i & 31, size == 3 ? rd<uint64_t>(a) : size == 2 ? rd<uint32_t>(a) : size == 1 ? rd<uint16_t>(a) : rd<uint8_t>(a));
-                return true;
-            }
             if (o3 && opc) return false;
             switch (size) { case 0: return lse_op<uint8_t>(i, opc, o3); case 1: return lse_op<uint16_t>(i, opc, o3);
                             case 2: return lse_op<uint32_t>(i, opc, o3); default: return lse_op<uint64_t>(i, opc, o3); }
         }
         if ((i & 0x3F200C00) == 0x19000000) { /* ARMv8.4 LRCPC2: STLUR / LDAPUR / LDAPURS (unscaled imm9) */
             int opc = (i >> 22) & 3, rn = (i >> 5) & 31, rt = i & 31;
+            if ((size == 2 && opc == 3) || (size == 3 && opc >= 2)) return false;
             int64_t imm = (int64_t)((i >> 12) & 0x1FF) << 55 >> 55;
             uint64_t a = (rn == 31 ? jit->GetSP() : jit->GetRegister(rn)) + imm;
             if (opc == 0) {
+                /* STLUR{B,H,} has Store-Release (RCsc) semantics: use __ATOMIC_SEQ_CST on x86-64 TSO
+                 * so STLUR followed by LDAR cannot reorder across JIT/callback boundaries. */
                 uint64_t v = reg(rt);
-                switch (size) { case 0: wr<uint8_t>(a, (uint8_t)v); break; case 1: wr<uint16_t>(a, (uint16_t)v); break;
-                                case 2: wr<uint32_t>(a, (uint32_t)v); break; default: wr<uint64_t>(a, v); }
+                switch (size) { case 0: wr_ordered<uint8_t>(a, (uint8_t)v, __ATOMIC_SEQ_CST); break;
+                                case 1: wr_ordered<uint16_t>(a, (uint16_t)v, __ATOMIC_SEQ_CST); break;
+                                case 2: wr_ordered<uint32_t>(a, (uint32_t)v, __ATOMIC_SEQ_CST); break;
+                                default: wr_ordered<uint64_t>(a, v, __ATOMIC_SEQ_CST); break; }
                 return true;
             }
-            uint64_t v = size == 0 ? rd<uint8_t>(a) : size == 1 ? rd<uint16_t>(a) : size == 2 ? rd<uint32_t>(a) : rd<uint64_t>(a);
-            if (opc >= 2 && size < 3) { int sh = 64 - (8 << size); v = (uint64_t)((int64_t)(v << sh) >> sh); if (opc == 3) v &= 0xFFFFFFFF; }
-            setreg(rt, v);
+            /* LDAPUR{B,H,} / LDAPURS{B,H,W}: Load-Acquire RCpc */
+            uint64_t v = size == 0 ? rd_ordered<uint8_t>(a, __ATOMIC_ACQUIRE)
+                       : size == 1 ? rd_ordered<uint16_t>(a, __ATOMIC_ACQUIRE)
+                       : size == 2 ? rd_ordered<uint32_t>(a, __ATOMIC_ACQUIRE)
+                                   : rd_ordered<uint64_t>(a, __ATOMIC_ACQUIRE);
+            if (!faulted) {
+                if (opc >= 2 && size < 3) {
+                    int sh = 64 - (8 << size);
+                    v = (uint64_t)((int64_t)(v << sh) >> sh);
+                    if (opc == 3) v &= 0xFFFFFFFFu;
+                }
+                setreg(rt, v);
+            }
             return true;
         }
         if ((i & 0x3FA07C00) == 0x08A07C00) { /* CAS{A,L,AL}{B,H,} */
@@ -273,8 +331,10 @@ struct ArmEnv final : Dynarmic::A64::UserCallbacks {
         }
         if ((i & 0xBFA07C00) == 0x08207C00) { /* CASP: pair compare-and-swap */
             int rs = (i >> 16) & 31, rn = (i >> 5) & 31, rt = i & 31; bool x = (i >> 30) & 1;
+            if ((rs & 1) || (rt & 1)) return false;
             uint64_t a = arm64_translate(rn == 31 ? jit->GetSP() : jit->GetRegister(rn));
-            if (!valid(a, x ? 16 : 8, true)) { fault(a, true); return true; }
+            size_t align_mask = x ? 15 : 7;
+            if ((a & align_mask) != 0 || !valid(a, x ? 16 : 8, true)) { fault(a, true); return true; }
             if (!x) {
                 uint64_t exp = (reg(rs) & 0xFFFFFFFF) | reg(rs + 1) << 32, nv = (reg(rt) & 0xFFFFFFFF) | reg(rt + 1) << 32;
                 __atomic_compare_exchange_n((uint64_t *)a, &exp, nv, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
@@ -330,7 +390,7 @@ struct ArmEnv final : Dynarmic::A64::UserCallbacks {
     uint64_t GetTicksRemaining() override { return 1ull << 40; }
     uint64_t GetCNTPCT() override { return (uint64_t)hc_clock(1, 0, 0, 0, 0, 0) / 41; /* ~24 MHz like Apple */ }
     void CallSVC(uint32_t n) override {
-        svcs++;
+        svcs.fetch_add(1, std::memory_order_relaxed);
         if (n == HC_COUNT + 1) { sigreturn(); return; }
         if (n >= HC_COUNT) { jit->HaltExecution(); return; } /* return-from-entry trap */
         A a[6]; for (int i = 0; i < 6; i++) a[i] = (A)jit->GetRegister(i);
@@ -398,7 +458,7 @@ void ArmEnv::sigreturn() {
     deliver_pending();
 }
 void arm64_signal(struct gthread *t, int sig) {
-    ArmEnv *e = (ArmEnv *)t->host;
+    ArmEnv *e = (ArmEnv *)__atomic_load_n(&t->host, __ATOMIC_ACQUIRE);
     if (!e || !e->jit) return;
     e->pending.fetch_or(1ull << sig);
     e->jit->HaltExecution(Dynarmic::HaltReason::UserDefined2);
@@ -476,7 +536,7 @@ uint64_t run_arm64(uint64_t pc, const uint64_t *args, int nargs, uint64_t sp, st
     for (int i = 0; i < nargs; i++) jit.SetRegister(i, args[i]);
     jit.SetRegister(30, (uint64_t)(g_arm_thunks + 2 * HC_COUNT)); /* LR -> trap */
     jit.SetPC(pc);
-    uint64_t prev = t->host; t->host = (uint64_t)&env;
+    uint64_t prev = __atomic_load_n(&t->host, __ATOMIC_RELAXED); __atomic_store_n(&t->host, (uint64_t)&env, __ATOMIC_RELEASE);
     for (;;) {
         Dynarmic::HaltReason hr = jit.Run();
         if (Dynarmic::Has(hr, Dynarmic::HaltReason::MemoryAbort)) {
@@ -502,7 +562,7 @@ uint64_t run_arm64(uint64_t pc, const uint64_t *args, int nargs, uint64_t sp, st
         if (Dynarmic::Has(hr, Dynarmic::HaltReason::CacheInvalidation) && !Dynarmic::Has(hr, Dynarmic::HaltReason::UserDefined1)) continue;
         break; /* UserDefined1: return-from-entry trap */
     }
-    t->host = prev;
+    __atomic_store_n(&t->host, prev, __ATOMIC_RELEASE);
     uint64_t r = jit.GetRegister(0);
     t_idle_envs.push_back(ep);
     return r;
@@ -520,16 +580,17 @@ int arm64_thread_ctl(struct gthread *t, int op, int flavor, void *state);
 /* SCION_THREAD_DUMP / SCION_SAMPLE: registers of a guest thread (stopped for the copy), whether it is blocked in a
  * host call, and its counters */
 bool arm64_thread_peek(struct gthread *t, struct darm_state *st, bool *hostcall, uint64_t *callbacks, uint64_t *code_reads) {
-    ArmEnv *e = (ArmEnv *)t->host;
+    ArmEnv *e = (ArmEnv *)__atomic_load_n(&t->host, __ATOMIC_ACQUIRE);
     if (!e || !e->jit) return false;
     arm64_thread_ctl(t, D_THREAD_SUSPEND, 0, nullptr);
     if (!e->parked) e->take_snapshot();
-    *st = e->snap; *hostcall = e->in_hostcall && !e->parked; *callbacks = e->callbacks; *code_reads = e->code_reads;
+    *st = e->snap; *hostcall = e->in_hostcall && !e->parked;
+    *callbacks = e->callbacks.load(std::memory_order_relaxed); *code_reads = e->code_reads.load(std::memory_order_relaxed);
     arm64_thread_ctl(t, D_THREAD_RESUME, 0, nullptr);
     return true;
 }
 int arm64_thread_ctl(struct gthread *t, int op, int flavor, void *state) {
-    ArmEnv *e = (ArmEnv *)t->host;
+    ArmEnv *e = (ArmEnv *)__atomic_load_n(&t->host, __ATOMIC_ACQUIRE);
     if (!e || !e->jit) return -1;
     switch (op) {
     case D_THREAD_SUSPEND:
@@ -594,17 +655,22 @@ void arm64_mem_stats(void *out_ptr) {
         o->jit_detail_count = n;
         for (size_t i = 0; i < g_all_envs.size(); i++) {
             ArmEnv *e = g_all_envs[i];
-            mem_cb += e->callbacks;
-            ifb += e->interp_fb;
-            exw += e->ex_writes;
-            svc += e->svcs;
-            cr += e->code_reads;
+            uint64_t e_cb = e->callbacks.load(std::memory_order_relaxed);
+            uint64_t e_ifb = e->interp_fb.load(std::memory_order_relaxed);
+            uint64_t e_exw = e->ex_writes.load(std::memory_order_relaxed);
+            uint64_t e_svc = e->svcs.load(std::memory_order_relaxed);
+            uint64_t e_cr = e->code_reads.load(std::memory_order_relaxed);
+            mem_cb += e_cb;
+            ifb += e_ifb;
+            exw += e_exw;
+            svc += e_svc;
+            cr += e_cr;
             if (i < n) {
-                o->jit_detail[i].mem_cb = e->callbacks;
-                o->jit_detail[i].interp_fb = e->interp_fb;
-                o->jit_detail[i].ex_writes = e->ex_writes;
-                o->jit_detail[i].svcs = e->svcs;
-                o->jit_detail[i].code_reads = e->code_reads;
+                o->jit_detail[i].mem_cb = e_cb;
+                o->jit_detail[i].interp_fb = e_ifb;
+                o->jit_detail[i].ex_writes = e_exw;
+                o->jit_detail[i].svcs = e_svc;
+                o->jit_detail[i].code_reads = e_cr;
             }
         }
     }
