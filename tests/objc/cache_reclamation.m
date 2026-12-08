@@ -273,12 +273,12 @@ static _Atomic uint64_t g_stress_calls = 0;
 static _Atomic uint64_t g_stress_flushes = 0;
 
 static void *stress_reader(void *arg) {
-    int tid = (int)(intptr_t)arg;
+    (void)arg;
     @autoreleasepool {
         _CRBase *b = [[_CRBase alloc] init];
         _CRSub *sub = [[_CRSub alloc] init];
         uint64_t local = 0;
-        while (!atomic_load_explicit(&g_stress_stop, memory_order_relaxed)) {
+        while (local < 250000 || !atomic_load_explicit(&g_stress_stop, memory_order_relaxed)) {
             int a = [b alpha];
             int bv = [b beta];
             if ((a != 10 && a != 20) || (bv != 10 && bv != 20)) {
@@ -291,7 +291,7 @@ static void *stress_reader(void *arg) {
                 if (nd != 14 && nd != 24) __atomic_fetch_add(&g_fail, 1, __ATOMIC_SEQ_CST);
             }
             local += 3;
-            if (tid == 0 && local >= 300000) break;
+            if (local >= 1500000 && atomic_load_explicit(&g_stress_stop, memory_order_relaxed)) break;
         }
         atomic_fetch_add_explicit(&g_stress_calls, local, memory_order_relaxed);
     }
@@ -366,7 +366,8 @@ static void test_concurrency_and_gcd(void) {
                                        class_getInstanceMethod([_CRBase class], @selector(beta)));
     }
     CHECK([chk alpha] == 10 && [chk beta] == 20, "alpha/beta valid after concurrent stress");
-    CHECK(atomic_load(&g_stress_calls) > 300000, "stress readers executed >300k calls");
+    CHECK(atomic_load(&g_stress_calls) >= 1000000, "stress readers executed >=1M calls (got %llu)",
+          (unsigned long long)atomic_load(&g_stress_calls));
 
     /* Thread creation/exit churn: verify reader slots are reused, not leaked */
     struct ScionObjcCacheStats sb;
