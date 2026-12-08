@@ -37,4 +37,4 @@ BOOL mw_number_is_bool(NSNumber *n); BOOL mw_number_is_real(NSNumber *n);
 void mw_foundation_load(void);
 NSString *mw_darwin_errstr(int e);
 
-extern void (*mw_defaults_change_hook)(NSString *key, BOOL did);   /* plist.m: NSUserDefaultsController follows the defaults */
+extern void (*mw_defaults_change_hook)(NSUserDefaults *defaults, NSString *key, BOOL did); /* plist.m: NSUserDefaultsController follows defaults */

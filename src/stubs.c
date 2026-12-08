@@ -415,9 +415,13 @@ int RegisterEventHotKey(uint32_t key, uint32_t mods, uint64_t id, void *target, 
     pthread_mutex_lock(&g_carbon_mu);
     for (int i = 0; i < MW_MAX_CARBON_HOTKEYS; i++) {
         if (g_carbon_hotkeys[i].active && g_carbon_hotkeys[i].key == key && g_carbon_hotkeys[i].ui_mods == ui_mods) {
+            uint32_t ex_host = g_carbon_hotkeys[i].host_id;
+            MwCarbonHotKeyID ex_hk = g_carbon_hotkeys[i].hk_id;
+            int active_now = atomic_load_explicit(&g_active_hk_count, memory_order_acquire);
             pthread_mutex_unlock(&g_carbon_mu);
             if (kb_diag_on()) {
-                fprintf(stderr, "[kb-diag] RegisterEventHotKey duplicate key=0x%x mods=0x%x -> -9878\n", key, ui_mods);
+                fprintf(stderr, "[kb-diag] RegisterEventHotKey conflict key=0x%x mods=0x%x existing_host_id=%u sig=0x%08x id=%u active=%d -> -9878\n",
+                        key, ui_mods, ex_host, ex_hk.signature, ex_hk.id, active_now);
                 fflush(stderr);
             }
             return -9878; /* eventHotKeyExistsErr */
@@ -454,12 +458,12 @@ int RegisterEventHotKey(uint32_t key, uint32_t mods, uint64_t id, void *target, 
     }
 
     g_carbon_hotkeys[free_idx].active = 1;
-    atomic_fetch_add_explicit(&g_active_hk_count, 1, memory_order_release);
+    int active_after = atomic_fetch_add_explicit(&g_active_hk_count, 1, memory_order_release) + 1;
     if (out) *out = &g_carbon_hotkeys[free_idx];
     pthread_mutex_unlock(&g_carbon_mu);
     if (kb_diag_on()) {
-        fprintf(stderr, "[kb-diag] RegisterEventHotKey ok host_id=%u sig=0x%08x id=%u key=0x%x mods=0x%x\n",
-                host_id, hkid.signature, hkid.id, key, ui_mods);
+        fprintf(stderr, "[kb-diag] RegisterEventHotKey ok host_id=%u sig=0x%08x id=%u key=0x%x mods=0x%x active=%d\n",
+                host_id, hkid.signature, hkid.id, key, ui_mods, active_after);
         fflush(stderr);
     }
     return 0;
@@ -470,20 +474,33 @@ int UnregisterEventHotKey(void *ref) {
     if (slot >= g_carbon_hotkeys && slot < g_carbon_hotkeys + MW_MAX_CARBON_HOTKEYS) {
         pthread_mutex_lock(&g_carbon_mu);
         if (slot->active != 1) {
+            int st = slot->active;
             pthread_mutex_unlock(&g_carbon_mu);
+            if (kb_diag_on()) {
+                fprintf(stderr, "[kb-diag] UnregisterEventHotKey inactive ref=%p state=%d -> -50\n", ref, st);
+                fflush(stderr);
+            }
             return -50;
         }
         uint32_t host_id = slot->host_id;
+        uint32_t key = slot->key;
+        uint32_t ui_mods = slot->ui_mods;
+        MwCarbonHotKeyID hkid = slot->hk_id;
         slot->active = 0;
         slot->host_id = 0;
-        atomic_fetch_sub_explicit(&g_active_hk_count, 1, memory_order_release);
+        int active_after = atomic_fetch_sub_explicit(&g_active_hk_count, 1, memory_order_release) - 1;
         pthread_mutex_unlock(&g_carbon_mu);
         _scion_ui(UI_HOTKEY, (uint64_t)host_id, 0, 0, 0, 0);
         if (kb_diag_on()) {
-            fprintf(stderr, "[kb-diag] UnregisterEventHotKey host_id=%u\n", host_id);
+            fprintf(stderr, "[kb-diag] UnregisterEventHotKey host_id=%u sig=0x%08x id=%u key=0x%x mods=0x%x active=%d\n",
+                    host_id, hkid.signature, hkid.id, key, ui_mods, active_after);
             fflush(stderr);
         }
         return 0;
+    }
+    if (kb_diag_on()) {
+        fprintf(stderr, "[kb-diag] UnregisterEventHotKey invalid ref=%p -> -50\n", ref);
+        fflush(stderr);
     }
     return -50;
 }

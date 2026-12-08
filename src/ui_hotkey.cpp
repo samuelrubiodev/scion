@@ -15,6 +15,7 @@
  *   supporting Shift, CapsLock, AltGr (ISO Level 3), Unicode keysyms, and dead-key composition. */
 #include "scion.h"
 #include "uibridge.h"
+#include <atomic>
 #include <deque>
 #include <map>
 #include <mutex>
@@ -23,9 +24,9 @@
 #include <X11/Xlib.h>
 #include <X11/XKBlib.h>
 #include <X11/keysym.h>
+#include <errno.h>
 #include <poll.h>
 #include <thread>
-#include <atomic>
 #endif
 
 namespace {
@@ -39,9 +40,22 @@ struct ActiveHotKey {
 #endif
 };
 
-static std::mutex g_hk_mu;
-static std::map<uint32_t, ActiveHotKey> g_active;
-static std::deque<uint32_t> g_fired;
+/* Immortal heap-allocated state: never destroyed by C++ static destructors so a
+ * background thread (even in a pathological WAIT_TIMEOUT shutdown) can never touch
+ * a destroyed std::mutex, std::map, or std::deque. */
+struct HkState {
+    std::mutex mu;
+    std::mutex init_mu;
+    std::map<uint32_t, ActiveHotKey> active;
+    std::deque<uint32_t> fired;
+    std::atomic<bool> shutting_down{false};
+    std::once_flag atexit_once;
+};
+
+static HkState &hk_state() {
+    static HkState *s = new HkState();
+    return *s;
+}
 
 static bool kb_diag_on() {
     static int on = -1;
@@ -138,10 +152,15 @@ struct WinHkReq {
     DWORD err;
 };
 
-static std::mutex g_hk_init_mu;
-static HWND g_hk_hwnd = nullptr;
+static std::atomic<HWND> g_hk_hwnd{nullptr};
 static HANDLE g_hk_thread = nullptr;
+static DWORD g_hk_tid = 0;
 static HANDLE g_hk_ready = nullptr;
+
+static std::mutex &win_kbd_mu() {
+    static std::mutex *m = new std::mutex();
+    return *m;
+}
 
 static UINT mac_to_vk_fallback(uint32_t k) {
     switch (k) {
@@ -193,26 +212,32 @@ static LRESULT CALLBACK hk_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return UnregisterHotKey(hwnd, static_cast<int>(wp)) ? 1 : 0;
         }
         case WM_HOTKEY: {
+            HkState &st = hk_state();
+            if (st.shutting_down.load(std::memory_order_acquire)) return 0;
             uint32_t id = static_cast<uint32_t>(wp);
             {
-                std::lock_guard<std::mutex> lk(g_hk_mu);
-                g_fired.push_back(id);
+                std::lock_guard<std::mutex> lk(st.mu);
+                st.fired.push_back(id);
             }
             if (kb_diag_on()) {
                 fprintf(stderr, "[kb-diag] host WM_HOTKEY fired id=%u\n", id);
                 fflush(stderr);
             }
-            hc_ui_base(UI_WAKE, 0, 0, 0, 0, 0);
+            if (!st.shutting_down.load(std::memory_order_acquire)) {
+                hc_ui_base(UI_WAKE, 0, 0, 0, 0, 0);
+            }
             return 0;
         }
         case WM_HK_QUIT: {
+            HkState &st = hk_state();
             std::vector<uint32_t> ids;
             {
-                std::lock_guard<std::mutex> lk(g_hk_mu);
-                for (const auto &kv : g_active) ids.push_back(kv.first);
-                g_active.clear();
+                std::lock_guard<std::mutex> lk(st.mu);
+                for (const auto &kv : st.active) ids.push_back(kv.first);
+                st.active.clear();
             }
             for (uint32_t id : ids) UnregisterHotKey(hwnd, static_cast<int>(id));
+            g_hk_hwnd.store(nullptr, std::memory_order_release);
             DestroyWindow(hwnd);
             PostQuitMessage(0);
             return 0;
@@ -230,34 +255,90 @@ static DWORD WINAPI hk_thread_proc(LPVOID) {
     wc.lpszClassName = L"ScionHotKeyMsgWindow";
     RegisterClassW(&wc);
 
-    g_hk_hwnd = CreateWindowExW(0, wc.lpszClassName, L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, inst, nullptr);
-    SetEvent(g_hk_ready);
-    if (!g_hk_hwnd) return 1;
+    HWND hw = CreateWindowExW(0, wc.lpszClassName, L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, inst, nullptr);
+    g_hk_hwnd.store(hw, std::memory_order_release);
+    if (g_hk_ready) SetEvent(g_hk_ready);
+    if (!hw) return 1;
 
     MSG msg;
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
-    g_hk_hwnd = nullptr;
+    g_hk_hwnd.store(nullptr, std::memory_order_release);
     return 0;
 }
 
 static void hk_cleanup() {
-    if (g_hk_hwnd) PostMessageW(g_hk_hwnd, WM_HK_QUIT, 0, 0);
+    HkState &st = hk_state();
+    HWND hw = nullptr;
+    HANDLE th = nullptr;
+    DWORD tid = 0;
+    HANDLE ready = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(st.init_mu);
+        st.shutting_down.store(true, std::memory_order_release);
+        hw = g_hk_hwnd.exchange(nullptr, std::memory_order_acq_rel);
+        th = g_hk_thread;
+        tid = g_hk_tid;
+        g_hk_thread = nullptr;
+        g_hk_tid = 0;
+        ready = g_hk_ready;
+    }
+    if (hw) {
+        if (!PostMessageW(hw, WM_HK_QUIT, 0, 0) && tid != 0) {
+            PostThreadMessageW(tid, WM_QUIT, 0, 0);
+        }
+    } else if (tid != 0) {
+        PostThreadMessageW(tid, WM_QUIT, 0, 0);
+    }
+    bool joined = true;
+    if (th) {
+        DWORD wr = WaitForSingleObject(th, 2000);
+        if (wr != WAIT_OBJECT_0) {
+            joined = false;
+            if (kb_diag_on()) {
+                fprintf(stderr, "[kb-diag] host hotkey thread join incomplete (wr=%lu, err=%lu); immortal state kept alive\n",
+                        static_cast<unsigned long>(wr), static_cast<unsigned long>(GetLastError()));
+                fflush(stderr);
+            }
+        }
+        CloseHandle(th);
+    }
+    /* Only close g_hk_ready when the thread has definitely exited; otherwise keep it
+     * open so a delayed hk_thread_proc cannot signal a closed handle. */
+    if (joined && ready) {
+        std::lock_guard<std::mutex> lk(st.init_mu);
+        if (g_hk_ready == ready) {
+            CloseHandle(ready);
+            g_hk_ready = nullptr;
+        }
+    }
 }
 
 static bool hk_ensure_thread() {
-    std::lock_guard<std::mutex> lk(g_hk_init_mu);
-    if (g_hk_hwnd) return true;
+    HkState &st = hk_state();
+    std::lock_guard<std::mutex> lk(st.init_mu);
+    if (st.shutting_down.load(std::memory_order_acquire)) return false;
+    if (g_hk_hwnd.load(std::memory_order_acquire)) return true;
     if (!g_hk_ready) g_hk_ready = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     if (!g_hk_ready) return false;
     ResetEvent(g_hk_ready);
-    g_hk_thread = CreateThread(nullptr, 0, hk_thread_proc, nullptr, 0, nullptr);
+    DWORD tid = 0;
+    g_hk_thread = CreateThread(nullptr, 0, hk_thread_proc, nullptr, 0, &tid);
     if (!g_hk_thread) return false;
+    g_hk_tid = tid;
     WaitForSingleObject(g_hk_ready, 5000);
-    if (g_hk_hwnd) atexit(hk_cleanup);
-    return g_hk_hwnd != nullptr;
+    if (g_hk_hwnd.load(std::memory_order_acquire)) {
+        std::call_once(st.atexit_once, []() { atexit(hk_cleanup); });
+        return true;
+    }
+    /* Thread failed to create message window: wait briefly and release handle. */
+    WaitForSingleObject(g_hk_thread, 2000);
+    CloseHandle(g_hk_thread);
+    g_hk_thread = nullptr;
+    g_hk_tid = 0;
+    return false;
 }
 
 static HKL win_active_hkl() {
@@ -275,28 +356,41 @@ static HKL win_active_hkl() {
 }
 
 static A handle_hotkey_op(A a, A b, A c, A d) {
+    HkState &st = hk_state();
     uint32_t id = static_cast<uint32_t>(a);
     int op = static_cast<int>(b);
     uint32_t mac_key = static_cast<uint32_t>(c);
     uint32_t ui_mods = static_cast<uint32_t>(d);
 
     if (op == 2) {
-        std::lock_guard<std::mutex> lk(g_hk_mu);
-        if (g_fired.empty()) return 0;
-        uint32_t fired = g_fired.front();
-        g_fired.pop_front();
+        std::lock_guard<std::mutex> lk(st.mu);
+        if (st.fired.empty()) return 0;
+        uint32_t fired = st.fired.front();
+        st.fired.pop_front();
         return static_cast<A>(fired);
     }
 
     if (op == 0) {
         bool had = false;
+        size_t active_before = 0, active_after = 0;
         {
-            std::lock_guard<std::mutex> lk(g_hk_mu);
-            had = (g_active.erase(id) > 0);
+            std::lock_guard<std::mutex> lk(st.mu);
+            active_before = st.active.size();
+            had = (st.active.erase(id) > 0);
+            active_after = st.active.size();
+            for (auto it = st.fired.begin(); it != st.fired.end(); ) {
+                if (*it == id) it = st.fired.erase(it);
+                else ++it;
+            }
         }
-        if (had && g_hk_hwnd) SendMessageW(g_hk_hwnd, WM_HK_UNREG, static_cast<WPARAM>(id), 0);
+        LRESULT unreg_ok = 0;
+        HWND hw = g_hk_hwnd.load(std::memory_order_acquire);
+        if (had && hw && !st.shutting_down.load(std::memory_order_acquire)) {
+            unreg_ok = SendMessageW(hw, WM_HK_UNREG, static_cast<WPARAM>(id), 0);
+        }
         if (kb_diag_on()) {
-            fprintf(stderr, "[kb-diag] host hotkey unregister id=%u had=%d\n", id, had ? 1 : 0);
+            fprintf(stderr, "[kb-diag] host hotkey unregister id=%u had=%d win32_ok=%lld active=%zu->%zu\n",
+                    id, had ? 1 : 0, static_cast<long long>(unreg_ok), active_before, active_after);
             fflush(stderr);
         }
         return had ? 1 : 0;
@@ -304,18 +398,27 @@ static A handle_hotkey_op(A a, A b, A c, A d) {
 
     if (op == 1) {
         if (id == 0) return -1;
-        HKL hkl = win_active_hkl();
-        UINT vk = mac_to_vk_for_hkl(mac_key, hkl);
+        if (st.shutting_down.load(std::memory_order_acquire)) return 0;
+        UINT vk = 0;
+        {
+            /* Serialize Win32/Wine keyboard queries with handle_keyboard_op(); release
+             * before acquiring st.mu or st.init_mu so no two locks are ever nested. */
+            std::lock_guard<std::mutex> klk(win_kbd_mu());
+            HKL hkl = win_active_hkl();
+            vk = mac_to_vk_for_hkl(mac_key, hkl);
+        }
         if (vk == 0) return -1;
         {
-            std::lock_guard<std::mutex> lk(g_hk_mu);
-            for (const auto &kv : g_active) {
+            std::lock_guard<std::mutex> lk(st.mu);
+            for (const auto &kv : st.active) {
                 if (kv.second.mac_key == mac_key && kv.second.ui_mods == ui_mods) return 0;
             }
         }
         if (!hk_ensure_thread()) return 0;
+        HWND hw = g_hk_hwnd.load(std::memory_order_acquire);
+        if (!hw || st.shutting_down.load(std::memory_order_acquire)) return 0;
         WinHkReq req = { id, ui_mods_to_win(ui_mods), vk, 0 };
-        LRESULT ok = SendMessageW(g_hk_hwnd, WM_HK_REG, 0, reinterpret_cast<LPARAM>(&req));
+        LRESULT ok = SendMessageW(hw, WM_HK_REG, 0, reinterpret_cast<LPARAM>(&req));
         if (!ok) {
             if (kb_diag_on()) {
                 fprintf(stderr, "[kb-diag] host RegisterHotKey failed id=%u mac_key=0x%x vk=0x%x mods=0x%x err=%lu\n",
@@ -324,13 +427,15 @@ static A handle_hotkey_op(A a, A b, A c, A d) {
             }
             return 0;
         }
+        size_t active_after = 0;
         {
-            std::lock_guard<std::mutex> lk(g_hk_mu);
-            g_active[id] = { mac_key, ui_mods };
+            std::lock_guard<std::mutex> lk(st.mu);
+            st.active[id] = { mac_key, ui_mods };
+            active_after = st.active.size();
         }
         if (kb_diag_on()) {
-            fprintf(stderr, "[kb-diag] host RegisterHotKey ok id=%u mac_key=0x%x vk=0x%x mods=0x%x\n",
-                    id, mac_key, vk, req.mods);
+            fprintf(stderr, "[kb-diag] host RegisterHotKey ok id=%u mac_key=0x%x vk=0x%x mods=0x%x active=%zu\n",
+                    id, mac_key, vk, req.mods, active_after);
             fflush(stderr);
         }
         return 1;
@@ -353,6 +458,8 @@ static void win_fill_keystate(BYTE ks[256], uint32_t carbon_mods) {
 }
 
 static A handle_keyboard_op(A op, A ptr) {
+    /* Serialize Win32/Wine keyboard layout & ToUnicodeEx queries across guest threads. */
+    std::lock_guard<std::mutex> klk(win_kbd_mu());
     if (op == 0 || op == 2) {
         MwKeyLayoutInfo *out = reinterpret_cast<MwKeyLayoutInfo *>(ptr);
         if (!out) return -1;
@@ -478,9 +585,7 @@ static A handle_keyboard_op(A op, A ptr) {
         }
 
         /* Stateful dead-key composition (!no_dead && req->dead_state != 0):
-         * Serialize the 2-step replay + compose sequence and always leave kernel dead-key state clear. */
-        static std::mutex g_dead_mu;
-        std::lock_guard<std::mutex> dlk(g_dead_mu);
+         * Already serialized by win_kbd_mu() above; always leave kernel dead-key state clear. */
         uint32_t d_vk = req->dead_state & 0xFFFFu;
         uint32_t d_sc = (req->dead_state >> 16) & 0xFFu;
         uint32_t d_mods = (req->dead_state >> 24) & 0xFFu;
@@ -511,7 +616,10 @@ static A handle_keyboard_op(A op, A ptr) {
 
 #else /* Linux host (X11 / XKB) */
 
-static std::mutex g_x11_kbd_mu;
+static std::mutex &x11_kbd_mu() {
+    static std::mutex *m = new std::mutex();
+    return *m;
+}
 static Display *g_x11_kbd_dpy = nullptr;
 
 extern "C" unsigned long scion_x11_begin_error_capture(Display *dpy);
@@ -638,7 +746,7 @@ static uint32_t compose_dead(uint32_t dead_ks, uint32_t ch) {
 }
 
 static A handle_keyboard_op(A op, A ptr) {
-    std::lock_guard<std::mutex> lk(g_x11_kbd_mu);
+    std::lock_guard<std::mutex> lk(x11_kbd_mu());
     Display *dpy = x11_kbd_display();
     if (!dpy) return 0; /* headless / no X11 display */
     x11_kbd_refresh_if_changed(dpy);
@@ -782,10 +890,10 @@ static A handle_keyboard_op(A op, A ptr) {
 }
 
 /* ---- Linux X11 real global hotkeys (XGrabKey / XUngrabKey; honest error on Wayland / headless) ---- */
-static std::mutex g_x11_hk_init_mu;
 static Display *g_x11_hk_dpy = nullptr;
 static int g_x11_wake_pipe[2] = {-1, -1};
 static std::atomic<bool> g_x11_hk_running{false};
+static std::thread *g_x11_hk_thread = nullptr;
 
 
 static uint32_t ui_mods_to_x11(uint32_t m) {
@@ -802,87 +910,139 @@ static bool is_wayland_session() {
     return wd && wd[0] != '\0';
 }
 
-static void x11_hk_thread_fn() {
-    while (g_x11_hk_running.load()) {
+static void x11_hk_thread_fn(int x11_fd, int wake_fd) {
+    HkState &st = hk_state();
+    while (g_x11_hk_running.load(std::memory_order_acquire)) {
         struct pollfd fds[2];
-        fds[0].fd = ConnectionNumber(g_x11_hk_dpy);
+        fds[0].fd = x11_fd;
         fds[0].events = POLLIN;
-        fds[1].fd = g_x11_wake_pipe[0];
+        fds[1].fd = wake_fd;
         fds[1].events = POLLIN;
-        if (poll(fds, 2, -1) <= 0) continue;
+        int pr = poll(fds, 2, -1);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (pr == 0) continue;
         if (fds[1].revents & POLLIN) {
             char buf[32];
-            (void)read(g_x11_wake_pipe[0], buf, sizeof(buf));
+            (void)read(wake_fd, buf, sizeof(buf));
         }
-        if (!g_x11_hk_running.load()) break;
-        std::lock_guard<std::mutex> lk(g_hk_mu);
-        while (g_x11_hk_dpy && XPending(g_x11_hk_dpy) > 0) {
-            XEvent ev;
-            XNextEvent(g_x11_hk_dpy, &ev);
-            if (ev.type == KeyPress) {
-                uint32_t kc = ev.xkey.keycode;
-                uint32_t st = ev.xkey.state & (ControlMask | Mod1Mask | ShiftMask | Mod4Mask);
-                for (const auto &kv : g_active) {
-                    if (kv.second.x_keycode == kc && kv.second.x_mods == st) {
-                        g_fired.push_back(kv.first);
-                        if (kb_diag_on()) {
-                            fprintf(stderr, "[kb-diag] host X11 KeyPress hotkey fired id=%u\n", kv.first);
-                            fflush(stderr);
+        if (fds[0].revents & (POLLERR | POLLHUP | POLLNVAL)) break;
+        if (!g_x11_hk_running.load(std::memory_order_acquire)) break;
+        bool woke = false;
+        {
+            std::lock_guard<std::mutex> lk(st.mu);
+            while (g_x11_hk_dpy && XPending(g_x11_hk_dpy) > 0) {
+                XEvent ev;
+                XNextEvent(g_x11_hk_dpy, &ev);
+                if (ev.type == KeyPress) {
+                    uint32_t kc = ev.xkey.keycode;
+                    uint32_t mod_st = ev.xkey.state & (ControlMask | Mod1Mask | ShiftMask | Mod4Mask);
+                    for (const auto &kv : st.active) {
+                        if (kv.second.x_keycode == kc && kv.second.x_mods == mod_st) {
+                            st.fired.push_back(kv.first);
+                            if (kb_diag_on()) {
+                                fprintf(stderr, "[kb-diag] host X11 KeyPress hotkey fired id=%u\n", kv.first);
+                                fflush(stderr);
+                            }
+                            woke = true;
+                            break;
                         }
-                        hc_ui_base(UI_WAKE, 0, 0, 0, 0, 0);
-                        break;
                     }
                 }
             }
+        }
+        if (woke && !st.shutting_down.load(std::memory_order_acquire)) {
+            hc_ui_base(UI_WAKE, 0, 0, 0, 0, 0);
         }
     }
 }
 
 static void x11_hk_cleanup() {
-    g_x11_hk_running.store(false);
-    if (g_x11_wake_pipe[1] >= 0) { char c = 1; (void)write(g_x11_wake_pipe[1], &c, 1); }
+    HkState &st = hk_state();
+    std::thread *th = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(st.init_mu);
+        st.shutting_down.store(true, std::memory_order_release);
+        g_x11_hk_running.store(false, std::memory_order_release);
+        if (g_x11_wake_pipe[1] >= 0) { char c = 1; (void)write(g_x11_wake_pipe[1], &c, 1); }
+        th = g_x11_hk_thread;
+        g_x11_hk_thread = nullptr;
+    }
+    if (th) {
+        if (th->joinable()) th->join();
+        delete th;
+    }
+    std::lock_guard<std::mutex> lk(st.mu);
+    if (g_x11_hk_dpy) {
+        Window root = DefaultRootWindow(g_x11_hk_dpy);
+        static const unsigned lock_masks[4] = {0, LockMask, Mod2Mask, LockMask | Mod2Mask};
+        for (const auto &kv : st.active) {
+            for (unsigned lm : lock_masks) {
+                XUngrabKey(g_x11_hk_dpy, static_cast<int>(kv.second.x_keycode), kv.second.x_mods | lm, root);
+            }
+        }
+        st.active.clear();
+        XCloseDisplay(g_x11_hk_dpy);
+        g_x11_hk_dpy = nullptr;
+    }
+    if (g_x11_wake_pipe[0] >= 0) { close(g_x11_wake_pipe[0]); g_x11_wake_pipe[0] = -1; }
+    if (g_x11_wake_pipe[1] >= 0) { close(g_x11_wake_pipe[1]); g_x11_wake_pipe[1] = -1; }
 }
 
 static bool x11_hk_ensure_thread() {
-    std::lock_guard<std::mutex> lk(g_x11_hk_init_mu);
+    HkState &st = hk_state();
+    std::lock_guard<std::mutex> lk(st.init_mu);
+    if (st.shutting_down.load(std::memory_order_acquire)) return false;
     if (g_x11_hk_dpy) return true;
     const char *disp = getenv("DISPLAY");
     if (!disp || !disp[0]) return false;
     g_x11_hk_dpy = XOpenDisplay(disp);
     if (!g_x11_hk_dpy) return false;
     if (pipe(g_x11_wake_pipe) != 0) { XCloseDisplay(g_x11_hk_dpy); g_x11_hk_dpy = nullptr; return false; }
-    g_x11_hk_running.store(true);
-    std::thread(x11_hk_thread_fn).detach();
-    atexit(x11_hk_cleanup);
+    g_x11_hk_running.store(true, std::memory_order_release);
+    int x11_fd = ConnectionNumber(g_x11_hk_dpy);
+    int wake_fd = g_x11_wake_pipe[0];
+    g_x11_hk_thread = new std::thread(x11_hk_thread_fn, x11_fd, wake_fd);
+    std::call_once(st.atexit_once, []() { atexit(x11_hk_cleanup); });
     return true;
 }
 
 static A handle_hotkey_op(A a, A b, A c, A d) {
+    HkState &st = hk_state();
     uint32_t id = static_cast<uint32_t>(a);
     int op = static_cast<int>(b);
     uint32_t mac_key = static_cast<uint32_t>(c);
     uint32_t ui_mods = static_cast<uint32_t>(d);
 
     if (op == 2) {
-        std::lock_guard<std::mutex> lk(g_hk_mu);
-        if (g_fired.empty()) return 0;
-        uint32_t fired = g_fired.front();
-        g_fired.pop_front();
+        std::lock_guard<std::mutex> lk(st.mu);
+        if (st.fired.empty()) return 0;
+        uint32_t fired = st.fired.front();
+        st.fired.pop_front();
         return static_cast<A>(fired);
     }
 
     if (op == 0) {
         ActiveHotKey old{};
         bool had = false;
+        size_t active_before = 0, active_after = 0;
         {
-            std::lock_guard<std::mutex> lk(g_hk_mu);
-            auto it = g_active.find(id);
-            if (it != g_active.end()) {
+            std::lock_guard<std::mutex> lk(st.mu);
+            active_before = st.active.size();
+            auto it = st.active.find(id);
+            if (it != st.active.end()) {
                 old = it->second;
-                g_active.erase(it);
+                st.active.erase(it);
                 had = true;
             }
-            if (had && g_x11_hk_dpy) {
+            active_after = st.active.size();
+            for (auto fit = st.fired.begin(); fit != st.fired.end(); ) {
+                if (*fit == id) fit = st.fired.erase(fit);
+                else ++fit;
+            }
+            if (had && g_x11_hk_dpy && !st.shutting_down.load(std::memory_order_acquire)) {
                 Window root = DefaultRootWindow(g_x11_hk_dpy);
                 static const unsigned lock_masks[4] = {0, LockMask, Mod2Mask, LockMask | Mod2Mask};
                 for (unsigned lm : lock_masks) {
@@ -891,11 +1051,17 @@ static A handle_hotkey_op(A a, A b, A c, A d) {
                 XFlush(g_x11_hk_dpy);
             }
         }
+        if (kb_diag_on()) {
+            fprintf(stderr, "[kb-diag] host XUngrabKey id=%u had=%d active=%zu->%zu\n",
+                    id, had ? 1 : 0, active_before, active_after);
+            fflush(stderr);
+        }
         return had ? 1 : 0;
     }
 
     if (op == 1) {
         if (id == 0) return -1;
+        if (st.shutting_down.load(std::memory_order_acquire)) return 0;
         /* Honest rejection on native Wayland sessions where X11 XGrabKey cannot capture global shortcuts */
         if (is_wayland_session()) {
             if (kb_diag_on()) {
@@ -911,8 +1077,9 @@ static A handle_hotkey_op(A a, A b, A c, A d) {
 
         if (!x11_hk_ensure_thread()) return -2;
 
-        std::lock_guard<std::mutex> lk(g_hk_mu);
-        for (const auto &kv : g_active) {
+        std::lock_guard<std::mutex> lk(st.mu);
+        if (!g_x11_hk_dpy || st.shutting_down.load(std::memory_order_acquire)) return 0;
+        for (const auto &kv : st.active) {
             if (kv.second.mac_key == mac_key && kv.second.ui_mods == ui_mods) return 0;
         }
 
@@ -937,7 +1104,7 @@ static A handle_hotkey_op(A a, A b, A c, A d) {
             return 0;
         }
 
-        g_active[id] = { mac_key, ui_mods, xkc, xmods };
+        st.active[id] = { mac_key, ui_mods, xkc, xmods };
         if (g_x11_wake_pipe[1] >= 0) { char ch = 1; (void)write(g_x11_wake_pipe[1], &ch, 1); }
         if (kb_diag_on()) {
             fprintf(stderr, "[kb-diag] host XGrabKey ok id=%u mac_key=0x%x xkc=%u xmods=0x%x\n",
@@ -965,9 +1132,10 @@ HCABI A hc_ui(A op, A a, A b, A c, A d, A e) {
         uint32_t id = static_cast<uint32_t>(b);
         bool ok = false;
         {
-            std::lock_guard<std::mutex> lk(g_hk_mu);
-            if (g_active.count(id) > 0) {
-                g_fired.push_back(id);
+            HkState &st = hk_state();
+            std::lock_guard<std::mutex> lk(st.mu);
+            if (st.active.count(id) > 0) {
+                st.fired.push_back(id);
                 ok = true;
             }
         }

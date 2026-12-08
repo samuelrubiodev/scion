@@ -232,6 +232,15 @@ static NSColor *named_color(NSString *name) { /* catalog colors: the NSColor cla
     return self;
 }
 - (void)dealloc { [_alternateTitle release]; [_alternateImage release]; [_backgroundColor release]; [_attributedTitle release]; [_attributedAlternateTitle release]; [_sound release]; [super dealloc]; }
+- (void)setTitle:(NSString *)t {
+    [_attributedTitle release]; _attributedTitle = nil;
+    [super setTitle:t];
+}
+- (void)setAttributedTitle:(NSAttributedString *)t {
+    NSAttributedString *cp = [t copy];
+    [_attributedTitle release]; _attributedTitle = cp;
+    [super setTitle:cp ? cp.string : @""];
+}
 - (void)setButtonType:(NSButtonType)t { }
 - (NSSize)cellSizeForBounds:(NSRect)r {
     NSSize s = [super cellSizeForBounds:r];
@@ -314,9 +323,13 @@ static NSColor *named_color(NSString *name) { /* catalog colors: the NSColor cla
 }
 - (void)drawWithFrame:(NSRect)f inView:(NSView *)v { [self drawBezelWithFrame:f inView:v]; [self drawInteriorWithFrame:f inView:v]; }
 - (void)drawInteriorWithFrame:(NSRect)f inView:(NSView *)v {
-    if (self.image) { NSSize is = self.image.size; [self drawImage:self.image withFrame:NSMakeRect(NSMidX(f) - is.width / 2, NSMidY(f) - is.height / 2, is.width, is.height) inView:v]; }
-    else if ([self.attributedTitle length]) [self drawTitle:self.attributedTitle withFrame:f inView:v];
-    else if ([self.title length]) [self drawTitle:[[[NSAttributedString alloc] initWithString:self.title] autorelease] withFrame:f inView:v];
+    if (self.image && self.imagePosition != NSNoImage) {
+        NSSize is = self.image.size;
+        [self drawImage:self.image withFrame:NSMakeRect(NSMidX(f) - is.width / 2, NSMidY(f) - is.height / 2, is.width, is.height) inView:v];
+    } else if (self.imagePosition != NSImageOnly) {
+        if ([self.attributedTitle length]) [self drawTitle:self.attributedTitle withFrame:f inView:v];
+        else if ([self.title length]) [self drawTitle:[[[NSAttributedString alloc] initWithString:self.title] autorelease] withFrame:f inView:v];
+    }
 }
 - (void)mouseEntered:(NSEvent *)e {} - (void)mouseExited:(NSEvent *)e {}
 @end

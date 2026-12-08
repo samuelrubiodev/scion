@@ -48,6 +48,10 @@ AppKit hide/show lifecycle and layout skip {arch} | PERF LIFECYCLE OK    | 0   |
 AppKit shortcuts, TIS, and global hotkeys {arch} | SHORTCUTS OK         | 0   | - | shortcuts_{arch}
 AppKit view tooltip regions and lifecycle {arch} | TOOLTIPS OK          | 0   | - | tooltips_{arch}
 TIS keyboard layout and UCKeyTranslate {arch} | TIS KEYBOARD OK      | 0   | - | tis_keyboard_{arch}
+TIS and hotkey thread lifecycle {arch}        | HOTKEY LIFECYCLE OK  | 0   | - | hotkey_lifecycle_{arch}
+NSWindow key/main focus lifecycle {arch}      | WINDOW FOCUS OK      | 0   | - | window_focus_{arch}
+Attributed titles and NSButtonCell alignment {arch} | ATTRIBUTED CONTROLS OK | 0   | - | attributed_controls_{arch}
+Hotkey lifecycle, bindings and defaults persistence {arch} | HOTKEY PERSISTENCE OK | 0   | - | hotkey_persistence_{arch}
 ObjC/Foundation memory lifecycle {arch} | MEM LIFECYCLE OK     | 0   | - | mem_lifecycle_{arch}
 Multithreaded atomics, ObjC, GCD overcommit {arch} | MT ATOMICS OK        | 0   | - | mt_atomics_{arch}
 AppKit memory, rendering, tracking and idle {arch} | PERF MEM OK          | 0   | - | perf_mem_{arch}

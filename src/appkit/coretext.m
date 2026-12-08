@@ -285,24 +285,26 @@ static CGFloat flush_factor(NSTextAlignment a) { return a == NSTextAlignmentRigh
 
 static _MWCTLine *truncated_line(_MWCTLine *l, double width, CTLineTruncationType type, _MWCTLine *token, NSAttributedString *src);
 /* lines of s[r] in a box width wide and (height > 0) that high, top first; origins: baselines from the box's bottom */
-static NSArray *lay_out(NSAttributedString *s, NSRange r, CGFloat width, CGFloat height, CGPoint **origins_out, NSUInteger *end_out) {
+static NSArray *lay_out(NSAttributedString *s, NSRange r, CGFloat width, CGFloat height, BOOL force_one_line, CGPoint **origins_out, NSUInteger *end_out) {
     NSMutableArray *lines = [NSMutableArray array];
     NSMutableData *origins = [NSMutableData data];
     NSString *str = s.string;
     CGFloat top = height > 0 ? height : 0, y = top;
     NSUInteger i = r.location, end = NSMaxRange(r);
     BOOL first = YES;
+    BOOL unbounded = (width <= 0 || width >= 1e7);
+    CGFloat boxw = unbounded ? 1e7 : width;
     while (i < end || (first && !r.length)) {
         NSParagraphStyle *p = para_at(s, i);
         BOOL starts = i == 0 || is_newline([str characterAtIndex:i - 1]);
         CGFloat indent = starts ? p.firstLineHeadIndent : p.headIndent;
-        CGFloat right = p.tailIndent > 0 ? p.tailIndent : width + p.tailIndent, avail = fmax(1, right - indent);
+        CGFloat right = p.tailIndent > 0 ? p.tailIndent : boxw + p.tailIndent, avail = fmax(1, right - indent);
         NSLineBreakMode mode = p.lineBreakMode;
-        BOOL one_line = mode == NSLineBreakByClipping || mode == NSLineBreakByTruncatingHead || mode == NSLineBreakByTruncatingTail || mode == NSLineBreakByTruncatingMiddle;
-        CFIndex n = r.length ? suggest_break(s, (CFIndex)i, one_line ? 1e18 : avail, mode == NSLineBreakByCharWrapping) : 0;
+        BOOL one_line = force_one_line || mode == NSLineBreakByClipping || mode == NSLineBreakByTruncatingHead || mode == NSLineBreakByTruncatingTail || mode == NSLineBreakByTruncatingMiddle;
+        CFIndex n = r.length ? suggest_break(s, (CFIndex)i, (one_line || unbounded) ? 1e18 : avail, mode == NSLineBreakByCharWrapping) : 0;
         if (i + (NSUInteger)n > end) n = (CFIndex)(end - i);
         _MWCTLine *line = make_line(s, NSMakeRange(i, (NSUInteger)n));
-        if (one_line && mode != NSLineBreakByClipping && line->width - line->trailing > avail) {
+        if (!unbounded && one_line && mode != NSLineBreakByClipping && line->width - line->trailing > avail) {
             CTLineTruncationType t = mode == NSLineBreakByTruncatingHead ? kCTLineTruncationStart : mode == NSLineBreakByTruncatingMiddle ? kCTLineTruncationMiddle : kCTLineTruncationEnd;
             _MWCTLine *cut = truncated_line(line, avail, t, nil, s);
             if (cut) line = cut;
@@ -316,7 +318,8 @@ static NSArray *lay_out(NSAttributedString *s, NSRange r, CGFloat width, CGFloat
         if (height > 0 && base - desc < -0.5 && !first) break;   /* the box is full */
         if (height > 0 && base - desc < -0.5 && first && h > height + 0.5) break;
         [lines addObject:line];
-        CGPoint o = CGPointMake(indent + flush_offset(line, flush_factor(p.alignment), avail), base);
+        CGFloat fx = unbounded ? 0.0 : flush_offset(line, flush_factor(p.alignment), avail);
+        CGPoint o = CGPointMake(indent + fx, base);
         [origins appendBytes:&o length:sizeof o];
         i += (NSUInteger)n;
         BOOL ends = n > 0 && is_newline([str characterAtIndex:i - 1]);
@@ -552,7 +555,7 @@ CTFrameRef CTFramesetterCreateFrame(CTFramesetterRef fs, CFRange r, CGPathRef pa
     _MWCTFrame *f = [[_MWCTFrame alloc] init];
     NSRange nr = full(r, [s length]);
     NSUInteger end = nr.location;
-    f->lines = [lay_out(s, nr, box.size.width, box.size.height > 0 ? box.size.height : 0.001, &f->origins, &end) retain];
+    f->lines = [lay_out(s, nr, box.size.width, box.size.height > 0 ? box.size.height : 0.001, NO, &f->origins, &end) retain];
     f->range = CFRangeMake((CFIndex)nr.location, (CFIndex)nr.length);
     f->visible = CFRangeMake((CFIndex)nr.location, (CFIndex)(end - nr.location));
     f->path = CGPathRetain(path); f->attrs = [(NSDictionary *)attrs copy];
@@ -563,7 +566,7 @@ CGSize CTFramesetterSuggestFrameSizeWithConstraints(CTFramesetterRef fs, CFRange
     NSRange nr = full(r, [s length]);
     CGFloat w = cons.width > 0 && cons.width < 1e7 ? cons.width : 1e7, h = cons.height > 0 && cons.height < 1e7 ? cons.height : 0;
     CGPoint *o = NULL; NSUInteger end = nr.location;
-    NSArray *lines = lay_out(s, nr, w, h, &o, &end);
+    NSArray *lines = lay_out(s, nr, w, h, NO, &o, &end);
     CGFloat maxw = 0, top = 0, bottom = 0;
     for (NSUInteger k = 0; k < lines.count; k++) {
         _MWCTLine *l = lines[k];
@@ -602,10 +605,10 @@ void CTFrameDraw(CTFrameRef f, CGContextRef c) {
 @implementation _MWTextLayout
 - (void)dealloc { [lines release]; free(base); free(x); [super dealloc]; }
 @end
-_MWTextLayout *mw_text_layout(NSAttributedString *s, CGFloat width) {
+static _MWTextLayout *mw_text_layout_ex(NSAttributedString *s, CGFloat width, BOOL force_one_line) {
     _MWTextLayout *t = [[[_MWTextLayout alloc] init] autorelease];
     CGPoint *o = NULL;
-    NSArray *lines = lay_out(s, NSMakeRange(0, [s length]), width > 0 ? width : 1e7, 0, &o, NULL);
+    NSArray *lines = lay_out(s, NSMakeRange(0, [s length]), width > 0 ? width : 0, 0, force_one_line, &o, NULL);
     t->lines = [lines retain]; t->length = [s length];
     t->base = malloc((lines.count + 1) * sizeof *t->base); t->x = malloc((lines.count + 1) * sizeof *t->x);
     CGFloat top = lines.count ? o[0].y + ((_MWCTLine *)lines[0])->ascent : 0;
@@ -618,6 +621,9 @@ _MWTextLayout *mw_text_layout(NSAttributedString *s, CGFloat width) {
     }
     free(o);
     return t;
+}
+_MWTextLayout *mw_text_layout(NSAttributedString *s, CGFloat width) {
+    return mw_text_layout_ex(s, width, NO);
 }
 static void layout_draw(_MWTextLayout *t, CGContextRef c, NSPoint at, BOOL flipped, CGFloat clip_h) {
     for (NSUInteger k = 0; k < t->lines.count; k++) {
@@ -699,7 +705,7 @@ void mw_attr_draw(NSAttributedString *s, NSRect r, BOOL wrap) {
     CGContextRef c = mw_cg();
     if (!c || ![s length]) return;
     BOOL flipped = [[NSGraphicsContext currentContext] isFlipped];
-    _MWTextLayout *t = mw_text_layout(s, wrap && r.size.width > 0 ? r.size.width : 0);
+    _MWTextLayout *t = mw_text_layout_ex(s, r.size.width > 0 ? r.size.width : 0, !wrap);
     layout_draw(t, c, NSMakePoint(r.origin.x, flipped ? r.origin.y : NSMaxY(r)), flipped, r.size.height);
 }
 

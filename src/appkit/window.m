@@ -21,7 +21,7 @@ static NSRect px2pt(int x, int y, int w, int h, CGFloat sc) {
 /* ======================================================================= NSWindow */
 @interface NSWindow () {
     uint32_t _wid; uint64_t _hwnd; MwWindowInfo _info; NSRect _frameRect, _contentRect; CGFloat _scale;
-    BOOL _isKey, _isVisible, _isMini, _isFS, _closed, _didReleaseOnClose, _needsRender, _rendering, _accessibilityElement, _ignoresMouseEvents; NSString *_frameAutosaveName; NSResponder *_first; NSView *_mouseDownView; NSMutableSet *_inside; NSRect _unzoomed;
+    BOOL _isKey, _isMain, _isVisible, _isMini, _isFS, _closed, _didReleaseOnClose, _needsRender, _rendering, _accessibilityElement, _ignoresMouseEvents; NSString *_frameAutosaveName; NSResponder *_first; NSView *_mouseDownView; NSMutableSet *_inside; NSRect _unzoomed;
 }
 @end
 
@@ -130,7 +130,7 @@ static const struct { const char *sel; NSString *const *name; } g_window_notes[]
     if (_closed) return NO;
     MwWindowInfo i;
     if (ui(UI_WINDOW_INFO, _wid, U(&i), 0, 0, 0) < 0) return NO;
-    _isKey = i.key != 0; _isVisible = i.visible != 0; _isFS = i.fullscreen != 0;
+    _isVisible = i.visible != 0; _isFS = i.fullscreen != 0;
     if (i.minimized || i.w <= 0 || i.h <= 0) { _isMini = i.minimized != 0; return NO; }
     _info = i;
     _scale = i.dpi ? i.dpi / 96.0 : mw_scale0();
@@ -145,6 +145,34 @@ static const struct { const char *sel; NSString *const *name; } g_window_notes[]
     return !NSEqualSizes(old, _contentRect.size);
 }
 - (void)_mwPost:(NSString *)name { [[NSNotificationCenter defaultCenter] postNotificationName:name object:self]; }
+/* Idempotent logical key/main window transitions (AppKit semantics, zero duplicate notifications). */
+- (void)_mwMakeKey {
+    if (_closed || !_isVisible || ![self canBecomeKeyWindow] || _isKey) return;
+    for (NSWindow *other in [[g_windows copy] autorelease]) {
+        if (other != self && other->_isKey) [other _mwResignKey];
+    }
+    _isKey = YES;
+    [self becomeKeyWindow];
+}
+- (void)_mwResignKey {
+    if (!_isKey) return;
+    _isKey = NO;
+    [_mouseDownView release]; _mouseDownView = nil;
+    [self resignKeyWindow];
+}
+- (void)_mwMakeMain {
+    if (_closed || !_isVisible || ![self canBecomeMainWindow] || _isMain) return;
+    for (NSWindow *other in [[g_windows copy] autorelease]) {
+        if (other != self && other->_isMain) [other _mwResignMain];
+    }
+    _isMain = YES;
+    [self becomeMainWindow];
+}
+- (void)_mwResignMain {
+    if (!_isMain) return;
+    _isMain = NO;
+    [self resignMainWindow];
+}
 /* geometry from the host: content view size, layout, notification */
 - (void)_mwGeometry {
     NSRect oldFrame = _frameRect;
@@ -173,20 +201,24 @@ static const struct { const char *sel; NSString *const *name; } g_window_notes[]
         break;
     }
     case UI_EV_FOCUS:
-        if (e->a && !_isKey) {
-            _isKey = YES;
+        if (e->a) {
+            if (_closed || !_isVisible) break;
             [NSApp performSelector:@selector(_mwSetActive:) withObject:self];
-            [self becomeKeyWindow]; [self becomeMainWindow];
-        } else if (!e->a && _isKey) {
-            _isKey = NO;
-            [_mouseDownView release]; _mouseDownView = nil;
-            [self resignKeyWindow]; [self resignMainWindow];
+            [self _mwMakeKey];
+            [self _mwMakeMain];
+        } else {
+            [self _mwResignKey];
             mw_tracking_update(self, nil, YES);
         }
         break;
     case UI_EV_CLOSE_REQUEST: [self performClose:nil]; break;
     case UI_EV_MINIMIZE:
-        if (e->a && !_isMini) { _isMini = YES; [self _mwPost:NSWindowDidMiniaturizeNotification]; }
+        if (e->a && !_isMini) {
+            _isMini = YES;
+            [self _mwResignKey];
+            [self _mwResignMain];
+            [self _mwPost:NSWindowDidMiniaturizeNotification];
+        }
         break;
     case UI_EV_FULLSCREEN:
         _isFS = e->a != 0;
@@ -361,12 +393,12 @@ static void set_size_limit(NSWindow *w, uint32_t wid, int what, NSSize s, CGFloa
 - (NSScreen *)deepestScreen { return [self screen]; }
 - (NSInteger)windowNumber { return _wid; }
 - (BOOL)isKeyWindow { return _isKey; }
-- (BOOL)isMainWindow { return _isKey; }
+- (BOOL)isMainWindow { return _isMain; }
 - (BOOL)isVisible { return _isVisible; }
 - (BOOL)isMiniaturized { return _isMini; }
 - (BOOL)isZoomed { return !NSIsEmptyRect(_unzoomed); }
 - (BOOL)canBecomeKeyWindow { return (_styleMask & NSWindowStyleMaskTitled) || [self isKindOfClass:[NSPanel class]]; }
-- (BOOL)canBecomeMainWindow { return [self canBecomeKeyWindow]; }
+- (BOOL)canBecomeMainWindow { return (_styleMask & NSWindowStyleMaskTitled) && ![self isKindOfClass:[NSPanel class]]; }
 - (BOOL)isOnActiveSpace { return YES; }
 - (BOOL)isSheet { return NO; }
 - (BOOL)inLiveResize { return NO; }
@@ -396,11 +428,8 @@ static void set_size_limit(NSWindow *w, uint32_t wid, int what, NSSize s, CGFloa
     if (!how) {
         mw_tooltip_window_hidden(self);
         if (was) mw_tracking_update(self, nil, YES);
-        if (_isKey) {
-            _isKey = NO;
-            [self resignKeyWindow];
-            [self resignMainWindow];
-        }
+        [self _mwResignKey];
+        [self _mwResignMain];
         [_mouseDownView release]; _mouseDownView = nil;
     }
     if (how == 2 && _isMini && _wid) {
@@ -414,7 +443,14 @@ static void set_size_limit(NSWindow *w, uint32_t wid, int what, NSSize s, CGFloa
     ui(UI_WINDOW_SET, _wid, UI_W_SHOW, (uint64_t)how, 0, 0);
     _isVisible = how != 0;
     if (_isVisible && !was) { g_needs_update = YES; [_contentView setNeedsLayout:YES]; [self _mwSetNeedsRender]; }
-    if (how == 2) [self _mwRefresh];
+    if (how == 2) {
+        [self _mwRefresh];
+        if (_isVisible && !_closed && [self canBecomeKeyWindow]) {
+            [NSApp performSelector:@selector(_mwSetActive:) withObject:self];
+            [self _mwMakeKey];
+            [self _mwMakeMain];
+        }
+    }
 
     if (how != 0 && !was) {
         if (vc) [vc _mwNotifyDidAppear];
@@ -441,7 +477,7 @@ static void set_size_limit(NSWindow *w, uint32_t wid, int what, NSSize s, CGFloa
 - (void)orderWindow:(NSWindowOrderingMode)m relativeTo:(NSInteger)w { [self _mwShow:m == NSWindowOut ? 0 : 1]; }
 - (void)setIsVisible:(BOOL)f { [self _mwShow:f ? 1 : 0]; }
 - (void)makeKeyWindow { [self _mwShow:2]; }
-- (void)makeMainWindow { }
+- (void)makeMainWindow { [self _mwMakeMain]; }
 - (void)becomeKeyWindow { [self _mwPost:NSWindowDidBecomeKeyNotification]; }
 - (void)resignKeyWindow { [self _mwPost:NSWindowDidResignKeyNotification]; }
 - (void)becomeMainWindow { [self _mwPost:NSWindowDidBecomeMainNotification]; }
@@ -464,11 +500,8 @@ static void set_size_limit(NSWindow *w, uint32_t wid, int what, NSSize s, CGFloa
     }
     [self _mwPost:NSWindowWillCloseNotification];
     [_mouseDownView release]; _mouseDownView = nil;
-    if (_isKey) {
-        _isKey = NO;
-        [self resignKeyWindow];
-        [self resignMainWindow];
-    }
+    [self _mwResignKey];
+    [self _mwResignMain];
     _isVisible = NO;
     _isMini = NO;
     if (wasVis) {

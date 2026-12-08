@@ -151,10 +151,23 @@ void mw_screens_changed(void) {
     NSArray *m = [NSArray arrayWithObjects:[NSNumber numberWithUnsignedLongLong:mask], b, nil];
     [b release];
     [g_monitors addObject:m];
+    if (mw_kb_diag_enabled()) {
+        fprintf(stderr, "[kb-diag] localMonitor add mask=0x%llx active=%lu\n",
+                (unsigned long long)mask, (unsigned long)[g_monitors count]);
+        fflush(stderr);
+    }
     return m;
 }
 + (id)addGlobalMonitorForEventsMatchingMask:(NSEventMask)mask handler:(void (^)(NSEvent *))h { return [[[NSObject alloc] init] autorelease]; } /* events of other apps: none */
-+ (void)removeMonitor:(id)m { [g_monitors removeObjectIdenticalTo:m]; }
++ (void)removeMonitor:(id)m {
+    NSUInteger before = [g_monitors count];
+    [g_monitors removeObjectIdenticalTo:m];
+    if (mw_kb_diag_enabled()) {
+        fprintf(stderr, "[kb-diag] localMonitor remove before=%lu after=%lu\n",
+                (unsigned long)before, (unsigned long)[g_monitors count]);
+        fflush(stderr);
+    }
+}
 static NSEvent *make(NSEventType t, NSPoint p, NSEventModifierFlags f, NSTimeInterval ts, NSInteger wn) {
     NSEvent *e = [[[NSEvent alloc] init] autorelease];
     e->_type = t; e->_loc = p; e->_mods = f; e->_ts = ts; e->_win = [[NSApp windowWithWindowNumber:wn] retain];
@@ -236,11 +249,21 @@ void mw_get_last_mouse_delta(int32_t *dx, int32_t *dy) { if (dx) *dx = g_delta[0
 
 /* ======================================================================= the pump */
 NSEvent *mw_run_event_monitors(NSEvent *e) {
+    NSEventType origType = e.type;
+    unsigned short origKey = e.keyCode;
+    NSEventModifierFlags origMods = e.modifierFlags;
     for (NSArray *m in [[g_monitors copy] autorelease]) {
         if (!([[m objectAtIndex:0] unsignedLongLongValue] & NSEventMaskFromType(e.type))) continue;
         NSEvent *(^h)(NSEvent *) = [m objectAtIndex:1];
         e = h(e);
-        if (!e) return nil;
+        if (!e) {
+            if (mw_kb_diag_enabled() && (origType == NSEventTypeKeyDown || origType == NSEventTypeKeyUp || origType == NSEventTypeFlagsChanged)) {
+                fprintf(stderr, "[kb-diag] localMonitor consumed type=%lu keyCode=0x%x mods=0x%lx\n",
+                        (unsigned long)origType, (unsigned)origKey, (unsigned long)origMods);
+                fflush(stderr);
+            }
+            return nil;
+        }
     }
     [NSApp performSelector:@selector(_mwSetCurrentEvent:) withObject:e];
     return e;
@@ -397,7 +420,7 @@ FORWARD(magnifyWithEvent) FORWARD(rotateWithEvent) FORWARD(swipeWithEvent) FORWA
 - (NSArray *)orderedWindows { return [self windows]; }
 - (NSWindow *)windowWithWindowNumber:(NSInteger)n { for (NSWindow *w in g_windows_list()) if (w.windowNumber == n) return w; return nil; }
 - (NSWindow *)keyWindow { for (NSWindow *w in g_windows_list()) if (w.isKeyWindow) return w; return nil; }
-- (NSWindow *)mainWindow { return [self keyWindow]; }
+- (NSWindow *)mainWindow { for (NSWindow *w in g_windows_list()) if (w.isMainWindow) return w; return nil; }
 - (NSWindow *)modalWindow { return objc_getAssociatedObject(self, "mw_modal_window"); }
 - (NSEvent *)currentEvent { return _current; }
 - (BOOL)isActive { return _active; }
@@ -432,11 +455,17 @@ FORWARD(magnifyWithEvent) FORWARD(rotateWithEvent) FORWARD(swipeWithEvent) FORWA
     NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
     [nc postNotificationName:a ? NSApplicationWillBecomeActiveNotification : NSApplicationWillResignActiveNotification object:self];
     _active = a;
+    if (!a) {
+        for (NSWindow *w in [[g_windows_list() copy] autorelease]) {
+            [w performSelector:@selector(_mwResignKey)];
+            [w performSelector:@selector(_mwResignMain)];
+        }
+    }
     [nc postNotificationName:a ? NSApplicationDidBecomeActiveNotification : NSApplicationDidResignActiveNotification object:self];
 }
 - (void)activateIgnoringOtherApps:(BOOL)f { [[self keyWindow] makeKeyAndOrderFront:nil]; }
 - (void)activate { [self activateIgnoringOtherApps:YES]; }
-- (void)deactivate { }
+- (void)deactivate { [self _mwSetActive:nil]; }
 - (void)yieldActivationToApplication:(NSRunningApplication *)a { }
 - (void)finishLaunching {
     if (_launched) return;

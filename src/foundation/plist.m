@@ -771,7 +771,7 @@ static NSString *bundle_root_of_executable(NSString *exe) {
 NSString *const NSGlobalDomain = @"NSGlobalDomain", *const NSArgumentDomain = @"NSArgumentDomain", *const NSRegistrationDomain = @"NSRegistrationDomain";
 NSNotificationName const NSUserDefaultsDidChangeNotification = @"NSUserDefaultsDidChangeNotification";
 static NSMutableArray *all_defaults; /* every NSUserDefaults with a file, flushed at exit */
-@implementation NSUserDefaults { NSMutableDictionary *_d, *_reg, *_args; NSString *_file; NSLock *_l; BOOL _dirty; }
+@implementation NSUserDefaults { NSMutableDictionary *_d, *_reg, *_args; NSString *_file; NSLock *_l, *_writeLock; BOOL _dirty; }
 static NSString *prefs_file(NSString *domain) {
     return [[[NSHomeDirectory() stringByAppendingPathComponent:@"Library/Preferences"] stringByAppendingPathComponent:domain] stringByAppendingPathExtension:@"plist"];
 }
@@ -779,7 +779,7 @@ static void flush_all(void) { @synchronized([NSUserDefaults class]) { for (NSUse
 - (instancetype)initWithSuiteName:(NSString *)suite {
     NSString *domain = suite;
     if (!domain) { domain = [[NSBundle mainBundle] bundleIdentifier]; if (!domain) domain = [[NSProcessInfo processInfo] processName]; }
-    _l = [[NSLock alloc] init]; _reg = [[NSMutableDictionary alloc] init]; _args = [[NSMutableDictionary alloc] init];
+    _l = [[NSLock alloc] init]; _writeLock = [[NSLock alloc] init]; _reg = [[NSMutableDictionary alloc] init]; _args = [[NSMutableDictionary alloc] init];
     _file = [prefs_file(domain) copy];
     NSDictionary *saved = plist_file(_file, [NSDictionary class]);
     _d = saved ? [saved mutableCopy] : [[NSMutableDictionary alloc] init];
@@ -800,7 +800,7 @@ static void flush_all(void) { @synchronized([NSUserDefaults class]) { for (NSUse
 }
 - (instancetype)init { return [self initWithSuiteName:nil]; }
 - (instancetype)initWithUser:(NSString *)u { return [self initWithSuiteName:nil]; }
-- (void)dealloc { [_d release]; [_reg release]; [_args release]; [_file release]; [_l release]; [super dealloc]; }
+- (void)dealloc { [_d release]; [_reg release]; [_args release]; [_file release]; [_l release]; [_writeLock release]; [super dealloc]; }
 + (NSUserDefaults *)standardUserDefaults {
     static NSUserDefaults *u;
     @synchronized(self) { if (!u) u = [[NSUserDefaults alloc] init]; }
@@ -816,13 +816,25 @@ static void flush_all(void) { @synchronized([NSUserDefaults class]) { for (NSUse
     if (!k) return;
     if (o && ![NSPropertyListSerialization propertyList:o isValidForFormat:NSPropertyListBinaryFormat_v1_0])
         mw_raise("NSInvalidArgumentException", "Attempt to insert non-property list object for key");
-    [self willChangeValueForKey:k]; if (mw_defaults_change_hook) mw_defaults_change_hook(k, NO);
-    [_l lock]; id copy = [o copy]; [_d setObject:copy forKeyedSubscript:k]; [copy release]; _dirty = YES; [_l unlock];
-    [self didChangeValueForKey:k]; if (mw_defaults_change_hook) mw_defaults_change_hook(k, YES);
+    [self willChangeValueForKey:k]; if (mw_defaults_change_hook) mw_defaults_change_hook(self, k, NO);
+    BOOL changed = NO;
+    [_l lock];
+    id copy = [o copy];
+    id cur = _d[k];
+    if (!(cur == copy || (cur && copy && [cur isEqual:copy]))) {
+        [_d setObject:copy forKeyedSubscript:k];
+        _dirty = YES;
+        changed = YES;
+    }
+    [copy release];
+    [_l unlock];
+    /* Persist actual mutations and deletions immediately (matching macOS cfprefsd durability across SIGINT/Ctrl+C). */
+    if (changed) [self synchronize];
+    [self didChangeValueForKey:k]; if (mw_defaults_change_hook) mw_defaults_change_hook(self, k, YES);
     [[NSNotificationCenter defaultCenter] postNotificationName:NSUserDefaultsDidChangeNotification object:self];
 }
 - (void)removeObjectForKey:(NSString *)k { [self setObject:nil forKey:k]; }
-void (*mw_defaults_change_hook)(NSString *key, BOOL did);
+void (*mw_defaults_change_hook)(NSUserDefaults *defaults, NSString *key, BOOL did);
 - (id)valueForKey:(NSString *)k { return [self objectForKey:k]; }
 - (void)setValue:(id)v forKey:(NSString *)k { [self setObject:v forKey:k]; }
 - (NSString *)stringForKey:(NSString *)k { id o = [self objectForKey:k]; return [o isKindOfClass:[NSString class]] ? o : [o isKindOfClass:[NSNumber class]] ? [o stringValue] : nil; }
@@ -872,12 +884,18 @@ static double num_of(id o) { return [o isKindOfClass:[NSNumber class]] || [o isK
 - (void)addSuiteNamed:(NSString *)s {} - (void)removeSuiteNamed:(NSString *)s {}
 - (BOOL)objectIsForcedForKey:(NSString *)k { return NO; }
 - (BOOL)synchronize {
+    /* Lock order: _writeLock -> _l. Serializes disk writes so an older snapshot can never
+     * overwrite a newer one, while keeping _l unlocked during file I/O. */
+    [_writeLock lock];
     [_l lock];
-    if (!_dirty) { [_l unlock]; return YES; }
+    if (!_dirty) { [_l unlock]; [_writeLock unlock]; return YES; }
     NSData *d = [NSPropertyListSerialization dataWithPropertyList:_d format:NSPropertyListBinaryFormat_v1_0 options:0 error:0];
     _dirty = NO;
     [_l unlock];
     [[NSFileManager defaultManager] createDirectoryAtPath:[_file stringByDeletingLastPathComponent] withIntermediateDirectories:YES attributes:nil error:0];
-    return d && [d writeToFile:_file atomically:YES];
+    BOOL ok = d && [d writeToFile:_file atomically:YES];
+    if (!ok) { [_l lock]; _dirty = YES; [_l unlock]; }
+    [_writeLock unlock];
+    return ok;
 }
 @end
