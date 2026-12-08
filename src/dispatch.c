@@ -305,7 +305,6 @@ static void cur_frame_pop(struct dqueue_frame *f) {
 /* ===================================================================== Worker pool & lazy watchdog */
 #define POOL_MAX_THREADS        256
 #define POOL_OVERCOMMIT_IDLE_NS 1000000000ll  /* 1 s idle retirement for overcommit workers */
-#define POOL_BASE_IDLE_NS       5000000000ll  /* 5 s idle retirement for base workers */
 #define WATCHDOG_IDLE_NS        5000000000ll  /* 5 s idle retirement for watchdog */
 
 static pthread_mutex_t pool_lock;
@@ -323,21 +322,28 @@ static int pool_base_limit(void) {
     return (int)lim;
 }
 
+/* Lazily-created base workers (<= base_limit) remain parked once created so repeated bursts avoid
+ * host thread-handle churn (g_threads/Win32 HANDLEs/joinable pthreads are retained by the host layer)
+ * and thread-creation latency. Overcommit workers (> base_limit) retire after 1 s idle, returning
+ * their ARM64 JIT instance to g_spare and freeing their guest stack and Linux sigaltstack. */
 static void *worker(void *a) {
     int base_limit = pool_base_limit();
     pthread_mutex_lock(&pool_lock);
     for (;;) {
         while (!pool_head) {
             pool_idle++;
-            int64_t wait_ns = (pool_threads > base_limit) ? POOL_OVERCOMMIT_IDLE_NS : POOL_BASE_IDLE_NS;
-            struct timespec ts = { wait_ns / 1000000000ll, wait_ns % 1000000000ll };
-            int rc = pthread_cond_timedwait_relative_np(&pool_cv, &pool_lock, &ts);
-            pool_idle--;
-            if (!pool_head && rc != 0) {
-                /* Timed out with no queued work: retire cleanly (returns ARM64 JIT to g_spare). */
-                pool_threads--;
-                pthread_mutex_unlock(&pool_lock);
-                return a;
+            if (pool_threads > base_limit) {
+                struct timespec ts = { POOL_OVERCOMMIT_IDLE_NS / 1000000000ll, POOL_OVERCOMMIT_IDLE_NS % 1000000000ll };
+                int rc = pthread_cond_timedwait_relative_np(&pool_cv, &pool_lock, &ts);
+                pool_idle--;
+                if (!pool_head && rc != 0 && pool_threads > base_limit) {
+                    pool_threads--;
+                    pthread_mutex_unlock(&pool_lock);
+                    return a;
+                }
+            } else {
+                pthread_cond_wait(&pool_cv, &pool_lock);
+                pool_idle--;
             }
         }
         struct ditem *it = pool_head;
@@ -424,6 +430,19 @@ static void pool_push(dfunc fn, void *ctx) {
         if (pthread_create(&t, 0, worker, 0) != 0) {
             pthread_mutex_lock(&pool_lock);
             pool_threads--;
+            /* If no worker thread exists at all, drain queued work inline on the calling thread
+             * so enqueued items are never abandoned indefinitely. */
+            while (pool_threads == 0 && pool_head) {
+                struct ditem *qit = pool_head;
+                pool_head = qit->next;
+                if (!pool_head) pool_tail = 0;
+                pool_len--;
+                pool_taken++;
+                pthread_mutex_unlock(&pool_lock);
+                qit->fn(qit->ctx);
+                free(qit);
+                pthread_mutex_lock(&pool_lock);
+            }
             pthread_mutex_unlock(&pool_lock);
         } else {
             pthread_detach(t);
@@ -840,6 +859,8 @@ struct dqueue *mw_queue_create_with_target_v2(const char *l, struct dqueue_attr 
 struct dqueue *mw_queue_create_with_target_v2(const char *l, struct dqueue_attr *a, void *t) {
     return dispatch_queue_create_with_target(l, a, (struct dqueue *)t);
 }
+/* ponytail: QoS class is stored and reported by dispatch_queue_get_qos_class/qos_class_self,
+ * but OS thread scheduling priorities and relative priority offsets are not yet applied. */
 struct dqueue_attr *dispatch_queue_attr_make_with_qos_class(struct dqueue_attr *a, int qos, int prio) {
     (void)prio;
     int conc = (a && a->concurrent) ? 1 : 0;
@@ -1132,6 +1153,76 @@ void dispatch_group_async(struct dgroup *g, struct dqueue *q, void *block) {
     dispatch_group_async_f(g, q, _Block_copy(block), run_and_release);
 }
 
+/* ===================================================================== Semaphores */
+/* Unified with dobj_hdr (DK_SEMAPHORE) so dispatch_retain/release, os_retain/release, and ARC/MRC
+ * share the same atomic refcount lifecycle. Both wait and signal hold an internal reference while
+ * executing so an erroneous concurrent release cannot cause a use-after-free. */
+struct dsema {
+    struct dobj_hdr hdr;
+    pthread_mutex_t m;
+    pthread_cond_t cv;
+    long value;
+    long orig;
+    long waiters;
+};
+
+struct dsema *dispatch_semaphore_create(long v) {
+    if (v < 0) return 0;
+    struct dsema *s = calloc(1, sizeof *s);
+    if (!s) return 0;
+    dobj_init(&s->hdr, DK_SEMAPHORE);
+    s->value = v;
+    s->orig = v;
+    return s;
+}
+
+long dispatch_semaphore_signal(struct dsema *s) {
+    if (!s) return 0;
+    dispatch_retain(s);
+    pthread_mutex_lock(&s->m);
+    s->value++;
+    long woke = s->waiters > 0 ? 1 : 0;
+    if (woke) pthread_cond_signal(&s->cv);
+    pthread_mutex_unlock(&s->m);
+    dispatch_release(s);
+    return woke;
+}
+
+long dispatch_semaphore_wait(struct dsema *s, uint64_t timeout) {
+    if (!s) return 0;
+    dispatch_retain(s);
+    pthread_mutex_lock(&s->m);
+    if (s->value > 0) {
+        s->value--;
+        pthread_mutex_unlock(&s->m);
+        dispatch_release(s);
+        return 0;
+    }
+    if (timeout == 0) {
+        pthread_mutex_unlock(&s->m);
+        dispatch_release(s);
+        return 1;
+    }
+    s->waiters++;
+    long timed_out = 0;
+    while (s->value <= 0) {
+        if (timeout == ~0ull) {
+            pthread_cond_wait(&s->cv, &s->m);
+            continue;
+        }
+        uint64_t now = mach_absolute_time();
+        if (timeout <= now) { timed_out = 1; break; }
+        uint64_t d = timeout - now;
+        struct timespec ts = { (int64_t)(d / 1000000000ull), (int64_t)(d % 1000000000ull) };
+        pthread_cond_timedwait_relative_np(&s->cv, &s->m, &ts);
+    }
+    s->waiters--;
+    if (!timed_out) s->value--;
+    pthread_mutex_unlock(&s->m);
+    dispatch_release(s);
+    return timed_out;
+}
+
 /* ===================================================================== Sources
  * Timers ride the timer thread; data sources merge on the caller; signal sources count in an async-safe handler that
  * a poller (every 10 ms) turns into events. The event handler runs on the target queue, one delivery at a time, with
@@ -1160,6 +1251,8 @@ struct dsource {
     uint64_t start, interval;
     unsigned gen;
     struct dsource *next_signal;
+    struct dsource *next_fd;
+    int fd_registered;
     int always;                        /* READ/WRITE on a descriptor the kqueue cannot watch: always ready */
 };
 
@@ -1292,17 +1385,47 @@ int kevent(int, const struct dkev *, int, struct dkev *, int, const struct times
 int close(int);
 enum { KF_READ = -1, KF_WRITE = -2, KV_ADD = 1, KV_DELETE = 2, KV_ENABLE = 4, KV_DISPATCH = 0x80, KV_ERROR = 0x4000 };
 static int fd_kq = -1;
+static struct dsource *fd_sources;
 static pthread_mutex_t fd_lock;
+static int fd_change(struct dsource *s, int flags) {
+    if (fd_kq < 0) return -1;
+    struct dkev c = { s->handle, (int16_t)(s->kind == SRC_READ ? KF_READ : KF_WRITE), (uint16_t)flags, 0, 0, (uint64_t)(uintptr_t)s };
+    return kevent(fd_kq, &c, 1, 0, 0, 0);
+}
+static void fd_unlink(struct dsource *s) {
+    int release = 0;
+    pthread_mutex_lock(&fd_lock);
+    for (struct dsource **p = &fd_sources; *p; p = &(*p)->next_fd) {
+        if (*p == s) {
+            *p = s->next_fd;
+            s->next_fd = 0;
+            s->fd_registered = 0;
+            fd_change(s, KV_DELETE);
+            release = 1;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&fd_lock);
+    if (release) dispatch_release(s);
+}
 static void *fd_watch(void *a) {
     struct dkev ev[16];
     for (;;) {
         int n = kevent(fd_kq, 0, 0, ev, 16, 0);
         for (int i = 0; i < n; i++) {
-            struct dsource *s = (struct dsource *)(uintptr_t)ev[i].udata;
-            if (!s || (ev[i].flags & KV_ERROR)) continue;
+            struct dsource *cand = (struct dsource *)(uintptr_t)ev[i].udata;
+            if (!cand || (ev[i].flags & KV_ERROR)) continue;
+            struct dsource *s = 0;
+            pthread_mutex_lock(&fd_lock);
+            for (struct dsource *cur = fd_sources; cur; cur = cur->next_fd) {
+                if (cur == cand) { s = cur; dispatch_retain(s); break; }
+            }
+            pthread_mutex_unlock(&fd_lock);
+            if (!s) continue;
             pthread_mutex_lock(&s->m);
             if (!s->canceled) { s->data += ev[i].data > 0 ? (unsigned long)ev[i].data : 1; src_signal(s); }
             pthread_mutex_unlock(&s->m);
+            dispatch_release(s);
         }
     }
     return a;
@@ -1314,12 +1437,8 @@ static void fd_always(void *p) {
     pthread_mutex_unlock(&s->m);
     dispatch_release(s);
 }
-static int fd_change(struct dsource *s, int flags) {
-    if (fd_kq < 0) return -1;
-    struct dkev c = { s->handle, (int16_t)(s->kind == SRC_READ ? KF_READ : KF_WRITE), (uint16_t)flags, 0, 0, (uint64_t)(uintptr_t)s };
-    return kevent(fd_kq, &c, 1, 0, 0, 0);
-}
 static void fd_register(struct dsource *s) {
+    int ok = 0;
     pthread_mutex_lock(&fd_lock);
     if (fd_kq < 0) {
         int kq = kqueue();
@@ -1334,8 +1453,17 @@ static void fd_register(struct dsource *s) {
             }
         }
     }
+    if (fd_kq >= 0 && fd_change(s, KV_ADD | KV_DISPATCH) >= 0) {
+        if (!s->fd_registered) {
+            s->next_fd = fd_sources;
+            fd_sources = s;
+            s->fd_registered = 1;
+            dispatch_retain(s);
+        }
+        ok = 1;
+    }
     pthread_mutex_unlock(&fd_lock);
-    if (fd_kq < 0 || fd_change(s, KV_ADD | KV_DISPATCH) < 0) {
+    if (!ok) {
         s->always = 1;
         dispatch_retain(s);
         dispatch_async_f(s->q, s, fd_always);
@@ -1428,11 +1556,10 @@ static void sig_unlink(struct dsource *s) {
 void dispatch_source_cancel(struct dsource *s) {
     if (!s) return;
     pthread_mutex_lock(&s->m);
-    int was = s->canceled;
-    int del_fd = !was && (s->kind == SRC_READ || s->kind == SRC_WRITE) && s->activated && !s->always;
+    int is_fd = (s->kind == SRC_READ || s->kind == SRC_WRITE);
     if (!s->canceled) { s->canceled = 1; s->gen++; src_maybe_cancel(s); }
     pthread_mutex_unlock(&s->m);
-    if (del_fd) fd_change(s, KV_DELETE);
+    if (is_fd) fd_unlink(s);
     if (s->kind == SRC_SIGNAL) sig_unlink(s);
 }
 long dispatch_source_testcancel(struct dsource *s) {
@@ -1479,16 +1606,34 @@ void dispatch_suspend(void *o) {
     pthread_mutex_unlock(&s->m);
 }
 
+static struct dqueue *queue_get_target_retained(struct dqueue *q) {
+    if (!q || q->is_main || q->is_global) return 0;
+    pthread_mutex_lock(&q->lock);
+    struct dqueue *t = q->target;
+    if (t) dispatch_retain(t);
+    pthread_mutex_unlock(&q->lock);
+    return t;
+}
+
 void dispatch_set_target_queue(void *o, void *q) {
     if (!dobj_is_valid(o)) return;
     struct dobj_hdr *h = (struct dobj_hdr *)o;
-    if (h->refs == DOBJ_IMMORTAL) return; /* global/main queues cannot change target */
+    if (__atomic_load_n(&h->refs, __ATOMIC_RELAXED) == DOBJ_IMMORTAL) return; /* global/main queues cannot change target */
     struct dqueue *tq = (q && dobj_is_valid(q) && ((struct dobj_hdr *)q)->kind == DK_QUEUE) ? (struct dqueue *)q : 0;
     if (h->kind == DK_QUEUE) {
         struct dqueue *dq = (struct dqueue *)o;
         if (tq == dq) return;
-        /* Prevent target cycles */
-        for (struct dqueue *c = tq; c; c = c->target) if (c == dq) return;
+        /* Prevent target cycles without racing concurrent dispatch_set_target_queue calls */
+        if (tq) {
+            struct dqueue *c = tq;
+            dispatch_retain(c);
+            while (c) {
+                if (c == dq) { dispatch_release(c); return; }
+                struct dqueue *next = queue_get_target_retained(c);
+                dispatch_release(c);
+                c = next;
+            }
+        }
         if (tq) dispatch_retain(tq);
         pthread_mutex_lock(&dq->lock);
         struct dqueue *old = dq->target;
@@ -1510,7 +1655,7 @@ void dispatch_set_target_queue(void *o, void *q) {
 void dispatch_set_context(void *o, void *c) {
     if (!dobj_is_valid(o)) return;
     struct dobj_hdr *h = (struct dobj_hdr *)o;
-    if (h->refs == DOBJ_IMMORTAL) return;
+    if (__atomic_load_n(&h->refs, __ATOMIC_RELAXED) == DOBJ_IMMORTAL) return;
     __atomic_store_n(&h->ctx, c, __ATOMIC_RELEASE);
 }
 void *dispatch_get_context(void *o) {
@@ -1520,7 +1665,7 @@ void *dispatch_get_context(void *o) {
 void dispatch_set_finalizer_f(void *o, dfunc f) {
     if (!dobj_is_valid(o)) return;
     struct dobj_hdr *h = (struct dobj_hdr *)o;
-    if (h->refs == DOBJ_IMMORTAL) return;
+    if (__atomic_load_n(&h->refs, __ATOMIC_RELAXED) == DOBJ_IMMORTAL) return;
     __atomic_store_n(&h->finalizer, f, __ATOMIC_RELEASE);
 }
 
@@ -1667,9 +1812,15 @@ void *dispatch_queue_get_specific(struct dqueue *q, const void *key) {
 void *dispatch_get_specific(const void *key) {
     if (!key) return 0;
     for (struct dqueue_frame *f = cur_frame_get(); f; f = f->prev) {
-        for (struct dqueue *q = f->q; q; q = q->target) {
+        struct dqueue *q = f->q;
+        if (!q) continue;
+        dispatch_retain(q);
+        while (q) {
             void *v = dispatch_queue_get_specific(q, key);
-            if (v) return v;
+            if (v) { dispatch_release(q); return v; }
+            struct dqueue *next = queue_get_target_retained(q);
+            dispatch_release(q);
+            q = next;
         }
     }
     if (pthread_main_np()) return dispatch_queue_get_specific(&_dispatch_main_q, key);
@@ -1694,8 +1845,8 @@ static void dobj_dispose(void *o) {
     case DK_SOURCE: {
         struct dsource *s = (struct dsource *)o;
         if (s->kind == SRC_SIGNAL) sig_unlink(s);
-        if ((s->kind == SRC_READ || s->kind == SRC_WRITE) && s->activated && !s->always && !s->canceled)
-            fd_change(s, KV_DELETE);
+        if (s->kind == SRC_READ || s->kind == SRC_WRITE)
+            fd_unlink(s);
         if (s->handler && !s->handler_is_f) _Block_release(s->handler);
         if (s->cancel_handler && !s->cancel_is_f) _Block_release(s->cancel_handler);
         if (s->reg_handler && !s->reg_is_f) _Block_release(s->reg_handler);
@@ -1761,12 +1912,16 @@ static int thread_on_queue(struct dqueue *target, int *out_barrier) {
             found = 1;
             if (f->is_barrier) barrier = 1;
         }
-        /* Also check target queue hierarchy */
-        for (struct dqueue *t = f->q ? f->q->target : 0; t; t = t->target) {
+        /* Also check target queue hierarchy with retained snapshots */
+        struct dqueue *t = queue_get_target_retained(f->q);
+        while (t) {
             if (t == target) {
                 found = 1;
                 if (t->serial) barrier = 1;
             }
+            struct dqueue *next = queue_get_target_retained(t);
+            dispatch_release(t);
+            t = next;
         }
     }
     if (!found && target == &_dispatch_main_q && pthread_main_np()) {
