@@ -40,6 +40,8 @@ prog remap c/remap.c
 prog net c/net.c
 prog spawn c/spawn.c
 prog sources gcd/sources.c
+prog gcd_concurrency gcd/concurrency.c
+prog arm64_atomics c/arm64_atomics.c
 prog audio audio/audio.c "-Wno-four-char-constants" "$L/AudioToolbox.dylib"
 # a dylib found through @rpath, with a thread-local variable in the executable
 for a in x86_64 arm64; do
