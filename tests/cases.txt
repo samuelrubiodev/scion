@@ -10,6 +10,8 @@ signals + Mach {arch}              | failures=0           | 0   | - | mach_signa
 Blocks + GCD {arch}                | failures=0           | 0   | - | gcd_{arch}
 dylib via @rpath + TLV {arch}      | dylib @rpath OK      | 42  | - | dylib/app_{arch}
 dispatch sources {arch}            | SOURCES OK           | 0   | - | sources_{arch}
+GCD concurrency + barriers {arch}  | GCD CONCURRENCY OK   | 0   | - | gcd_concurrency_{arch}
+ARM64 atomics + litmus {arch}      | ARM64 ATOMICS OK     | 0   | - | arm64_atomics_{arch}
 code generated at run time {arch}  | JIT OK               | 0   | - | jit_{arch}
 vm_remap without copying {arch}    | REMAP OK             | 0   | - | remap_{arch}
 sockets, kqueue, DNS {arch}        | NET OK               | 0   | - | net_{arch}

@@ -97,14 +97,17 @@ __attribute__((objc_root_class))
 - (id)autorelease { return self; }
 @end
 
-/* dispatch objects are Objective-C objects (ARC retains queues): never freed here, like dispatch_release */
+/* dispatch objects are Objective-C objects (ARC/MRC share refcounting with dispatch_retain/release) */
+void dispatch_retain(void *o);
+void dispatch_release(void *o);
+unsigned long _scion_dispatch_retain_count(void *o);
 void _scion_objc_setup_dispatch(Class c);
 @interface OS_dispatch_object : NSObject @end
 @implementation OS_dispatch_object
-- (id)retain { return self; }
-- (oneway void)release { }
-- (id)autorelease { return self; }
-- (NSUInteger)retainCount { return ~(NSUInteger)0; }
+- (id)retain { dispatch_retain(self); return self; }
+- (oneway void)release { dispatch_release(self); }
+- (id)autorelease { return _scion_objc_rootAutorelease(self); }
+- (NSUInteger)retainCount { return (NSUInteger)_scion_dispatch_retain_count(self); }
 + (void)load { _scion_objc_setup_dispatch(objc_getClass("OS_dispatch_object")); }
 @end
 /* one class per kind of dispatch object, as on macOS (Swift's Dispatch overlay casts to them) */
