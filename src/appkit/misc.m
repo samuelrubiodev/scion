@@ -4,7 +4,7 @@
  * pasteboard, workspace and binding constants. */
 #import "internal.h"
 @interface NSView (MWNibDecode) - (void)_mwDecodeNib:(NSCoder *)c; @end
-extern void (*mw_defaults_change_hook)(NSString *key, BOOL did);
+extern void (*mw_defaults_change_hook)(NSUserDefaults *defaults, NSString *key, BOOL did);
 
 /* ======================================================================= constants and functions */
 NSPasteboardName const NSPasteboardNameGeneral = @"Apple CFPasteboard general", NSPasteboardNameFont = @"Apple CFPasteboard font",
@@ -297,31 +297,83 @@ NSNotificationName const NSTextStorageWillProcessEditingNotification = @"NSTextS
 - (BOOL)isEditing { return NO; }
 - (instancetype)initWithCoder:(NSCoder *)c { return [self init]; }
 @end
-/* values.<key> reads and writes the user defaults */
-@interface _MWDefaultsValues : NSObject @end
+/* values.<key> reads and writes the controller's user defaults */
+@interface _MWDefaultsValues : NSObject { @public NSUserDefaults *_defaults; }
+- (instancetype)initWithDefaults:(NSUserDefaults *)d;
+@end
 @implementation _MWDefaultsValues
-- (id)valueForKey:(NSString *)k { return [[NSUserDefaults standardUserDefaults] objectForKey:k]; }
+- (instancetype)initWithDefaults:(NSUserDefaults *)d { if ((self = [super init])) _defaults = d; return self; }
+- (NSUserDefaults *)_targetDefaults { return _defaults ?: [NSUserDefaults standardUserDefaults]; }
+- (id)valueForKey:(NSString *)k { return [[self _targetDefaults] objectForKey:k]; }
 - (void)setValue:(id)v forKey:(NSString *)k {
+    NSUserDefaults *ud = [self _targetDefaults];
+    if (v == [NSNull null]) v = nil;
     if (k) {
-        id cur = [[NSUserDefaults standardUserDefaults] objectForKey:k];
+        id cur = [ud objectForKey:k];
         if (cur == v || (cur && v && [cur isEqual:v])) return;
     }
-    [[NSUserDefaults standardUserDefaults] setObject:v forKey:k];
+    [ud setObject:v forKey:k];
 }
 @end
-@implementation NSUserDefaultsController { _MWDefaultsValues *_values; NSDictionary *_initial; }
+@implementation NSUserDefaultsController { NSUserDefaults *_defaults; _MWDefaultsValues *_values; NSDictionary *_initial; }
 static NSUserDefaultsController *g_udc;
-static void defaults_changed(NSString *k, BOOL did) {   /* observers of values.<key> */
+static NSUserDefaultsController **g_udc_list;
+static NSUInteger g_udc_count, g_udc_cap;
+static void defaults_changed(NSUserDefaults *src, NSString *k, BOOL did);
+static void udc_register(NSUserDefaultsController *c) {
+    @synchronized([NSUserDefaultsController class]) {
+        if (g_udc_count == g_udc_cap) {
+            NSUInteger nc = g_udc_cap ? g_udc_cap * 2 : 8;
+            g_udc_list = realloc(g_udc_list, nc * sizeof(*g_udc_list));
+            g_udc_cap = nc;
+        }
+        g_udc_list[g_udc_count++] = c;
+        mw_defaults_change_hook = defaults_changed;
+    }
+}
+static void udc_unregister(NSUserDefaultsController *c) {
+    @synchronized([NSUserDefaultsController class]) {
+        for (NSUInteger i = 0; i < g_udc_count; i++) {
+            if (g_udc_list[i] == c) {
+                g_udc_list[i] = g_udc_list[--g_udc_count];
+                break;
+            }
+        }
+    }
+}
+static void defaults_changed(NSUserDefaults *src, NSString *k, BOOL did) {   /* observers of values.<key> */
+    NSMutableArray *snap = nil;
+    @synchronized([NSUserDefaultsController class]) {
+        for (NSUInteger i = 0; i < g_udc_count; i++) {
+            NSUserDefaultsController *c = g_udc_list[i];
+            if (c && c->_defaults == src) {
+                if (!snap) snap = [NSMutableArray arrayWithCapacity:g_udc_count];
+                [snap addObject:c];
+            }
+        }
+    }
+    if (!snap) return;
     NSString *p = [@"values." stringByAppendingString:k];
-    if (did) { [g_udc->_values didChangeValueForKey:k]; [g_udc didChangeValueForKey:p]; }
-    else { [g_udc->_values willChangeValueForKey:k]; [g_udc willChangeValueForKey:p]; }
+    for (NSUserDefaultsController *c in snap) {
+        if (did) { [c->_values didChangeValueForKey:k]; [c didChangeValueForKey:p]; }
+        else { [c->_values willChangeValueForKey:k]; [c willChangeValueForKey:p]; }
+    }
 }
 + (NSUserDefaultsController *)sharedUserDefaultsController {
-    if (!g_udc) { g_udc = [[self alloc] initWithDefaults:nil initialValues:nil]; mw_defaults_change_hook = defaults_changed; }
+    @synchronized(self) {
+        if (!g_udc) g_udc = [[self alloc] initWithDefaults:nil initialValues:nil];
+    }
     return g_udc;
 }
 - (instancetype)initWithDefaults:(NSUserDefaults *)d initialValues:(NSDictionary *)v {
-    if ((self = [super init])) { _values = [[_MWDefaultsValues alloc] init]; _initial = [v copy]; _appliesImmediately = YES; }
+    if ((self = [super init])) {
+        _defaults = [(d ?: [NSUserDefaults standardUserDefaults]) retain];
+        _values = [[_MWDefaultsValues alloc] initWithDefaults:_defaults];
+        _initial = [v copy];
+        _appliesImmediately = YES;
+        if (_initial) [_defaults registerDefaults:_initial];
+        udc_register(self);
+    }
     return self;
 }
 - (instancetype)init { return [self initWithDefaults:nil initialValues:nil]; }
@@ -329,12 +381,12 @@ static void defaults_changed(NSString *k, BOOL did) {   /* observers of values.<
     if ([c decodeBoolForKey:@"NSSharedInstance"] || ![c containsValueForKey:@"NSSharedInstance"]) { [self release]; return [[NSUserDefaultsController sharedUserDefaultsController] retain]; }
     return [self init];
 }
-- (void)dealloc { [_values release]; [_initial release]; [super dealloc]; }
-- (NSUserDefaults *)defaults { return [NSUserDefaults standardUserDefaults]; }
+- (void)dealloc { udc_unregister(self); _values->_defaults = nil; [_values release]; [_defaults release]; [_initial release]; [super dealloc]; }
+- (NSUserDefaults *)defaults { return _defaults; }
 - (id)values { return _values; }
 - (NSDictionary *)initialValues { return _initial; }
-- (void)setInitialValues:(NSDictionary *)v { [_initial release]; _initial = [v copy]; if (v) [[NSUserDefaults standardUserDefaults] registerDefaults:v]; }
-- (void)revert:(id)s {} - (void)save:(id)s { [[NSUserDefaults standardUserDefaults] synchronize]; }
+- (void)setInitialValues:(NSDictionary *)v { [_initial release]; _initial = [v copy]; if (v) [_defaults registerDefaults:v]; }
+- (void)revert:(id)s {} - (void)save:(id)s { [_defaults synchronize]; }
 - (void)revertToInitialValues:(id)s { for (NSString *k in _initial) [_values setValue:_initial[k] forKey:k]; }
 - (BOOL)hasUnappliedChanges { return NO; }
 @end
@@ -600,6 +652,7 @@ void mw_binding_push(id control, NSString *binding, id value) {
             return;
         }
         id v = mw_eval_binding_val(self);
+        if (v == [NSNull null]) v = nil;
         if (!v && options[NSNullPlaceholderBindingOption]) v = options[NSNullPlaceholderBindingOption];
         if ([b hasPrefix:@"displayPatternValue"] || [b hasPrefix:@"displayPatternTitle"]) {   /* "%{value1}@ of %{value2}@" */
             NSString *pattern = nil; NSMutableString *out = nil;
