@@ -31,8 +31,20 @@ enum {
     kCarbonShift = 0x0200u,
     kCarbonOption = 0x0800u,
     kCarbonControl = 0x1000u,
-    kUI_TEST = 16u
+    kUI_TEST = 25u
 };
+
+#if defined(__arm64__)
+static const uint32_t kPrimaryMods = kCarbonControl | kCarbonShift;
+static const uint32_t kSecondaryMods = kCarbonOption | kCarbonShift;
+static const uint32_t kConcKey0 = 0x2Au;
+static const uint32_t kConcKey1 = 0x27u;
+#else
+static const uint32_t kPrimaryMods = kCarbonControl | kCarbonOption;
+static const uint32_t kSecondaryMods = kCarbonControl | kCarbonOption | kCarbonShift;
+static const uint32_t kConcKey0 = 0x29u;
+static const uint32_t kConcKey1 = 0x25u;
+#endif
 
 typedef struct { uint32_t eventClass, eventKind; } TestEvSpec;
 typedef struct { uint32_t signature, id; } TestHKID;
@@ -130,8 +142,8 @@ typedef struct {
 
 static void *conc_worker(void *p) {
     ConcArgs *a = (ConcArgs *)p;
-    uint32_t key = (a->workerId == 0) ? 0x29u : 0x25u;
-    uint32_t mods = (a->workerId == 0) ? (kCarbonControl | kCarbonOption) : (kCarbonControl | kCarbonShift);
+    uint32_t key = (a->workerId == 0) ? kConcKey0 : kConcKey1;
+    uint32_t mods = (a->workerId == 0) ? kPrimaryMods : kSecondaryMods;
     for (int i = 0; i < 15; i++) {
         void *ref = NULL;
         int r = RegisterEventHotKey(key, mods, pack_hkid(0x54484430u + (uint32_t)a->workerId, (uint32_t)(i + 1)),
@@ -153,7 +165,7 @@ static int run_child_verify(const char *suite, const char *mode) {
     if (strcmp(mode, "expect-b") == 0) {
         NSValueTransformer *vt = [NSValueTransformer valueTransformerForName:NSKeyedUnarchiveFromDataTransformerName];
         ScionTestCombo *c = [vt transformedValue:raw];
-        return (c && c.keyCode == 0x25u && c.carbonMods == (kCarbonControl | kCarbonOption)) ? 0 : 11;
+        return (c && c.keyCode == 0x25u && c.carbonMods == kPrimaryMods) ? 0 : 11;
     }
     if (strcmp(mode, "expect-nil") == 0) {
         return (raw == nil) ? 0 : 12;
@@ -178,7 +190,7 @@ int main(int argc, char **argv) {
 
         /* 1. Host-level lifecycle: Register A (OEM 0x29), delete A, re-register A; replace A->B->A; 25x cycles; conflicts; multi-owner */
         void *probeRef = NULL;
-        int probeRes = RegisterEventHotKey(0x29u, kCarbonControl | kCarbonOption, pack_hkid(0x50524F42u, 1),
+        int probeRes = RegisterEventHotKey(0x29u, kPrimaryMods, pack_hkid(0x50524F42u, 1),
                                            GetApplicationEventTarget(), 0, &probeRef);
         BOOL hostHK = (probeRes == 0 && probeRef != NULL);
         if (hostHK) UnregisterEventHotKey(probeRef);
@@ -186,7 +198,7 @@ int main(int argc, char **argv) {
         if (hostHK) {
             void *refA = NULL, *refB = NULL, *refDup = NULL;
             /* 1a. Register A -> trigger -> unregister A -> verify stale trigger rejected -> re-register A */
-            CHECK(RegisterEventHotKey(0x29u, kCarbonControl | kCarbonOption, pack_hkid(0x41414141u, 1),
+            CHECK(RegisterEventHotKey(0x29u, kPrimaryMods, pack_hkid(0x41414141u, 1),
                                       GetApplicationEventTarget(), 0, &refA) == 0 && refA != NULL,
                   "Register A (OEM 0x29, Ctrl+Opt) succeeds");
             uint32_t hidA1 = _scion_hotkey_host_id(refA);
@@ -196,7 +208,7 @@ int main(int argc, char **argv) {
             CHECK(g_fired_count == 1 && g_last_sig == 0x41414141u && g_last_id == 1, "A1 callback delivered");
 
             /* Conflict check while A is active */
-            CHECK(RegisterEventHotKey(0x29u, kCarbonControl | kCarbonOption, pack_hkid(0x41414141u, 99),
+            CHECK(RegisterEventHotKey(0x29u, kPrimaryMods, pack_hkid(0x41414141u, 99),
                                       GetApplicationEventTarget(), 0, &refDup) == -9878,
                   "duplicate registration of active A returns -9878");
 
@@ -207,7 +219,7 @@ int main(int argc, char **argv) {
 
             /* Re-register A cleanly */
             refA = NULL;
-            CHECK(RegisterEventHotKey(0x29u, kCarbonControl | kCarbonOption, pack_hkid(0x41414141u, 2),
+            CHECK(RegisterEventHotKey(0x29u, kPrimaryMods, pack_hkid(0x41414141u, 2),
                                       GetApplicationEventTarget(), 0, &refA) == 0 && refA != NULL,
                   "Re-register A after delete succeeds");
             uint32_t hidA2 = _scion_hotkey_host_id(refA);
@@ -218,13 +230,13 @@ int main(int argc, char **argv) {
 
             /* 1b. Replace A -> B -> A and verify multi-owner independence */
             void *refOther = NULL;
-            CHECK(RegisterEventHotKey(0x0Au, kCarbonControl | kCarbonShift, pack_hkid(0x4F544852u, 7),
+            CHECK(RegisterEventHotKey(0x0Au, kSecondaryMods, pack_hkid(0x4F544852u, 7),
                                       GetApplicationEventTarget(), 0, &refOther) == 0 && refOther != NULL,
                   "Independent owner 2 registers ISO OEM 0x0A hotkey");
             uint32_t hidOther = _scion_hotkey_host_id(refOther);
 
             CHECK(UnregisterEventHotKey(refA) == 0, "Unregister A2 before replacing with B");
-            CHECK(RegisterEventHotKey(0x25u, kCarbonControl | kCarbonOption, pack_hkid(0x41414141u, 3),
+            CHECK(RegisterEventHotKey(0x25u, kPrimaryMods, pack_hkid(0x41414141u, 3),
                                       GetApplicationEventTarget(), 0, &refB) == 0 && refB != NULL,
                   "Register B (0x25, Ctrl+Opt) succeeds");
             uint32_t hidB = _scion_hotkey_host_id(refB);
@@ -236,7 +248,7 @@ int main(int argc, char **argv) {
             CHECK(UnregisterEventHotKey(refB) == 0, "Unregister B before returning to A");
             CHECK(_scion_ui(kUI_TEST, 6, hidB, 0, 0, 0) == 0, "B is gone from host");
             refA = NULL;
-            CHECK(RegisterEventHotKey(0x29u, kCarbonControl | kCarbonOption, pack_hkid(0x41414141u, 4),
+            CHECK(RegisterEventHotKey(0x29u, kPrimaryMods, pack_hkid(0x41414141u, 4),
                                       GetApplicationEventTarget(), 0, &refA) == 0 && refA != NULL,
                   "Re-register A after A->B->A succeeds");
             UnregisterEventHotKey(refA);
@@ -247,7 +259,7 @@ int main(int argc, char **argv) {
             uint32_t keys[3] = { 0x29u, 0x25u, 0x2Au };
             for (int i = 0; i < 25; i++) {
                 void *r1 = NULL;
-                if (RegisterEventHotKey(keys[i % 3], kCarbonControl | kCarbonOption, pack_hkid(0x4C4F4F50u, (uint32_t)(i + 1)),
+                if (RegisterEventHotKey(keys[i % 3], kPrimaryMods, pack_hkid(0x4C4F4F50u, (uint32_t)(i + 1)),
                                         GetApplicationEventTarget(), 0, &r1) != 0 || !r1) { loopOk = 0; break; }
                 uint32_t h1 = _scion_hotkey_host_id(r1);
                 if (UnregisterEventHotKey(r1) != 0) { loopOk = 0; break; }
@@ -262,7 +274,7 @@ int main(int argc, char **argv) {
         {
             void *gRef = NULL;
             if (hostHK) {
-                CHECK(RegisterEventHotKey(0x25u, kCarbonControl | kCarbonOption, pack_hkid(0x4D4F4E31u, 1),
+                CHECK(RegisterEventHotKey(0x25u, kPrimaryMods, pack_hkid(0x4D4F4E31u, 1),
                                           GetApplicationEventTarget(), 0, &gRef) == 0,
                       "global hotkey active during local monitor test");
             }
@@ -298,8 +310,8 @@ int main(int argc, char **argv) {
             NSDictionary *opts = @{ NSValueTransformerNameBindingOption: NSKeyedUnarchiveFromDataTransformerName };
             [owner bind:@"combo" toObject:udc withKeyPath:@"values.ShortcutKey" options:opts];
 
-            ScionTestCombo *comboA = [[ScionTestCombo alloc] initWithKey:0x29u mods:kCarbonControl | kCarbonOption];
-            ScionTestCombo *comboB = [[ScionTestCombo alloc] initWithKey:0x25u mods:kCarbonControl | kCarbonOption];
+            ScionTestCombo *comboA = [[ScionTestCombo alloc] initWithKey:0x29u mods:kPrimaryMods];
+            ScionTestCombo *comboB = [[ScionTestCombo alloc] initWithKey:0x25u mods:kPrimaryMods];
 
             /* Set A via controller values (reverse transform -> NSData -> NSUserDefaults -> KVO -> owner) */
             NSData *dataA = [vt reverseTransformedValue:comboA];
