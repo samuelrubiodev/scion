@@ -372,16 +372,25 @@ static A handle_hotkey_op(A a, A b, A c, A d) {
 
     if (op == 0) {
         bool had = false;
+        size_t active_before = 0, active_after = 0;
         {
             std::lock_guard<std::mutex> lk(st.mu);
+            active_before = st.active.size();
             had = (st.active.erase(id) > 0);
+            active_after = st.active.size();
+            for (auto it = st.fired.begin(); it != st.fired.end(); ) {
+                if (*it == id) it = st.fired.erase(it);
+                else ++it;
+            }
         }
+        LRESULT unreg_ok = 0;
         HWND hw = g_hk_hwnd.load(std::memory_order_acquire);
         if (had && hw && !st.shutting_down.load(std::memory_order_acquire)) {
-            SendMessageW(hw, WM_HK_UNREG, static_cast<WPARAM>(id), 0);
+            unreg_ok = SendMessageW(hw, WM_HK_UNREG, static_cast<WPARAM>(id), 0);
         }
         if (kb_diag_on()) {
-            fprintf(stderr, "[kb-diag] host hotkey unregister id=%u had=%d\n", id, had ? 1 : 0);
+            fprintf(stderr, "[kb-diag] host hotkey unregister id=%u had=%d win32_ok=%lld active=%zu->%zu\n",
+                    id, had ? 1 : 0, static_cast<long long>(unreg_ok), active_before, active_after);
             fflush(stderr);
         }
         return had ? 1 : 0;
@@ -418,13 +427,15 @@ static A handle_hotkey_op(A a, A b, A c, A d) {
             }
             return 0;
         }
+        size_t active_after = 0;
         {
             std::lock_guard<std::mutex> lk(st.mu);
             st.active[id] = { mac_key, ui_mods };
+            active_after = st.active.size();
         }
         if (kb_diag_on()) {
-            fprintf(stderr, "[kb-diag] host RegisterHotKey ok id=%u mac_key=0x%x vk=0x%x mods=0x%x\n",
-                    id, mac_key, vk, req.mods);
+            fprintf(stderr, "[kb-diag] host RegisterHotKey ok id=%u mac_key=0x%x vk=0x%x mods=0x%x active=%zu\n",
+                    id, mac_key, vk, req.mods, active_after);
             fflush(stderr);
         }
         return 1;
@@ -1016,13 +1027,20 @@ static A handle_hotkey_op(A a, A b, A c, A d) {
     if (op == 0) {
         ActiveHotKey old{};
         bool had = false;
+        size_t active_before = 0, active_after = 0;
         {
             std::lock_guard<std::mutex> lk(st.mu);
+            active_before = st.active.size();
             auto it = st.active.find(id);
             if (it != st.active.end()) {
                 old = it->second;
                 st.active.erase(it);
                 had = true;
+            }
+            active_after = st.active.size();
+            for (auto fit = st.fired.begin(); fit != st.fired.end(); ) {
+                if (*fit == id) fit = st.fired.erase(fit);
+                else ++fit;
             }
             if (had && g_x11_hk_dpy && !st.shutting_down.load(std::memory_order_acquire)) {
                 Window root = DefaultRootWindow(g_x11_hk_dpy);
@@ -1032,6 +1050,11 @@ static A handle_hotkey_op(A a, A b, A c, A d) {
                 }
                 XFlush(g_x11_hk_dpy);
             }
+        }
+        if (kb_diag_on()) {
+            fprintf(stderr, "[kb-diag] host XUngrabKey id=%u had=%d active=%zu->%zu\n",
+                    id, had ? 1 : 0, active_before, active_after);
+            fflush(stderr);
         }
         return had ? 1 : 0;
     }
