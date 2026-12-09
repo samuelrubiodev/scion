@@ -48,6 +48,7 @@ enum {
     UI_HOTKEY,           /* id (> 0), op (1 register, 0 unregister, 2 poll fired id), mac_keycode, ui_modifiers -> 1/id ok, 0 conflict/none, -1 invalid, -2 unsupported */
     UI_KEYBOARD,         /* op (0 query active MwKeyLayoutInfo*, 1 translate MwKeyTranslate*, 2 query ASCII-capable MwKeyLayoutInfo*) -> 1 ok, 0 fail/unavailable, -1 invalid */
     UI_MEM_STATS,        /* MwMemStats *out -> 1 ok, 0 unsupported */
+    UI_MEMBARRIER,       /* op (0 execute, 1 query_only) -> 1 process-wide barrier active, 0 fallback needed */
     UI_OP_COUNT
 };
 

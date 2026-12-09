@@ -1,8 +1,24 @@
 // objc_msgSend family for arm64 (Mach-O). Same global cache layout as x86_64.
     .text
 .macro LOOKUP
-    adrp x9, __scion_objc_cache@PAGE
-    ldr x9, [x9, __scion_objc_cache@PAGEOFF]
+    mrs x15, tpidrro_el0
+    cbz x15, 4f
+    ldr x15, [x15, #968]
+    cbz x15, 4f
+    ldr x9, [x15]
+    cbnz x9, 5f
+    adrp x14, __scion_objc_cache_epoch@PAGE
+    add x14, x14, __scion_objc_cache_epoch@PAGEOFF
+    ldar x9, [x14]
+    lsl x9, x9, #1
+    orr x9, x9, #1
+    str x9, [x15]
+    adrp x14, __scion_objc_cache_need_fence@PAGE
+    ldr w9, [x14, __scion_objc_cache_need_fence@PAGEOFF]
+    cbnz w9, 8f
+6:  adrp x14, __scion_objc_cache@PAGE
+    add x14, x14, __scion_objc_cache@PAGEOFF
+    ldar x9, [x14]
     ldr x10, [x9]
     lsr x11, x16, #4
     eor x11, x11, x1, lsr #3
@@ -17,11 +33,19 @@
     cmp x13, x1
     b.ne 2f
     ldr x17, [x12, #48]
-    br x17
+    cbz x15, 7f
+    stlr xzr, [x15]
+7:  br x17
 2:  add x11, x11, #1
     and x11, x11, x10
     b 1b
-3:  stp x29, x30, [sp, #-16]!
+5:  mov x15, #0
+    b 6b
+8:  dmb ish
+    b 6b
+3:  cbz x15, 4f
+    stlr xzr, [x15]
+4:  stp x29, x30, [sp, #-16]!
     mov x29, sp
     sub sp, sp, #208
     stp x0, x1, [sp, #0]

@@ -4,7 +4,22 @@
     .text
 .macro LOOKUP selfreg, selreg
     pushq %rax
-    movq \selreg, %rax
+    pushq %rcx
+    movq __scion_objc_tsd_off(%rip), %r11
+    movq %gs:(%r11), %rcx
+    testq %rcx, %rcx
+    jz 4f
+    movq 968(%rcx), %rcx
+    testq %rcx, %rcx
+    jz 4f
+    cmpq $0, (%rcx)
+    jne 5f
+    movq __scion_objc_cache_epoch(%rip), %rax
+    leaq 1(%rax,%rax), %rax
+    movq %rax, (%rcx)
+    cmpl $0, __scion_objc_cache_need_fence(%rip)
+    jne 8f
+6:  movq \selreg, %rax
     shrq $3, %rax
     movq %r10, %r11
     shrq $4, %r11
@@ -19,12 +34,24 @@
     cmpq \selreg, 40(%r11,%rax)
     jne 2f
     movq 48(%r11,%rax), %r11
+    testq %rcx, %rcx
+    jz 7f
+    movq $0, (%rcx)
+7:  popq %rcx
     popq %rax
     jmpq *%r11
 2:  addq $32, %rax
     andq 8(%r11), %rax
     jmp 1b
-3:  subq $192, %rsp
+5:  xorl %ecx, %ecx
+    jmp 6b
+8:  lock orq $0, (%rsp)
+    jmp 6b
+3:  testq %rcx, %rcx
+    jz 4f
+    movq $0, (%rcx)
+4:  popq %rcx
+    subq $192, %rsp
     movq %rdi, 0(%rsp)
     movq %rsi, 8(%rsp)
     movq %rdx, 16(%rsp)

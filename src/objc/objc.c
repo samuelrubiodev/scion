@@ -144,31 +144,14 @@ const char *sel_getName(SEL s) { return s ? s : "<null selector>"; }
 BOOL sel_isEqual(SEL a, SEL b) { return a == b; }
 static SEL S(const char *n) { return sel_registerName(n); }
 
-/* ===================================================================== method cache probed by objc_msgSend */
-struct centry { Class isa; SEL sel; IMP imp; void *pad; };            /* 32 bytes: asm scales the index by 32 */
-struct ctable { size_t mask, maskshift, used, pad; struct centry e[]; }; /* entries at +32 */
-struct ctable *_scion_objc_cache;
-static struct ctable *new_ctable(size_t n) { struct ctable *t = calloc(1, sizeof *t + n * sizeof(struct centry)); t->mask = n - 1; t->maskshift = (n - 1) << 5; return t; }
-static size_t cidx(Class c, SEL s, size_t mask) { return (((uintptr_t)c >> 4) ^ ((uintptr_t)s >> 3)) & mask; }
-static void cache_fill(Class c, SEL s, IMP imp) {
-    struct ctable *t = _scion_objc_cache;
-    if ((t->used + 1) * 4 > (t->mask + 1) * 3) { /* grow: build a fresh table, publish, leak the old one */
-        struct ctable *n = new_ctable((t->mask + 1) * 2);
-        for (size_t i = 0; i <= t->mask; i++) if (t->e[i].isa) {
-            size_t j = cidx(t->e[i].isa, t->e[i].sel, n->mask);
-            while (n->e[j].isa) j = (j + 1) & n->mask;
-            n->e[j] = t->e[i]; n->used++;
-        }
-        __atomic_store_n(&_scion_objc_cache, n, __ATOMIC_RELEASE);
-        t = n;
-    }
-    size_t j = cidx(c, s, t->mask);
-    for (; t->e[j].isa; j = (j + 1) & t->mask) if (t->e[j].isa == c && t->e[j].sel == s) return;
-    t->e[j].imp = imp; t->e[j].sel = s;
-    __atomic_store_n(&t->e[j].isa, c, __ATOMIC_RELEASE); /* entries are published once and never change */
-    t->used++;
-}
-static void cache_flush(void) { __atomic_store_n(&_scion_objc_cache, new_ctable((_scion_objc_cache->mask + 1)), __ATOMIC_RELEASE); }
+/* ===================================================================== method cache (implemented in cache.c) */
+void _scion_objc_cache_init(void);
+void _scion_objc_cache_reader_ensure(void);
+uint64_t _scion_objc_cache_flush_seq(void);
+void _scion_objc_cache_fill(Class c, SEL s, IMP imp, uint64_t expected_flush_seq);
+void _scion_objc_cache_flush(void);
+static void cache_fill(Class c, SEL s, IMP imp, uint64_t seq) { _scion_objc_cache_fill(c, s, imp, seq); }
+static void cache_flush(void) { _scion_objc_cache_flush(); }
 
 /* ===================================================================== classes */
 static struct strmap classes;
@@ -292,11 +275,13 @@ static void initialize_class(Class c) {
 
 extern void _objc_msgForward(void);
 IMP _scion_objc_lookup(id self, SEL sel, Class cls) {
+    _scion_objc_cache_reader_ensure();
     if (!cls) return (IMP)_objc_msgForward;
     /* first message to a class goes to its metaclass: realize the class itself too (categories, +initialize) */
     if (IS_META(cls) && self && self->isa == cls) realize((Class)self);
     realize(cls);
     initialize_class(cls);
+    uint64_t fseq = _scion_objc_cache_flush_seq();
     IMP imp = find_method(cls, sel);
     static int trace = -1;   /* SCION_TRACE_MSG=1: the first send of each selector to each class (a cache miss) */
     if (trace < 0) trace = getenv("SCION_TRACE_MSG") != 0;
@@ -305,10 +290,13 @@ IMP _scion_objc_lookup(id self, SEL sel, Class cls) {
         int meta = IS_META(cls);
         SEL r = S(meta ? "resolveClassMethod:" : "resolveInstanceMethod:");
         IMP ri = find_method(meta ? cls : cls->isa, r);
-        if (ri && sel != r && ((BOOL(*)(id, SEL, SEL))ri)(meta ? (id)cls->rw->nonmeta : (id)cls, r, sel)) imp = find_method(cls, sel);
+        if (ri && sel != r && ((BOOL(*)(id, SEL, SEL))ri)(meta ? (id)cls->rw->nonmeta : (id)cls, r, sel)) {
+            fseq = _scion_objc_cache_flush_seq();
+            imp = find_method(cls, sel);
+        }
     }
     if (!imp) return (IMP)_objc_msgForward;
-    cache_fill(cls, sel, imp);
+    cache_fill(cls, sel, imp, fseq);
     return imp;
 }
 /* message forwarding: -forwardingTargetForSelector:, else -forwardInvocation: through Foundation's hook (which makes an
@@ -955,17 +943,17 @@ void method_getArgumentType(struct mhandle *m, unsigned idx, char *dst, size_t n
 unsigned method_getNumberOfArguments(struct mhandle *m) { unsigned n = 0; while (m && type_at(m->types, n + 1)) n++; return n; }
 char *method_copyReturnType(struct mhandle *m) { char b[256]; method_getReturnType(m, b, sizeof b); return dup_str(b); }
 char *method_copyArgumentType(struct mhandle *m, unsigned idx) { char b[256]; method_getArgumentType(m, idx, b, sizeof b); return b[0] ? dup_str(b) : 0; }
-static void set_imp(struct mhandle *m, IMP imp) {
+static void set_imp_noflush(struct mhandle *m, IMP imp) {
     m->imp = imp;
     uint8_t *e = (uint8_t *)(m->ml + 1) + (size_t)m->idx * ml_entsize(m->ml);
     if (ml_small(m->ml)) { int32_t *o = (int32_t *)e; o[2] = (int32_t)((intptr_t)imp - (intptr_t)&o[2]); }
     else ((struct method_t *)e)->imp = imp;
-    cache_flush();
 }
+static void set_imp(struct mhandle *m, IMP imp) { set_imp_noflush(m, imp); cache_flush(); }
 IMP method_setImplementation(struct mhandle *m, IMP imp) { IMP old = m ? m->imp : 0; if (m) { lock_rt(); set_imp(m, imp); unlock_rt(); } return old; }
 void method_exchangeImplementations(struct mhandle *a, struct mhandle *b) {
     if (!a || !b) return;
-    lock_rt(); IMP ia = a->imp; set_imp(a, b->imp); set_imp(b, ia); unlock_rt();
+    lock_rt(); IMP ia = a->imp; set_imp_noflush(a, b->imp); set_imp_noflush(b, ia); cache_flush(); unlock_rt();
 }
 BOOL class_addMethod(Class c, SEL s, IMP imp, const char *types) {
     realize(c);
@@ -1102,7 +1090,7 @@ extern struct objc_class OBJC_CLASS_$___NSStackBlock, OBJC_CLASS_$___NSMallocBlo
 static void runtime_init(void) {
     if (rt_inited) return;
     rt_inited = 1;
-    _scion_objc_cache = new_ctable(4096);
+    _scion_objc_cache_init();
     pthread_key_create(&pool_key, 0);
     s_retain = S("retain"); s_release = S("release"); s_autorelease = S("autorelease"); s_dealloc = S("dealloc");
     s_alloc = S("alloc"); s_init = S("init"); s_new = S("new"); s_copy = S("copy"); s_class = S("class");
