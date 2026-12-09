@@ -1,9 +1,10 @@
-/* cache_reclamation.m — Independent functional, concurrency, and memory regression suite
- * for Objective-C method cache reclamation (both x86_64 and arm64).
+/* cache_reclamation.m — Independent functional, concurrency, fault-injection, and memory
+ * regression suite for Objective-C method cache reclamation (both x86_64 and arm64).
  * Covers: cache hit/miss, growth, swizzling, subclass invalidation, categories, dynamic
  * resolution, dynamic classes, KVO, super/stret/fpret/variadic messaging, deterministic
- * blocked-reader pinning, multi-reader/multi-writer stress, thread churn, GCD+pthread
- * stress, and 100/1000/10000 invalidation memory bounds. */
+ * blocked-reader pinning, post-writer drain on miss, OOM flush invalidation via empty
+ * sentinel, runtime membarrier failure conservative retention, multi-reader/multi-writer
+ * stress, thread churn, GCD+pthread stress, and 100/1000/10000 invalidation memory bounds. */
 #import <Foundation/Foundation.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
@@ -15,6 +16,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 struct ScionObjcCacheStats {
     uint64_t active_tables, active_capacity, active_used, active_bytes;
@@ -34,6 +36,8 @@ extern void _scion_objc_cache_stats(struct ScionObjcCacheStats *out);
 extern void _scion_objc_cache_reclaim(void);
 extern void *_scion_objc_cache_debug_enter(void);
 extern void _scion_objc_cache_debug_exit(void *token);
+extern void _scion_objc_cache_debug_fail_membarrier(int on);
+extern void _scion_objc_cache_debug_fail_alloc(int count);
 
 static int g_fail = 0;
 #define CHECK(cond, msg, ...) do { \
@@ -190,7 +194,7 @@ static void test_functional(void) {
     CHECK(obs.count == 1, "KVO stopped after removeObserver");
 }
 
-/* ---- 2. Deterministic blocked-reader pinning test ---- */
+/* ---- 2. Deterministic blocked-reader pinning & post-writer drain test ---- */
 typedef struct {
     _Atomic int pinned;
     _Atomic int release_now;
@@ -213,7 +217,7 @@ static void *pin_reader_thread(void *arg) {
         sched_yield();
     }
 
-    /* Dereference pinned table AFTER 200 concurrent invalidations: must still be valid & unpoisoned */
+    /* Dereference pinned table AFTER concurrent invalidations: must still be valid & unpoisoned */
     size_t mask_after = tbl ? *(volatile size_t *)tbl : 0;
     atomic_store_explicit(&c->observed_mask, (uintptr_t)mask_after, memory_order_release);
 
@@ -256,8 +260,7 @@ static void test_deterministic_blocked_reader(void) {
     CHECK(mask >= 4095 && (mask & (mask + 1)) == 0, "pinned table mask must be valid power-of-2-1 (got 0x%lx)",
           (unsigned long)mask);
 
-    /* Reclaim now that blocked reader exited */
-    _scion_objc_cache_reclaim();
+    /* cache_reader_dtor on thread exit already triggers drain; verify pending == 0 */
     struct ScionObjcCacheStats s_after;
     _scion_objc_cache_stats(&s_after);
     CHECK(s_after.retired_pending == 0, "all pinned tables reclaimed after reader exit (pending=%llu)",
@@ -359,7 +362,6 @@ static void test_concurrency_and_gcd(void) {
     atomic_store_explicit(&g_stress_stop, 1, memory_order_release);
     for (int i = 0; i < 4; i++) pthread_join(readers[i], NULL);
 
-    /* Restore canonical alpha/beta if even/odd count shifted (2 * 400 = 800, even) */
     _CRBase *chk = [[_CRBase alloc] init];
     if ([chk alpha] != 10) {
         method_exchangeImplementations(class_getInstanceMethod([_CRBase class], @selector(alpha)),
@@ -470,12 +472,137 @@ static void test_memory_and_growth(void) {
            (unsigned long long)sg1.retired_pending);
 }
 
+/* ---- 5. Fault injection: OOM during cache_flush must never leave stale IMPs ---- */
+static void test_alloc_failure_invalidation(void) {
+    _CRBase *b = [[_CRBase alloc] init];
+    Method ma = class_getInstanceMethod([_CRBase class], @selector(alpha));
+    Method mb = class_getInstanceMethod([_CRBase class], @selector(beta));
+
+    /* Warm cache with alpha=10, beta=20 */
+    CHECK([b alpha] == 10 && [b beta] == 20, "oom pre-warm alpha/beta");
+
+    struct ScionObjcCacheStats s0;
+    _scion_objc_cache_stats(&s0);
+
+    /* Fail next 3 table allocations: 1 for flush + 2 for subsequent cache_fill attempts */
+    _scion_objc_cache_debug_fail_alloc(3);
+    method_exchangeImplementations(ma, mb);
+
+    struct ScionObjcCacheStats s_oom;
+    _scion_objc_cache_stats(&s_oom);
+    CHECK(s_oom.active_tables == 0 && s_oom.active_capacity == 0,
+          "oom flush must switch to static empty sentinel (active=%llu cap=%llu)",
+          (unsigned long long)s_oom.active_tables, (unsigned long long)s_oom.active_capacity);
+    CHECK(s_oom.retired_pending == 0, "old table retired and freed even during OOM flush (pending=%llu)",
+          (unsigned long long)s_oom.retired_pending);
+    CHECK(s_oom.reclaimed_tables >= s0.reclaimed_tables + 1, "old table reclaimed during OOM flush");
+
+    /* Calls during ongoing OOM must immediately observe swapped IMPs (never stale) */
+    CHECK([b alpha] == 20, "oom call 1 sees swapped alpha=20");
+    CHECK([b beta] == 10, "oom call 2 sees swapped beta=10");
+
+    /* 3rd failure consumed above; next miss recovers a real cache table automatically */
+    CHECK([b alpha] == 20, "post-oom call recovers cache");
+    struct ScionObjcCacheStats s_rec;
+    _scion_objc_cache_stats(&s_rec);
+    CHECK(s_rec.active_tables == 1 && s_rec.active_capacity >= 4096,
+          "cache recovered after OOM cleared (active=%llu cap=%llu)",
+          (unsigned long long)s_rec.active_tables, (unsigned long long)s_rec.active_capacity);
+
+    /* Restore canonical alpha/beta */
+    method_exchangeImplementations(ma, mb);
+    CHECK([b alpha] == 10 && [b beta] == 20, "oom test restored alpha/beta");
+}
+
+/* ---- 6. Non-flaky real objc_msgSend microbenchmark telemetry ---- */
+static void test_msgsend_benchmark(void) {
+    _CRBase *b = [[_CRBase alloc] init];
+    for (int i = 0; i < 1000; i++) (void)[b alpha]; /* warm */
+    struct ScionObjcCacheStats s;
+    _scion_objc_cache_stats(&s);
+
+    struct timespec t0, t1;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    int acc = 0;
+    const int N = 2000000;
+    for (int i = 0; i < N; i++) {
+        acc += [b alpha];
+    }
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    CHECK(acc == N * 10, "benchmark accumulator exact");
+    double ns = (double)(t1.tv_sec - t0.tv_sec) * 1e9 + (double)(t1.tv_nsec - t0.tv_nsec);
+    printf("msgsend_bench: mode=%u calls=%d ns_per_call=%.2f\n", s.reclaim_mode, N, ns / (double)N);
+}
+
+/* ---- 7. Fault injection: runtime membarrier failure after asymmetric mode (MUST RUN LAST) ---- */
+static void test_membarrier_failure_transition(void) {
+    struct ScionObjcCacheStats s0;
+    _scion_objc_cache_stats(&s0);
+    if (s0.reclaim_mode != 1) {
+        printf("membarrier_fault_test: skipped (started in mode=%u)\n", s0.reclaim_mode);
+        return;
+    }
+
+    PinCtx ctx = {0};
+    pthread_t th;
+    CHECK(pthread_create(&th, NULL, pin_reader_thread, &ctx) == 0, "create pre-transition reader");
+    while (!atomic_load_explicit(&ctx.pinned, memory_order_acquire)) sched_yield();
+
+    Method ma = class_getInstanceMethod([_CRBase class], @selector(alpha));
+    Method mb = class_getInstanceMethod([_CRBase class], @selector(beta));
+
+    /* Inject runtime membarrier(0) failure while asymmetric reader is in flight */
+    _scion_objc_cache_debug_fail_membarrier(1);
+    method_exchangeImplementations(ma, mb);
+
+    struct ScionObjcCacheStats s_fail;
+    _scion_objc_cache_stats(&s_fail);
+    CHECK(s_fail.reclaim_mode == 2, "runtime membarrier failure switches future readers to fence mode (got %u)",
+          s_fail.reclaim_mode);
+    CHECK(s_fail.retention_reason == 2, "retention_reason is barrier_unavailable (got %u)",
+          s_fail.retention_reason);
+    CHECK(s_fail.retired_pending >= 1, "retired table conservatively retained on barrier failure (pending=%llu)",
+          (unsigned long long)s_fail.retired_pending);
+
+    /* Release pre-transition reader and join (runs cache_reader_dtor) */
+    atomic_store_explicit(&ctx.release_now, 1, memory_order_release);
+    pthread_join(th, NULL);
+    uintptr_t mask = atomic_load_explicit(&ctx.observed_mask, memory_order_acquire);
+    CHECK(mask >= 4095 && (mask & (mask + 1)) == 0,
+          "pre-transition reader safely dereferenced table (mask=0x%lx)", (unsigned long)mask);
+
+    /* Perform 5 more flushes + explicit reclaim: sticky latch must prevent ANY premature reclamation */
+    uint64_t reclaimed_at_fail = s_fail.reclaimed_tables;
+    for (int i = 0; i < 5; i++) {
+        method_exchangeImplementations(ma, mb);
+    }
+    _scion_objc_cache_reclaim();
+
+    struct ScionObjcCacheStats s_post;
+    _scion_objc_cache_stats(&s_post);
+    CHECK(s_post.reclaimed_tables == reclaimed_at_fail,
+          "no tables prematurely reclaimed after runtime membarrier failure (before=%llu after=%llu)",
+          (unsigned long long)reclaimed_at_fail, (unsigned long long)s_post.reclaimed_tables);
+    CHECK(s_post.retired_pending >= 6,
+          "all 6 post-failure tables conservatively retained (pending=%llu)",
+          (unsigned long long)s_post.retired_pending);
+    CHECK(s_post.retention_reason == 2, "retention_reason remains barrier_unavailable (got %u)",
+          s_post.retention_reason);
+
+    _scion_objc_cache_debug_fail_membarrier(0);
+    printf("membarrier_fault_test: OK (retained=%llu mode=%u reason=%u)\n",
+           (unsigned long long)s_post.retired_pending, s_post.reclaim_mode, s_post.retention_reason);
+}
+
 int main(void) {
     @autoreleasepool {
         test_functional();
         test_deterministic_blocked_reader();
         test_concurrency_and_gcd();
         test_memory_and_growth();
+        test_alloc_failure_invalidation();
+        test_msgsend_benchmark();
+        test_membarrier_failure_transition();
     }
     if (g_fail == 0) {
         printf("CACHE RECLAMATION OK\n");
