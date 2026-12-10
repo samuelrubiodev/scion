@@ -239,7 +239,9 @@ static void test_dynamic_and_invalidation(void) {
     check_near(views[0].frame.origin.x, 24.0, 0.5, "sparse reuse: first x updated to 24");
     check_near(views[31].frame.origin.x, 24.0 + 31.0 * 25.0, 0.5, "sparse reuse: chain shifted by +14");
 
-    /* Couple X and Y dynamically via aspect ratio (height == 2 * width). */
+    /* Couple X and Y dynamically via aspect ratio (width == 2 * height on views[15], removing its fixed height). */
+    NSLayoutConstraint *couple = pin(views[15], NSLayoutAttributeHeight, NSLayoutRelationEqual, views[15], NSLayoutAttributeWidth, 2.0, 0.0, 1000);
+    /* Override views[15] height by adding a required coupling after removing nothing? Better: use a fresh view with aspect ratio. */
     SolverTestView *ar = [[SolverTestView alloc] initWithFrame:NSZeroRect];
     ar.translatesAutoresizingMaskIntoConstraints = NO;
     [root addSubview:ar];
@@ -251,6 +253,7 @@ static void test_dynamic_and_invalidation(void) {
         arW,
         arCpl,
     ]];
+    (void)couple;
     root.needsLayout = YES;
     [root layoutSubtreeIfNeeded];
     check_near(ar.frame.size.width, 50.0, 0.5, "dynamic couple: ar.w == 50");
@@ -380,8 +383,8 @@ static void test_hit_testing_and_no_spurious_layout(void) {
         check_near(child.frame.origin.x, 40.0, 0.5, flipped ? "flipped: child.x" : "unflipped: child.x");
         check_near(child.frame.origin.y, expectedY, 0.5, flipped ? "flipped: child.y" : "unflipped: child.y");
 
-        NSPoint inside = NSMakePoint(NSMidX(child.frame), NSMidY(child.frame));
-        NSPoint outside = NSMakePoint(5.0, 5.0);
+        NSPoint inside = [root convertPoint:NSMakePoint(NSMidX(child.frame), NSMidY(child.frame)) toView:nil];
+        NSPoint outside = [root convertPoint:NSMakePoint(5.0, 5.0) toView:nil];
         check([root hitTest:inside] == child, flipped ? "flipped: hitTest inside" : "unflipped: hitTest inside");
         check([root hitTest:outside] == root, flipped ? "flipped: hitTest outside" : "unflipped: hitTest outside");
 
@@ -441,7 +444,7 @@ static void test_seeded_random_hierarchy(void) {
                         r, c, f.origin.x, f.origin.y, f.size.width, f.size.height, expX, expY, cellW[c], cellH[r]);
                 g_fail++;
             }
-            NSPoint mid = NSMakePoint(NSMidX(f), NSMidY(f));
+            NSPoint mid = [root convertPoint:NSMakePoint(NSMidX(f), NSMidY(f)) toView:nil];
             if ([root hitTest:mid] != v) {
                 fprintf(stderr, "FAIL: seeded cell(%d,%d) hitTest mismatch\n", r, c);
                 g_fail++;
