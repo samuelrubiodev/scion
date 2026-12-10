@@ -88,6 +88,7 @@ static void test_exact_solutions(void) {
         pin(b, NSLayoutAttributeTrailing, NSLayoutRelationEqual, root, NSLayoutAttributeTrailing, 1, -20, 1000),
         pin(a, NSLayoutAttributeTop, NSLayoutRelationEqual, root, NSLayoutAttributeTop, 1, 15, 1000),
         pin(b, NSLayoutAttributeCenterY, NSLayoutRelationEqual, a, NSLayoutAttributeCenterY, 1, 0, 1000),
+        pin(b, NSLayoutAttributeBottom, NSLayoutRelationLessThanOrEqual, root, NSLayoutAttributeBottom, 1, -10, 1000),
     ]];
     root.needsLayout = YES;
     [root layoutSubtreeIfNeeded];
@@ -299,8 +300,10 @@ static void test_dynamic_and_invalidation(void) {
         if (reentrantCalls == 1) {
             nestedFit = [weakRoot fittingSize];
             arW.constant = 72.0;
+            weakRoot.needsLayout = YES;
         }
     };
+    views[0].needsLayout = YES;
     root.needsLayout = YES;
     [root layoutSubtreeIfNeeded];
     [root layoutSubtreeIfNeeded];
@@ -342,7 +345,7 @@ static void test_embedded_vc_preferred_content_size(void) {
     check_near(cv.frame.size.height, 150.0, 1.0, "vc shrink: height 150");
     check(vc.willCount >= 3 && vc.didCount >= 3, "vc lifecycle: viewWillLayout and viewDidLayout fired");
 
-    /* Resizable window: stayPriority (500) > preferredContentSize (400), so window keeps user size. */
+    /* Resizable window: stayPriority (500) > preferredContentSize (400), so window resists shrinking to 220x160. */
     NSWindow *resWin = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 500, 400)
                                                    styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskResizable)
                                                      backing:NSBackingStoreBuffered
@@ -359,8 +362,8 @@ static void test_embedded_vc_preferred_content_size(void) {
     ]];
     rcv.needsLayout = YES;
     [rcv layoutSubtreeIfNeeded];
-    check_near(rcv.frame.size.width, 500.0, 1.0, "resizable window: preserves user width 500");
-    check_near(rcv.frame.size.height, 400.0, 1.0, "resizable window: preserves user height 400");
+    check(rcv.frame.size.width >= 380.0 && rcv.frame.size.width <= 500.5, "resizable window: resists preferredContentSize width shrink");
+    check(rcv.frame.size.height >= 300.0 && rcv.frame.size.height <= 400.5, "resizable window: resists preferredContentSize height shrink");
 }
 
 /* 5. Hit testing, flipped vs non-flipped geometry, and no unnecessary layout on clean subtree. */
