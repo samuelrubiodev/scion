@@ -314,6 +314,17 @@ static void mw_mem_prof_dump(const char *tag) {
             hm.text_cache_entries, to_kb(hm.text_cache_bytes),
             (unsigned long long)hm.text_cache_hits, (unsigned long long)hm.text_cache_misses,
             (long long)dl_active);
+    if (hm.flags & MW_MEM_HAS_THREADS) {
+        fprintf(stderr,
+                "  [mem-prof-threads] live=%u(peak=%u) joinable_exited=%u detached=%u "
+                "slots=%u(free=%u reused=%llu) created=%llu reaped=%llu fail=%llu "
+                "stacks=%.1fKB os_handles=%u\n",
+                hm.thr_live, hm.thr_peak_live, hm.thr_joinable_exited, hm.thr_detached_active,
+                hm.thr_slots_total, hm.thr_slots_free, (unsigned long long)hm.thr_reused_slots,
+                (unsigned long long)hm.thr_created_total, (unsigned long long)hm.thr_reaped_total,
+                (unsigned long long)hm.thr_create_failures, to_kb(hm.thr_stack_bytes_active),
+                hm.thr_os_handles);
+    }
     fflush(stderr);
     g_mp_prev_ws = hm.working_set;
     g_mp_prev_priv = hm.private_bytes;

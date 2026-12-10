@@ -133,3 +133,4 @@ size_t arm64_alias_count();
 int arm64_thread_ctl(struct gthread *t, int op, int flavor, void *state);   /* mach thread_suspend/resume/get/set_state */
 bool arm64_thread_peek(struct gthread *t, struct darm_state *st, bool *hostcall, uint64_t *callbacks, uint64_t *code_reads);
 void arm64_mem_stats(void *mw_mem_stats_out);
+void host_thread_mem_stats(void *mw_mem_stats_out);

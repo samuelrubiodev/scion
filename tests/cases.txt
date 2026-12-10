@@ -58,6 +58,7 @@ ObjC/Foundation memory lifecycle {arch} | MEM LIFECYCLE OK     | 0   | - | mem_l
 Multithreaded atomics, ObjC, GCD overcommit {arch} | MT ATOMICS OK        | 0   | - | mt_atomics_{arch}
 ObjC method cache reclamation {arch}               | CACHE RECLAMATION OK | 0   | - | cache_reclamation_{arch}
 ObjC cache reclamation (poison+fence) {arch}       | CACHE RECLAMATION OK | 0   | SCION_CACHE_POISON=1 SCION_CACHE_FORCE_FENCE=1 | cache_reclamation_{arch}
+Host thread lifecycle and reclamation {arch}       | THREAD LIFECYCLE OK  | 0   | - | thread_lifecycle_{arch}
 AppKit memory, rendering, tracking and idle {arch} | PERF MEM OK          | 0   | - | perf_mem_{arch}
 AppKit framework integration, subclasses and swizzling {arch} | FRAMEWORK INTEGRATION OK | 0   | - | framework_integration_{arch}
 CoreText, rich text {arch}         | CORETEXT OK          | 0   | - | coretext_{arch}

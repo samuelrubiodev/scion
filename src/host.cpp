@@ -6,6 +6,7 @@
  *  - hostcalls: Win32 implementation of the narrow interface in hostcalls.h
  */
 #include "scion.h"
+#include "uibridge.h"
 #include "backtrace.h"
 #include "metal/mtlbridge.h"
 #include <bcrypt.h>
@@ -656,19 +657,59 @@ static LONG CALLBACK guest_veh(PEXCEPTION_POINTERS ep) {
 /* signal another guest thread (Go: SIGURG preemption). x86_64: only if it is running guest code right now. */
 /* Signals can only be injected while the target executes guest code; otherwise they wait in a queue
  * that a pump thread retries every millisecond (Go never re-sends a preemption signal still pending). */
+/* Refcounted host-side control block for every guest thread (Windows).
+ * State machine: NEW -> STARTING -> RUNNING -> EXITING -> TERMINATED_JOINABLE / TERMINATED_DETACHED -> REAPED.
+ * Lock order: g_pendmu -> g_thrmu (never acquire g_pendmu while holding g_thrmu).
+ * HANDLE is closed and struct gthread is VirtualFree'd strictly once in ht_unref when refs drops to 0. */
+enum HostThreadState {
+    THR_NEW = 0,
+    THR_STARTING,
+    THR_RUNNING,
+    THR_EXITING,
+    THR_TERMINATED_JOINABLE,
+    THR_TERMINATED_DETACHED,
+    THR_REAPED
+};
+struct HostThread {
+    std::atomic<uint32_t> refs{1};
+    std::atomic<bool> os_exited{false};
+    struct gthread *gt = nullptr;
+    HANDLE win_handle = nullptr;
+    uint32_t slot = 0;
+    uint64_t gen = 0;
+    uint64_t ret_val = 0;
+    uint64_t stack_bytes = 0;
+    HostThreadState state = THR_NEW;
+    bool detached = false;
+    bool joiner_claimed = false;
+    bool is_main = false;
+};
+static inline void ht_ref(HostThread *h) { h->refs.fetch_add(1, std::memory_order_relaxed); }
+static inline void ht_unref(HostThread *h) {
+    if (!h) return;
+    if (h->refs.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+        if (h->win_handle) { CloseHandle(h->win_handle); h->win_handle = nullptr; }
+        if (h->gt) { VirtualFree(h->gt, 0, MEM_RELEASE); h->gt = nullptr; }
+        delete h;
+    }
+}
+static HostThread *ht_acquire_by_gt(struct gthread *t);
 static std::mutex g_pendmu;
-static std::vector<std::pair<struct gthread *, int>> g_pend;
+static std::vector<std::pair<HostThread *, int>> g_pend;
 static HANDLE g_pump_ev;
-static bool try_inject_x86(struct gthread *t, int sig) {
+static bool try_inject_x86(HostThread *ht, int sig) {
+    if (!ht || ht->os_exited.load(std::memory_order_acquire)) return true; /* thread exited: drop */
+    struct gthread *t = ht->gt;
+    HANDLE h = ht->win_handle;
+    if (!t || !h) return true;
     /* POSIX blocks a signal while its handler runs: never nest an async frame inside an unfinished one.
      * ponytail: a handler that siglongjmps out leaves in_handler set (async signals then stay queued);
      * track the full signal mask if a real program needs that. */
     if (t->in_handler > 0) return false;
-    HANDLE h = (HANDLE)t->handle;
     if (SuspendThread(h) == (DWORD)-1) return true; /* thread gone: drop */
     CONTEXT c; c.ContextFlags = CONTEXT_ALL;
     bool done = false;
-    if (t->in_handler == 0 && GetThreadContext(h, &c) && guest_pc(c.Rip)) {
+    if (!ht->os_exited.load(std::memory_order_acquire) && t->in_handler == 0 && GetThreadContext(h, &c) && guest_pc(c.Rip)) {
         if (redirect_x86(&c, sig, 0, 0, t)) {
             if (!SetThreadContext(h, &c)) { t->in_handler--; TRACE("SetThreadContext failed (%lu)\n", GetLastError()); ResumeThread(h); return false; }
             TRACE("signal %d injected into thread %llu rip=%llx\n", sig, (unsigned long long)t->tid, (unsigned long long)c.Rip);
@@ -681,19 +722,29 @@ static bool try_inject_x86(struct gthread *t, int sig) {
 static DWORD WINAPI signal_pump(void *) {
     for (;;) {
         WaitForSingleObject(g_pump_ev, 1);
-        std::lock_guard<std::mutex> l(g_pendmu);
-        for (size_t i = 0; i < g_pend.size();)
-            if (try_inject_x86(g_pend[i].first, g_pend[i].second)) g_pend.erase(g_pend.begin() + i); else i++;
+        std::vector<HostThread *> to_drop;
+        {
+            std::lock_guard<std::mutex> l(g_pendmu);
+            for (size_t i = 0; i < g_pend.size();) {
+                if (try_inject_x86(g_pend[i].first, g_pend[i].second)) {
+                    to_drop.push_back(g_pend[i].first);
+                    g_pend.erase(g_pend.begin() + i);
+                } else i++;
+            }
+        }
+        for (HostThread *h : to_drop) ht_unref(h);
     }
 }
 static A hc_tkill(A tp, A sig, A, A, A, A) {
-    struct gthread *t = (struct gthread *)tp;
-    if (!t || !t->handle) return -3; /* ESRCH */
-    if (g_guest_arm) { arm64_signal(t, (int)sig); return 0; }
+    if (sig <= 0 || sig >= 64) return -D_EINVAL;
+    HostThread *ht = ht_acquire_by_gt((struct gthread *)tp);
+    if (!ht) return -D_ESRCH;
+    if (ht->os_exited.load(std::memory_order_acquire)) { ht_unref(ht); return -D_ESRCH; }
+    if (g_guest_arm) { arm64_signal(ht->gt, (int)sig); ht_unref(ht); return 0; }
     std::lock_guard<std::mutex> l(g_pendmu);
-    if (try_inject_x86(t, (int)sig)) return 0;
+    if (try_inject_x86(ht, (int)sig)) { ht_unref(ht); return 0; }
     if (!g_pump_ev) { g_pump_ev = CreateEventW(nullptr, FALSE, FALSE, nullptr); CloseHandle(CreateThread(nullptr, 0, signal_pump, nullptr, 0, nullptr)); }
-    g_pend.push_back({t, (int)sig});
+    g_pend.push_back({ht, (int)sig}); /* transfers ht ref into g_pend */
     SetEvent(g_pump_ev);
     return 0;
 }
@@ -832,18 +883,103 @@ hostfn g_hc[HC_COUNT] = {
 };
 
 static std::mutex g_thrmu;
-static std::vector<struct gthread *> g_threads; /* mach thread port = 0x1000 + index */
-static struct gthread *alloc_gthread() {
+static std::vector<HostThread *> g_threads; /* mach thread port = 0x1000 + slot; slot 0 = main thread (never recycled) */
+static std::vector<uint32_t> g_free_slots;
+static std::unordered_map<struct gthread *, HostThread *> g_live_threads;
+static uint64_t g_next_gen = 1;
+static uint32_t g_thr_live = 0, g_thr_joinable_exited = 0, g_thr_detached_active = 0, g_thr_peak_live = 0;
+static uint64_t g_thr_created_total = 0, g_thr_reaped_total = 0, g_thr_reused_slots = 0, g_thr_create_failures = 0;
+static uint64_t g_thr_stack_bytes_active = 0;
+
+static HostThread *alloc_gthread(bool is_main = false, bool detached = false) {
     struct gthread *t = (struct gthread *)VirtualAlloc(nullptr, sizeof(struct gthread), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    if (!t) {
+        std::lock_guard<std::mutex> l(g_thrmu);
+        g_thr_create_failures++;
+        return nullptr;
+    }
+    HostThread *h = new HostThread;
+    h->gt = t;
+    h->detached = detached;
+    h->is_main = is_main;
+    h->state = THR_NEW;
     t->tsd[0] = (uint64_t)t; /* Darwin: slot 0 = pthread self */
+    t->handle = (uint64_t)h;
     std::lock_guard<std::mutex> l(g_thrmu);
-    t->port = 0x1000 + (uint32_t)g_threads.size();
-    g_threads.push_back(t);
-    return t;
+    uint32_t slot;
+    if (!is_main && !g_free_slots.empty()) {
+        slot = g_free_slots.back();
+        g_free_slots.pop_back();
+        g_threads[slot] = h;
+        g_thr_reused_slots++;
+    } else {
+        slot = (uint32_t)g_threads.size();
+        g_threads.push_back(h);
+    }
+    h->slot = slot;
+    h->gen = g_next_gen++;
+    t->port = 0x1000 + slot;
+    g_live_threads[t] = h;
+    return h;
 }
-static struct gthread *thread_by_port(A port) {
+static bool ht_unregister_locked(HostThread *h, bool count_reaped = true) {
+    if (!h || h->state == THR_REAPED) return false;
+    g_live_threads.erase(h->gt);
+    if (h->slot < g_threads.size() && g_threads[h->slot] == h) {
+        g_threads[h->slot] = nullptr;
+        if (!h->is_main) g_free_slots.push_back(h->slot);
+    }
+    h->state = THR_REAPED;
+    if (count_reaped) g_thr_reaped_total++;
+    return true;
+}
+static HostThread *ht_acquire_by_port(A port) {
     std::lock_guard<std::mutex> l(g_thrmu);
-    return port >= 0x1000 && port - 0x1000 < (A)g_threads.size() ? g_threads[port - 0x1000] : nullptr;
+    if (port < 0x1000 || port - 0x1000 >= (A)g_threads.size()) return nullptr;
+    HostThread *h = g_threads[(size_t)(port - 0x1000)];
+    if (!h || h->state == THR_NEW || h->state == THR_REAPED) return nullptr;
+    ht_ref(h);
+    return h;
+}
+static HostThread *ht_acquire_by_gt(struct gthread *t) {
+    if (!t) return nullptr;
+    std::lock_guard<std::mutex> l(g_thrmu);
+    auto it = g_live_threads.find(t);
+    if (it == g_live_threads.end()) return nullptr;
+    HostThread *h = it->second;
+    if (!h || h->state == THR_NEW || h->state == THR_REAPED) return nullptr;
+    ht_ref(h);
+    return h;
+}
+static std::vector<HostThread *> ht_snapshot_all() {
+    std::vector<HostThread *> out;
+    std::lock_guard<std::mutex> l(g_thrmu);
+    out.reserve(g_threads.size());
+    for (HostThread *h : g_threads) {
+        if (h && h->state != THR_NEW && h->state != THR_REAPED) { ht_ref(h); out.push_back(h); }
+    }
+    return out;
+}
+void host_thread_mem_stats(void *out_ptr) {
+    MwMemStats *o = (MwMemStats *)out_ptr;
+    if (!o) return;
+    o->flags |= MW_MEM_HAS_THREADS;
+    {
+        std::lock_guard<std::mutex> l(g_thrmu);
+        o->thr_live = g_thr_live;
+        o->thr_joinable_exited = g_thr_joinable_exited;
+        o->thr_detached_active = g_thr_detached_active;
+        o->thr_slots_total = (uint32_t)g_threads.size();
+        o->thr_slots_free = (uint32_t)g_free_slots.size();
+        o->thr_peak_live = g_thr_peak_live;
+        o->thr_created_total = g_thr_created_total;
+        o->thr_reaped_total = g_thr_reaped_total;
+        o->thr_reused_slots = g_thr_reused_slots;
+        o->thr_create_failures = g_thr_create_failures;
+        o->thr_stack_bytes_active = g_thr_stack_bytes_active;
+    }
+    DWORD hc = 0;
+    if (GetProcessHandleCount(GetCurrentProcess(), &hc)) o->thr_os_handles = (uint32_t)hc;
 }
 /* SCION_PROF=1: every millisecond, where each guest thread that is using the CPU is on the host: JIT-generated code,
  * scion.exe itself (the JIT compiler and host calls) or a Windows/driver DLL. Threads whose cycle count did not move
@@ -858,8 +994,12 @@ static DWORD WINAPI prof_loop(void *) {
     std::map<HANDLE, ULONG64> last;
     for (ULONGLONG next = GetTickCount64() + 60000; g_prof_on;) {
         Sleep(1);
+        std::vector<HostThread *> snap = ht_snapshot_all();
         std::vector<HANDLE> hs{g_prof_thread};
-        { std::lock_guard<std::mutex> l(g_thrmu); for (auto *t : g_threads) if (t->handle && (HANDLE)t->handle != g_prof_thread) hs.push_back((HANDLE)t->handle); }
+        for (HostThread *ht : snap) {
+            if (!ht->os_exited.load(std::memory_order_acquire) && ht->win_handle && ht->win_handle != g_prof_thread)
+                hs.push_back(ht->win_handle);
+        }
         {
             std::lock_guard<std::mutex> l(g_prof_mu);
             for (HANDLE h : hs) {
@@ -880,6 +1020,7 @@ static DWORD WINAPI prof_loop(void *) {
                 g_prof[k]++;
             }
         }
+        for (HostThread *ht : snap) ht_unref(ht);
         if (GetTickCount64() >= next) { next += 60000; prof_report(); }
     }
     return 0;
@@ -926,23 +1067,26 @@ static A hc_safecopy(A dst, A src, A n, A need_w, A, A) {
 }
 int arm64_thread_ctl(struct gthread *t, int op, int flavor, void *state);
 static A hc_thread_ctl(A port, A op, A flavor, A state, A, A) {
-    struct gthread *t = thread_by_port(port);
-    if (!t || !t->handle) return -1; /* KERN_INVALID_ADDRESS-ish: caller maps */
-    if (g_guest_arm) return arm64_thread_ctl(t, (int)op, (int)flavor, (void *)state);
-    HANDLE h = (HANDLE)t->handle;
+    HostThread *ht = ht_acquire_by_port(port);
+    if (!ht || ht->os_exited.load(std::memory_order_acquire) || !ht->win_handle) { ht_unref(ht); return -1; }
+    if (g_guest_arm) { A r = arm64_thread_ctl(ht->gt, (int)op, (int)flavor, (void *)state); ht_unref(ht); return r; }
+    HANDLE h = ht->win_handle;
+    A res = -1;
     switch (op) {
-    case D_THREAD_SUSPEND: return SuspendThread(h) == (DWORD)-1 ? -1 : 0;
-    case D_THREAD_RESUME: return ResumeThread(h) == (DWORD)-1 ? -1 : 0;
+    case D_THREAD_SUSPEND: res = SuspendThread(h) == (DWORD)-1 ? -1 : 0; ht_unref(ht); return res;
+    case D_THREAD_RESUME: res = ResumeThread(h) == (DWORD)-1 ? -1 : 0; ht_unref(ht); return res;
     }
-    if (flavor != D_x86_THREAD_STATE64) return -4;
+    if (flavor != D_x86_THREAD_STATE64) { ht_unref(ht); return -4; }
     CONTEXT c; c.ContextFlags = CONTEXT_FULL;
-    if (!GetThreadContext(h, &c)) return -1;
+    if (!GetThreadContext(h, &c)) { ht_unref(ht); return -1; }
     uint64_t *r = (uint64_t *)state;
     uint64_t *map[] = {&c.Rax, &c.Rbx, &c.Rcx, &c.Rdx, &c.Rdi, &c.Rsi, &c.Rbp, &c.Rsp, &c.R8, &c.R9, &c.R10, &c.R11, &c.R12, &c.R13, &c.R14, &c.R15, &c.Rip};
-    if (op == D_THREAD_GET_STATE) { for (int i = 0; i < 17; i++) r[i] = *map[i]; r[17] = c.EFlags; r[18] = 0x2b; r[19] = r[20] = 0; return 0; }
+    if (op == D_THREAD_GET_STATE) { for (int i = 0; i < 17; i++) r[i] = *map[i]; r[17] = c.EFlags; r[18] = 0x2b; r[19] = r[20] = 0; ht_unref(ht); return 0; }
     for (int i = 0; i < 17; i++) *map[i] = r[i];
     c.EFlags = (DWORD)r[17];
-    return SetThreadContext(h, &c) ? 0 : -1;
+    res = SetThreadContext(h, &c) ? 0 : -1;
+    ht_unref(ht);
+    return res;
 }
 /* bind a gthread to the calling host thread; x86_64 guests run on the host stack */
 static struct gthread *enter_gthread(struct gthread *t) {
@@ -954,38 +1098,157 @@ static struct gthread *enter_gthread(struct gthread *t) {
 }
 
 /* ======================================================================= threads */
-struct ThreadStart { A start, arg, stacksize; bool arm; struct gthread *t; };
+struct ThreadStart { A start, arg, stacksize; bool arm; HostThread *ht; uint8_t *stk; };
 static DWORD WINAPI thread_entry(void *p) {
     ThreadStart ts = *(ThreadStart *)p; delete (ThreadStart *)p;
-    struct gthread *t = ts.t;
+    HostThread *ht = ts.ht;
+    struct gthread *t = ht->gt;
+    {
+        std::lock_guard<std::mutex> l(g_thrmu);
+        ht->state = THR_RUNNING;
+    }
+    uint64_t ret = 0;
     if (ts.arm) {
-        uint8_t *stk = (uint8_t *)low_alloc(ts.stacksize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-        t->stack_top = (uint64_t)(stk + ts.stacksize); t->stack_size = ts.stacksize;
+        t->stack_top = (uint64_t)(ts.stk + ts.stacksize); t->stack_size = (uint64_t)ts.stacksize;
         enter_gthread(t);
         uint64_t a[1] = {(uint64_t)ts.arg};
-        run_arm64((uint64_t)ts.start, a, 1, (uint64_t)(stk + ts.stacksize), t);
-        arm64_thread_end();
-        VirtualFree(stk, 0, MEM_RELEASE);   /* games and servers start and end threads all the time */
-        t->stack_top = 0;
+        ret = run_arm64((uint64_t)ts.start, a, 1, (uint64_t)(ts.stk + ts.stacksize), t);
     } else {
         enter_gthread(t);
-        ((SYSV void *(*)(void *))ts.start)((void *)ts.arg);
+        ret = (uint64_t)((SYSV void *(*)(void *))ts.start)((void *)ts.arg);
     }
+    {
+        std::lock_guard<std::mutex> l(g_thrmu);
+        ht->state = THR_EXITING;
+    }
+    if (ts.arm) {
+        arm64_thread_end();
+        VirtualFree(ts.stk, 0, MEM_RELEASE);
+        t->stack_top = 0;
+        t->stack_size = 0;
+    }
+    TlsSetValue(g_tls_self, nullptr);
+    bool drop_reg = false;
+    {
+        std::lock_guard<std::mutex> l(g_thrmu);
+        ht->os_exited.store(true, std::memory_order_release);
+        ht->ret_val = ret;
+        if (g_thr_live > 0) g_thr_live--;
+        if (g_thr_stack_bytes_active >= ht->stack_bytes) g_thr_stack_bytes_active -= ht->stack_bytes;
+        if (ht->detached) {
+            if (g_thr_detached_active > 0) g_thr_detached_active--;
+            ht->state = THR_TERMINATED_DETACHED;
+            drop_reg = ht_unregister_locked(ht, true);
+        } else {
+            ht->state = THR_TERMINATED_JOINABLE;
+            g_thr_joinable_exited++;
+        }
+    }
+    if (drop_reg) ht_unref(ht); /* drop registry ownership ref */
+    ht_unref(ht);               /* drop OS thread self ref -> closes HANDLE & frees gthread when refs == 0 */
     return 0;
 }
 bool g_guest_arm;
-static A hc_thread(A start, A arg, A stacksize, A, A, A) {
+static A hc_thread(A start, A arg, A stacksize, A flags, A, A) {
+    bool detached = (flags & D_THREAD_CREATE_DETACHED) != 0;
     if (stacksize < 64 * 1024) stacksize = 64 * 1024;
-    struct gthread *t = alloc_gthread();
-    ThreadStart *ts = new ThreadStart{start, arg, stacksize, g_guest_arm, t};
+    uint8_t *stk = nullptr;
+    if (g_guest_arm) {
+        stk = (uint8_t *)low_alloc((size_t)stacksize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        if (!stk) {
+            std::lock_guard<std::mutex> l(g_thrmu);
+            g_thr_create_failures++;
+            return -D_ENOMEM;
+        }
+    }
+    HostThread *ht = alloc_gthread(false, detached);
+    if (!ht) {
+        if (stk) VirtualFree(stk, 0, MEM_RELEASE);
+        return -D_ENOMEM;
+    }
+    ht_ref(ht); /* self ref held by thread_entry */
+    ThreadStart *ts = new ThreadStart{start, arg, stacksize, g_guest_arm, ht, stk};
     /* x86_64 guests run on this stack: commit it fully (Go code does not probe guard pages) */
     HANDLE h = CreateThread(nullptr, g_guest_arm ? 256 * 1024 : (SIZE_T)stacksize, thread_entry, ts, CREATE_SUSPENDED, nullptr);
-    if (!h) { delete ts; return -D_EAGAIN; }
-    t->handle = (uint64_t)h; /* ponytail: handle never closed (threads are few) */
+    if (!h) {
+        delete ts;
+        if (stk) VirtualFree(stk, 0, MEM_RELEASE);
+        bool drop_reg = false;
+        {
+            std::lock_guard<std::mutex> l(g_thrmu);
+            g_thr_create_failures++;
+            drop_reg = ht_unregister_locked(ht, false);
+        }
+        if (drop_reg) ht_unref(ht);
+        ht_unref(ht);
+        return -D_EAGAIN;
+    }
+    {
+        std::lock_guard<std::mutex> l(g_thrmu);
+        ht->win_handle = h;
+        ht->state = THR_STARTING;
+        ht->stack_bytes = (uint64_t)stacksize;
+        g_thr_created_total++;
+        g_thr_live++;
+        if (g_thr_live > g_thr_peak_live) g_thr_peak_live = g_thr_live;
+        if (detached) g_thr_detached_active++;
+        g_thr_stack_bytes_active += (uint64_t)stacksize;
+    }
+    A gt_ret = (A)ht->gt;
     ResumeThread(h);
-    return (A)t;
+    return gt_ret;
 }
-static A hc_join(A t, A, A, A, A, A) { WaitForSingleObject((HANDLE)((struct gthread *)t)->handle, INFINITE); return 0; }
+static A hc_join(A tp, A op, A out_ret, A, A, A) {
+    struct gthread *t = (struct gthread *)tp;
+    if (!t) return -D_ESRCH;
+    if (op == D_THREAD_OP_DETACH) {
+        HostThread *ht = nullptr;
+        bool drop_reg = false;
+        {
+            std::lock_guard<std::mutex> l(g_thrmu);
+            auto it = g_live_threads.find(t);
+            if (it == g_live_threads.end()) return -D_ESRCH;
+            ht = it->second;
+            if (ht->detached || ht->joiner_claimed || ht->is_main) return -D_EINVAL;
+            ht->detached = true;
+            if (ht->state == THR_TERMINATED_JOINABLE) {
+                if (g_thr_joinable_exited > 0) g_thr_joinable_exited--;
+                ht->state = THR_TERMINATED_DETACHED;
+                drop_reg = ht_unregister_locked(ht, true);
+            } else {
+                g_thr_detached_active++;
+            }
+        }
+        if (drop_reg) ht_unref(ht);
+        return 0;
+    }
+    if (op != D_THREAD_OP_JOIN) return -D_EINVAL;
+    HostThread *ht = nullptr;
+    HANDLE wh = nullptr;
+    {
+        std::lock_guard<std::mutex> l(g_thrmu);
+        auto it = g_live_threads.find(t);
+        if (it == g_live_threads.end()) return -D_ESRCH;
+        ht = it->second;
+        if (t == cur_gthread()) return -D_EDEADLK;
+        if (ht->detached || ht->joiner_claimed || ht->is_main) return -D_EINVAL;
+        ht->joiner_claimed = true;
+        ht_ref(ht);
+        wh = ht->win_handle;
+    }
+    if (wh) WaitForSingleObject(wh, INFINITE);
+    uint64_t rv = ht->ret_val;
+    bool drop_reg = false;
+    {
+        std::lock_guard<std::mutex> l(g_thrmu);
+        if (ht->state == THR_TERMINATED_JOINABLE && g_thr_joinable_exited > 0) g_thr_joinable_exited--;
+        drop_reg = ht_unregister_locked(ht, true);
+    }
+    if (drop_reg) ht_unref(ht);
+    ht_unref(ht);
+    if (out_ret) *(uint64_t *)out_ret = rv;
+    return 0;
+}
 static A hc_chdir(A path, A, A, A, A, A) { return SetCurrentDirectoryW(darwin_to_win((const char *)path, -1).c_str()) ? 0 : err_from_win(); }
 static A hc_ftruncate(A fd, A len, A, A, A, A) {
     Fd *f = fd_get(fd); if (!f || f->kind != FD_FILE) return -D_EBADF;
@@ -1053,8 +1316,16 @@ asm(".globl jump_unixthread\njump_unixthread:\n mov %rcx, %rsp\n xor %eax, %eax\
 
 static DWORD WINAPI guest_main(void *p) {
     Startup &s = *(Startup *)p;
-    struct gthread *t = enter_gthread(alloc_gthread());
-    DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), (HANDLE *)&t->handle, 0, FALSE, DUPLICATE_SAME_ACCESS);
+    HostThread *main_ht = alloc_gthread(true, false);
+    if (!main_ht) die("could not allocate main thread");
+    struct gthread *t = enter_gthread(main_ht->gt);
+    DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &main_ht->win_handle, 0, FALSE, DUPLICATE_SAME_ACCESS);
+    {
+        std::lock_guard<std::mutex> l(g_thrmu);
+        main_ht->state = THR_RUNNING;
+        g_thr_live = 1;
+        g_thr_peak_live = 1;
+    }
     /* kernel layout, contiguous: argc, argv..., 0, envp..., 0, apple..., 0 (Go walks argv past argc to find envp) */
     std::vector<uint64_t> frame{(uint64_t)s.argc};
     for (auto *v : {&s.argv, &s.envp, &s.apple}) { for (auto &str : *v) frame.push_back((uint64_t)&str[0]); frame.push_back(0); }
@@ -1305,19 +1576,21 @@ int wmain(int wargc, wchar_t **wargv) {
             std::vector<uint64_t> before, before_code;
             for (int round = 1;; round++) {
                 Sleep(every * 1000);
-                std::vector<struct gthread *> ts;
-                { std::lock_guard<std::mutex> l(g_thrmu); ts = g_threads; }
+                std::vector<HostThread *> ts = ht_snapshot_all();
                 fprintf(stderr, "scion: thread dump %d (%lu s), %zu vm_remap aliases\n", round, (unsigned long)(every * round), arm64_alias_count());
-                before.resize(ts.size()); before_code.resize(ts.size());
-                for (size_t i = 0; i < ts.size(); i++) {
+                for (HostThread *ht : ts) {
+                    if (ht->slot >= before.size()) { before.resize(ht->slot + 1); before_code.resize(ht->slot + 1); }
                     struct darm_state st; bool hc = false; uint64_t cb = 0, code = 0;
-                    if (!ts[i] || !arm64_thread_peek(ts[i], &st, &hc, &cb, &code)) continue;
-                    fprintf(stderr, " thread %zu%s: %llu slow accesses/s, %llu instructions compiled/s, x0 %llx x1 %llx x2 %llx\n", i,
-                            hc ? " (waiting in the host)" : "", (unsigned long long)((cb >= before[i] ? cb - before[i] : cb) / every),
-                            (unsigned long long)((code >= before_code[i] ? code - before_code[i] : code) / every),
-                            (unsigned long long)st.x[0], (unsigned long long)st.x[1], (unsigned long long)st.x[2]);
-                    before[i] = cb; before_code[i] = code;
-                    guest_backtrace(st.pc, st.fp, st.lr);
+                    if (!ht->os_exited.load(std::memory_order_acquire) && arm64_thread_peek(ht->gt, &st, &hc, &cb, &code)) {
+                        size_t i = ht->slot;
+                        fprintf(stderr, " thread %zu%s: %llu slow accesses/s, %llu instructions compiled/s, x0 %llx x1 %llx x2 %llx\n", i,
+                                hc ? " (waiting in the host)" : "", (unsigned long long)((cb >= before[i] ? cb - before[i] : cb) / every),
+                                (unsigned long long)((code >= before_code[i] ? code - before_code[i] : code) / every),
+                                (unsigned long long)st.x[0], (unsigned long long)st.x[1], (unsigned long long)st.x[2]);
+                        before[i] = cb; before_code[i] = code;
+                        guest_backtrace(st.pc, st.fp, st.lr);
+                    }
+                    ht_unref(ht);
                 }
                 fflush(stderr);
             }
@@ -1334,13 +1607,14 @@ int wmain(int wargc, wchar_t **wargv) {
             std::unordered_map<uint64_t, unsigned> hist; unsigned total = 0, host = 0;
             for (ULONGLONG next = GetTickCount64() + period;;) {
                 Sleep(ms);
-                std::vector<struct gthread *> ts;
-                { std::lock_guard<std::mutex> l(g_thrmu); ts = g_threads; }
-                for (struct gthread *g : ts) {
+                std::vector<HostThread *> ts = ht_snapshot_all();
+                for (HostThread *ht : ts) {
                     struct darm_state st; bool hc = false; uint64_t cb, code;
-                    if (!g || !arm64_thread_peek(g, &st, &hc, &cb, &code)) continue;
-                    if (hc) { host++; hist[st.lr | 1ull << 63]++; } else hist[st.pc]++;
-                    total++;
+                    if (!ht->os_exited.load(std::memory_order_acquire) && arm64_thread_peek(ht->gt, &st, &hc, &cb, &code)) {
+                        if (hc) { host++; hist[st.lr | 1ull << 63]++; } else hist[st.pc]++;
+                        total++;
+                    }
+                    ht_unref(ht);
                 }
                 if (GetTickCount64() < next) continue;
                 next += period;

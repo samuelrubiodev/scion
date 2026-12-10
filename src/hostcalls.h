@@ -26,7 +26,7 @@
     X(mprotect)   /* addr, len, prot                  */                    \
     X(exit)       /* code                             */                    \
     X(getpid)     /*                                  */                    \
-    X(thread)     /* start, arg, stacksize -> 0       */                    \
+    X(thread)     /* start, arg, stacksize, flags -> gthread* / -errno */   \
     X(self)       /* -> struct gthread* of the caller */                    \
     X(sleep)      /* ns                               */                    \
     X(lock)       /* srwlock*, op (0 lock,1 unlock,2 trylock, 3 shared lock, 4 shared unlock, 5 shared trylock) */            \
@@ -37,7 +37,7 @@
     X(kqueue)     /*                                  */                    \
     X(kevent)     /* kq, changes, nch, events, nev, timeout_ns (-1 inf) */  \
     X(log)        /* msg (debug trace to stderr)      */                    \
-    X(join)       /* struct gthread*                  */                    \
+    X(join)       /* gthread*, op (0 join, 1 detach), uint64_t *ret_out */  \
     X(chdir)      /* path                             */                    \
     X(ftruncate)  /* fd, len                          */                    \
     X(rename)     /* from, to                         */                    \
@@ -82,6 +82,8 @@ struct gthread {
     uint32_t port, pad3; /* mach thread port */
 };
 enum { D_THREAD_SUSPEND, D_THREAD_RESUME, D_THREAD_GET_STATE, D_THREAD_SET_STATE };
+enum { D_THREAD_CREATE_DETACHED = 1 };
+enum { D_THREAD_OP_JOIN = 0, D_THREAD_OP_DETACH = 1 };
 enum { D_x86_THREAD_STATE64 = 4, D_ARM_THREAD_STATE64 = 6, D_ARM_NEON_STATE64 = 17 };
 /* ARM_THREAD_STATE64 payload (272 bytes, count 68) */
 struct darm_state { uint64_t x[29], fp, lr, sp, pc; uint32_t cpsr, pad; };
@@ -195,4 +197,4 @@ enum {
 struct dspawn_action { int32_t op, fd, newfd, oflag, mode, pad; uint64_t path; };
 enum { D_SPAWN_CLOSE, D_SPAWN_DUP2, D_SPAWN_OPEN, D_SPAWN_CHDIR, D_SPAWN_INHERIT };
 struct dspawn { uint64_t path, argv, envp, actions; int32_t nactions, search, close_others, pad; };
-enum { D_WNOHANG = 1, D_ECHILD = 10, D_ESRCH = 3 };
+enum { D_WNOHANG = 1, D_ECHILD = 10, D_EDEADLK = 11, D_ESRCH = 3 };
