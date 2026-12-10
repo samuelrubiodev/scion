@@ -214,6 +214,7 @@ enum {
     MW_MEM_HAS_ALLOCATOR   = 1u << 4,
     MW_MEM_HAS_CPU_TIME    = 1u << 5,
     MW_MEM_HAS_JIT         = 1u << 6,
+    MW_MEM_HAS_THREADS     = 1u << 7,
 };
 
 typedef struct {
@@ -259,4 +260,22 @@ typedef struct {
         uint64_t svcs;
         uint64_t code_reads;
     } jit_detail[8];
+    /* Host thread lifecycle & handle telemetry (valid when MW_MEM_HAS_THREADS is set) */
+    uint32_t thr_live;               /* Currently starting/running guest threads (including main) */
+    uint32_t thr_joinable_exited;    /* Terminated joinable threads awaiting join/detach */
+    uint32_t thr_detached_active;    /* Active detached threads */
+    uint32_t thr_slots_total;        /* Total g_threads slot capacity */
+    uint32_t thr_slots_free;         /* Recyclable free slots in g_threads */
+    uint32_t thr_peak_live;          /* High-water mark of live threads */
+    uint32_t thr_os_handles;         /* OS process handle count (Windows) or /proc/self/task count (Linux) */
+    uint32_t thr_pad;
+    uint64_t thr_created_total;      /* Cumulative guest threads created (excluding main) */
+    uint64_t thr_reaped_total;       /* Cumulative guest threads fully reaped */
+    uint64_t thr_reused_slots;       /* Cumulative g_threads slot reuses */
+    uint64_t thr_create_failures;    /* Cumulative thread creation failures */
+    uint64_t thr_stack_bytes_active; /* Active tracked guest stack bytes */
+    /* Additional ARM64 JIT reuse telemetry (valid when MW_MEM_HAS_JIT is set) */
+    uint32_t jit_active;             /* Currently active Dynarmic::A64::Jit instances */
+    uint32_t jit_peak_active;        /* High-water mark of simultaneously active JIT instances */
+    uint64_t jit_reused;             /* Cumulative ArmEnv reuses from g_spare */
 } MwMemStats;
