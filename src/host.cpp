@@ -937,7 +937,7 @@ static HostThread *ht_acquire_by_port(A port) {
     std::lock_guard<std::mutex> l(g_thrmu);
     if (port < 0x1000 || port - 0x1000 >= (A)g_threads.size()) return nullptr;
     HostThread *h = g_threads[(size_t)(port - 0x1000)];
-    if (!h || h->state == THR_REAPED) return nullptr;
+    if (!h || h->state == THR_NEW || h->state == THR_REAPED) return nullptr;
     ht_ref(h);
     return h;
 }
@@ -947,7 +947,7 @@ static HostThread *ht_acquire_by_gt(struct gthread *t) {
     auto it = g_live_threads.find(t);
     if (it == g_live_threads.end()) return nullptr;
     HostThread *h = it->second;
-    if (!h || h->state == THR_REAPED) return nullptr;
+    if (!h || h->state == THR_NEW || h->state == THR_REAPED) return nullptr;
     ht_ref(h);
     return h;
 }
@@ -956,7 +956,7 @@ static std::vector<HostThread *> ht_snapshot_all() {
     std::lock_guard<std::mutex> l(g_thrmu);
     out.reserve(g_threads.size());
     for (HostThread *h : g_threads) {
-        if (h && h->state != THR_REAPED) { ht_ref(h); out.push_back(h); }
+        if (h && h->state != THR_NEW && h->state != THR_REAPED) { ht_ref(h); out.push_back(h); }
     }
     return out;
 }
