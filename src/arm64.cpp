@@ -427,7 +427,7 @@ struct ArmEnv final : Dynarmic::A64::UserCallbacks {
     /* mach thread_suspend/resume/get_state: the thread parks at a block boundary (or is already
      * blocked inside a hostcall) and publishes its registers in `snap` */
     std::atomic<int> suspend_count{0};
-    std::atomic<bool> parked{false}, in_hostcall{false};
+    std::atomic<bool> parked{false}, in_hostcall{false}, active{false};
     struct Event {   /* manual-reset event */
         std::mutex m; std::condition_variable c; bool on = false;
         void set() { std::lock_guard<std::mutex> l(m); on = true; c.notify_all(); }
@@ -547,24 +547,48 @@ static std::vector<ArmEnv *> g_spare;
 static std::mutex g_all_envs_mu;
 static std::vector<ArmEnv *> g_all_envs;
 static std::atomic<uint64_t> g_jit_cfg_bytes{0};
+static std::atomic<uint32_t> g_jit_active{0}, g_jit_peak_active{0};
+static std::atomic<uint64_t> g_jit_reused{0};
+static inline void jit_track_active_inc() {
+    uint32_t cur = g_jit_active.fetch_add(1, std::memory_order_relaxed) + 1;
+    uint32_t pk = g_jit_peak_active.load(std::memory_order_relaxed);
+    while (cur > pk && !g_jit_peak_active.compare_exchange_weak(pk, cur, std::memory_order_relaxed)) {}
+}
 void arm64_thread_end() {
     if (!t_pool) return;
+    size_t n = t_pool->size();
+    for (ArmEnv *e : *t_pool) {
+        if (g_monitor) g_monitor->ClearProcessor(e->cfg.processor_id);
+        e->active.store(false, std::memory_order_release);
+        e->tpidrro = 0;
+        e->tpidr = 0;
+        e->pending.store(0, std::memory_order_relaxed);
+        e->faulted = false;
+        e->fault_addr = 0;
+        e->invalidate_ok();
+    }
     {
         std::lock_guard<std::mutex> l(g_spare_mu);
         g_spare.insert(g_spare.end(), t_pool->begin(), t_pool->end());
     }
+    if (n) g_jit_active.fetch_sub((uint32_t)n, std::memory_order_relaxed);
     delete t_pool;
     t_pool = nullptr;
 }
 static ArmEnv *new_env(struct gthread *t) {
     {
         std::lock_guard<std::mutex> l(g_spare_mu);
-        if (!g_spare.empty()) { /* a dead thread's JIT: reset its per-thread state */
+        if (!g_spare.empty()) { /* a dead thread's JIT: reset all per-thread & exclusive-monitor state */
             ArmEnv *e = g_spare.back();
             g_spare.pop_back();
-            e->tpidr = 0; e->pending = 0; e->suspend_count = 0; e->parked = false; e->in_hostcall = false; e->snap_dirty = false;
+            if (g_monitor) g_monitor->ClearProcessor(e->cfg.processor_id);
+            e->tpidrro = 0; e->tpidr = 0; e->pending = 0; e->suspend_count = 0;
+            e->parked = false; e->in_hostcall = false; e->active = false; e->snap_dirty = false;
+            e->faulted = false; e->fault_addr = 0; e->invalidate_ok();
             e->park_ev.reset(); e->resume_ev.reset();
-            for (auto r : {Dynarmic::HaltReason::UserDefined2, Dynarmic::HaltReason::UserDefined3}) e->jit->ClearHalt(r);
+            e->jit->ClearHalt();
+            g_jit_reused.fetch_add(1, std::memory_order_relaxed);
+            jit_track_active_inc();
             return e;
         }
     }
@@ -591,6 +615,7 @@ static ArmEnv *new_env(struct gthread *t) {
     e->jit = new Dynarmic::A64::Jit(cfg);
     { std::lock_guard<std::mutex> l(g_inv_mu); e->inv_seen = g_inv_log.size(); }   /* a new JIT has nothing stale */
     { std::lock_guard<std::mutex> l(g_all_envs_mu); g_all_envs.push_back(e); }
+    jit_track_active_inc();
     return e;
 }
 uint64_t run_arm64(uint64_t pc, const uint64_t *args, int nargs, uint64_t sp, struct gthread *t) {
@@ -606,6 +631,7 @@ uint64_t run_arm64(uint64_t pc, const uint64_t *args, int nargs, uint64_t sp, st
     for (int i = 0; i < nargs; i++) jit.SetRegister(i, args[i]);
     jit.SetRegister(30, (uint64_t)(g_arm_thunks + 2 * HC_COUNT)); /* LR -> trap */
     jit.SetPC(pc);
+    env.active.store(true, std::memory_order_release);
     uint64_t prev = __atomic_load_n(&t->host, __ATOMIC_RELAXED); __atomic_store_n(&t->host, (uint64_t)&env, __ATOMIC_RELEASE);
     for (;;) {
         Dynarmic::HaltReason hr = jit.Run();
@@ -632,6 +658,9 @@ uint64_t run_arm64(uint64_t pc, const uint64_t *args, int nargs, uint64_t sp, st
         if (Dynarmic::Has(hr, Dynarmic::HaltReason::CacheInvalidation) && !Dynarmic::Has(hr, Dynarmic::HaltReason::UserDefined1)) continue;
         break; /* UserDefined1: return-from-entry trap */
     }
+    env.active.store(false, std::memory_order_release);
+    env.park_ev.set(); /* wake any concurrent arm64_thread_ctl(SUSPEND) waiter */
+    if (g_monitor) g_monitor->ClearProcessor(env.cfg.processor_id);
     __atomic_store_n(&t->host, prev, __ATOMIC_RELEASE);
     uint64_t r = jit.GetRegister(0);
     t_idle_envs.push_back(ep);
@@ -651,8 +680,8 @@ int arm64_thread_ctl(struct gthread *t, int op, int flavor, void *state);
  * host call, and its counters */
 bool arm64_thread_peek(struct gthread *t, struct darm_state *st, bool *hostcall, uint64_t *callbacks, uint64_t *code_reads) {
     ArmEnv *e = (ArmEnv *)__atomic_load_n(&t->host, __ATOMIC_ACQUIRE);
-    if (!e || !e->jit) return false;
-    arm64_thread_ctl(t, D_THREAD_SUSPEND, 0, nullptr);
+    if (!e || !e->jit || !e->active.load(std::memory_order_acquire)) return false;
+    if (arm64_thread_ctl(t, D_THREAD_SUSPEND, 0, nullptr) != 0) return false;
     if (!e->parked) e->take_snapshot();
     *st = e->snap; *hostcall = e->in_hostcall && !e->parked;
     *callbacks = e->callbacks.load(std::memory_order_relaxed); *code_reads = e->code_reads.load(std::memory_order_relaxed);
@@ -664,9 +693,14 @@ int arm64_thread_ctl(struct gthread *t, int op, int flavor, void *state) {
     if (!e || !e->jit) return -1;
     switch (op) {
     case D_THREAD_SUSPEND:
+        if (!e->active.load(std::memory_order_acquire)) return -1;
         if (e->suspend_count++ == 0) {
             e->jit->HaltExecution(Dynarmic::HaltReason::UserDefined3);
-            while (!e->parked && !e->in_hostcall) e->park_ev.wait(1);
+            while (!e->parked && !e->in_hostcall && e->active.load(std::memory_order_acquire)) e->park_ev.wait(1);
+            if (!e->parked && !e->in_hostcall) {
+                if (e->suspend_count > 0) e->suspend_count--;
+                return -1;
+            }
         }
         return 0;
     case D_THREAD_RESUME:
@@ -750,4 +784,7 @@ void arm64_mem_stats(void *out_ptr) {
     o->jit_svcs = svc;
     o->jit_callbacks = mem_cb + ifb;
     o->jit_code_reads = cr;
+    o->jit_active = g_jit_active.load(std::memory_order_relaxed);
+    o->jit_peak_active = g_jit_peak_active.load(std::memory_order_relaxed);
+    o->jit_reused = g_jit_reused.load(std::memory_order_relaxed);
 }
