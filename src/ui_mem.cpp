@@ -272,6 +272,7 @@ static A handle_mem_stats(MwMemStats *o) {
     }
 
     fill_text_cache_stats(o);
+    host_thread_mem_stats(o);
     if (g_guest_arm) arm64_mem_stats(o);
     return 1;
 }
@@ -362,6 +363,7 @@ static A handle_mem_stats(MwMemStats *o) {
     }
 
     fill_text_cache_stats(o);
+    host_thread_mem_stats(o);
     if (g_guest_arm) arm64_mem_stats(o);
     return 1;
 }
