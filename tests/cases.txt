@@ -64,6 +64,7 @@ AppKit framework integration, subclasses and swizzling {arch} | FRAMEWORK INTEGR
 CoreText, rich text {arch}         | CORETEXT OK          | 0   | - | coretext_{arch}
 Auto Layout {arch}                 | AUTOLAYOUT OK        | 0   | - | autolayout_{arch}
 Auto Layout (VFL) {arch}           | AUTOLAYOUT OK        | 0   | - | autolayout2_{arch}
+Auto Layout benchmark {arch}       | AUTOLAYOUT BENCH OK  | 0   | SCION_UI_PROF=1 | autolayout_bench_{arch}
 NSTableView {arch}                 | TABLES OK            | 0   | - | table_views_{arch}
 NSStatusItem: icon and click {arch} | visible windows "popover inside"; documents: 0; icons: 1 ( | 0   | SCION_TEST_CLICK=3 SCION_TEST_GUI=6 | status_item_{arch}
 GameController + CoreHaptics {arch} | GAMEPAD OK           | 0   | - | gamepad_{arch}
