@@ -137,6 +137,9 @@ static double g_prof_ren_ms, g_prof_ren_max_ms;
 static double g_prof_lat_ms, g_prof_lat_max_ms;
 static double g_prof_dirty_ts;
 static uint64_t g_prof_track_upd;
+static uint64_t g_prof_ls_passes, g_prof_ls_vars, g_prof_ls_terms, g_prof_ls_nnz;
+static uint64_t g_prof_ls_comps, g_prof_ls_rounds, g_prof_ls_hits, g_prof_ls_changed;
+static double g_prof_ls_build_ms, g_prof_ls_solve_ms, g_prof_ls_apply_ms;
 
 static MwWinProf *mw_wprof_get(NSWindow *w) {
     if (!w) return NULL;
@@ -181,6 +184,18 @@ static void mw_perf_prof_dump(const char *tag) {
             (unsigned long long)g_prof_ren_n, rAvg, g_prof_ren_max_ms, g_prof_ren_ms,
             latAvg, g_prof_lat_max_ms,
             (long long)dl_active, (unsigned long long)dl_created, (unsigned long long)dl_inval, (unsigned long long)g_prof_track_upd);
+    if (g_prof_ls_passes > 0) {
+        double inv = 1.0 / (double)g_prof_ls_passes;
+        fprintf(stderr,
+                "[ui-prof-layout %s] passes=%llu build=%.2fms solve=%.2fms apply=%.2fms "
+                "avg_vars=%.1f avg_terms=%.1f avg_nnz=%.1f avg_comps=%.1f rounds=%llu hits=%llu changed=%llu\n",
+                tag, (unsigned long long)g_prof_ls_passes,
+                g_prof_ls_build_ms, g_prof_ls_solve_ms, g_prof_ls_apply_ms,
+                (double)g_prof_ls_vars * inv, (double)g_prof_ls_terms * inv,
+                (double)g_prof_ls_nnz * inv, (double)g_prof_ls_comps * inv,
+                (unsigned long long)g_prof_ls_rounds, (unsigned long long)g_prof_ls_hits,
+                (unsigned long long)g_prof_ls_changed);
+    }
     for (int i = 0; i < g_wprof_n; i++) {
         MwWinProf *p = &g_wprof[i];
         if (!p->renders && !p->events && !p->shows && !p->hides) continue;
@@ -376,6 +391,24 @@ double mw_perf_layout_begin(void) {
     if (!mw_ui_prof_enabled()) return 0.0;
     mw_perf_prof_ensure_started();
     return CACurrentMediaTime();
+}
+
+void mw_perf_layout_solver(double build_ms, double solve_ms, double apply_ms,
+                           uint64_t vars, uint64_t terms, uint64_t nnz,
+                           uint64_t comps, uint64_t rounds, uint64_t cache_hit, uint64_t changed) {
+    if (!mw_ui_prof_enabled()) return;
+    mw_perf_prof_ensure_started();
+    g_prof_ls_passes++;
+    g_prof_ls_build_ms += build_ms;
+    g_prof_ls_solve_ms += solve_ms;
+    g_prof_ls_apply_ms += apply_ms;
+    g_prof_ls_vars += vars;
+    g_prof_ls_terms += terms;
+    g_prof_ls_nnz += nnz;
+    g_prof_ls_comps += comps;
+    g_prof_ls_rounds += rounds;
+    g_prof_ls_hits += cache_hit;
+    g_prof_ls_changed += changed;
 }
 
 void mw_perf_layout_end(double t0) {

@@ -125,6 +125,8 @@ static void gauss(double *A, double *b, double *x, int n) {
 static double eval(const Expr *e, const double *x) { double v = e->k; for (int i = 0; i < e->n; i++) v += e->c[i] * x[e->v[i]]; return v; }
 /* rootSize: the root's size is a variable too (resizable windows hold at 500; non-resizable and fittingSize at 50). */
 static BOOL solve_once_ex(NSView *root, BOOL *any, NSSize *rootSize, BOOL fitting, double stayPriority, BOOL applyFrames) {
+    BOOL prof = mw_ui_prof_enabled() != 0;
+    double t_build0 = prof ? CACurrentMediaTime() : 0.0;
     Sys s = {root, root.isFlipped, [NSMutableArray array], NULL, 0, 0};
     NSMutableArray *cons = [NSMutableArray array];
     if (rootSize) [s.views addObject:root];
@@ -181,8 +183,11 @@ static BOOL solve_once_ex(NSView *root, BOOL *any, NSSize *rootSize, BOOL fittin
             term(&s, w, NSLayoutRelationEqual, stayPriority); term(&s, h, NSLayoutRelationEqual, stayPriority);
         }
     }
+    double t_solve0 = prof ? CACurrentMediaTime() : 0.0;
+    uint64_t prof_rounds = 0;
     double *A = malloc((size_t)n * n * sizeof(double)), *b = malloc((size_t)n * sizeof(double));
     for (int round = 0; round < 30; round++) {
+        prof_rounds++;
         memset(A, 0, (size_t)n * n * sizeof(double)); memset(b, 0, (size_t)n * sizeof(double));
         for (int j = 0; j < n; j++) { A[j * n + j] = 1e-2; b[j] = 1e-2 * cur[j]; } /* stay where you are, weakly */
         for (size_t k = 0; k < s.nt; k++) {
@@ -206,7 +211,9 @@ static BOOL solve_once_ex(NSView *root, BOOL *any, NSSize *rootSize, BOOL fittin
         }
         if (!moved) break;
     }
+    double t_apply0 = prof ? CACurrentMediaTime() : 0.0;
     BOOL changed = NO;
+    uint64_t prof_changed = 0;
     if (rootSize) {
         CGFloat sc = root.window ? root.window.backingScaleFactor : mw_scale0();
         *rootSize = NSMakeSize(fmax(0, round((x[1] - x[0]) * sc) / sc), fmax(0, round((x[3] - x[2]) * sc) / sc));
@@ -222,8 +229,16 @@ static BOOL solve_once_ex(NSView *root, BOOL *any, NSSize *rootSize, BOOL fittin
             r.size.width = fmax(0, r.size.width); r.size.height = fmax(0, r.size.height);
             NSRect f = v.superview == root ? r : [v.superview convertRect:r fromView:root];
             if (fabs(f.origin.x - v.frame.origin.x) > 1e-3 || fabs(f.origin.y - v.frame.origin.y) > 1e-3 ||
-                fabs(f.size.width - v.frame.size.width) > 1e-3 || fabs(f.size.height - v.frame.size.height) > 1e-3) { v.frame = f; changed = YES; }
+                fabs(f.size.width - v.frame.size.width) > 1e-3 || fabs(f.size.height - v.frame.size.height) > 1e-3) { v.frame = f; changed = YES; prof_changed++; }
         }
+    }
+    if (prof) {
+        double t_end = CACurrentMediaTime();
+        mw_perf_layout_solver((t_solve0 - t_build0) * 1000.0,
+                              (t_apply0 - t_solve0) * 1000.0,
+                              (t_end - t_apply0) * 1000.0,
+                              (uint64_t)n, (uint64_t)s.nt, (uint64_t)n * (uint64_t)n,
+                              1, prof_rounds, 0, prof_changed);
     }
     free(A); free(b); free(cur); free(x); free(s.t);
     return changed;

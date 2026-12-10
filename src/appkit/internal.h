@@ -66,6 +66,7 @@ void mw_perf_note_tracking_update(void);
 void mw_perf_note_layout_skip(void);
 double mw_perf_layout_begin(void);
 void mw_perf_layout_end(double t0);
+void mw_perf_layout_solver(double build_ms, double solve_ms, double apply_ms, uint64_t vars, uint64_t terms, uint64_t nnz, uint64_t comps, uint64_t rounds, uint64_t cache_hit, uint64_t changed);
 void mw_perf_note_needs_render(NSWindow *w);
 double mw_perf_event_begin(void);
 void mw_perf_event_end(NSWindow *w, double t0);
