@@ -614,6 +614,16 @@ static void pool_add(struct pool *p, id o) {
     if (p->n == p->cap) { p->cap = p->cap ? p->cap * 2 : 256; p->objs = realloc(p->objs, p->cap * sizeof(id)); }
     p->objs[p->n++] = o;
 }
+static void pool_dtor(void *v) {
+    struct pool *p = (struct pool *)v;
+    if (!p) return;
+    while (p->n > 0) {
+        id o = p->objs[--p->n];
+        if (o) objc_release(o);
+    }
+    free(p->objs);
+    free(p);
+}
 void *objc_autoreleasePoolPush(void) {
     struct pool *p = thread_pool();
     pool_add(p, POOL_BOUNDARY);
@@ -1091,7 +1101,7 @@ static void runtime_init(void) {
     if (rt_inited) return;
     rt_inited = 1;
     _scion_objc_cache_init();
-    pthread_key_create(&pool_key, 0);
+    pthread_key_create(&pool_key, pool_dtor);
     s_retain = S("retain"); s_release = S("release"); s_autorelease = S("autorelease"); s_dealloc = S("dealloc");
     s_alloc = S("alloc"); s_init = S("init"); s_new = S("new"); s_copy = S("copy"); s_class = S("class");
     s_isKindOfClass = S("isKindOfClass:"); s_respondsToSelector = S("respondsToSelector:"); s_self = S("self");
