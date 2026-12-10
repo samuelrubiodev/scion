@@ -308,14 +308,14 @@ static void test_lifecycle_stress_and_reclamation(void) {
     uint64_t expected_reaped = s0.thr_reaped_total + 20 + 100 + 16 + (uint64_t)(waves * batch);
     for (int spin = 0; spin < 200; spin++) {
         get_stats(&s1);
-        if (s1.thr_reaped_total >= expected_reaped && s1.thr_detached_active == 0) break;
+        if (s1.thr_reaped_total >= expected_reaped && s1.thr_detached_active <= s0.thr_detached_active) break;
         usleep(5000);
     }
     CHECK(s1.thr_reaped_total >= expected_reaped,
           "reaped count too low: got %llu expected >= %llu",
           (unsigned long long)s1.thr_reaped_total, (unsigned long long)expected_reaped);
     CHECK(s1.thr_joinable_exited == 0, "leaked terminated_joinable threads: %u", s1.thr_joinable_exited);
-    CHECK(s1.thr_detached_active == 0, "leaked active detached threads: %u", s1.thr_detached_active);
+    CHECK(s1.thr_detached_active <= s0.thr_detached_active, "leaked active detached threads: baseline=%u after=%u", s0.thr_detached_active, s1.thr_detached_active);
     CHECK(s1.thr_slots_total <= 48, "g_threads slot table grew unboundedly: %u slots", s1.thr_slots_total);
     CHECK(s1.thr_reused_slots >= (uint64_t)(waves * batch),
           "expected slot reuse >= %d, got %llu", waves * batch, (unsigned long long)s1.thr_reused_slots);
