@@ -16,6 +16,9 @@ int pthread_mutex_lock(void *); int pthread_mutex_unlock(void *);
 int pthread_cond_wait(void *, void *); int pthread_cond_signal(void *); int pthread_cond_broadcast(void *);
 struct timespec { int64_t tv_sec, tv_nsec; };
 int pthread_cond_timedwait_relative_np(void *, void *, const struct timespec *);
+int pthread_attr_init(uint64_t *);
+int pthread_attr_setdetachstate(uint64_t *, int);
+int pthread_attr_destroy(uint64_t *);
 int pthread_create(void **, const void *, void *(*)(void *), void *);
 int pthread_detach(void *);
 int pthread_key_create(unsigned long *, void (*)(void *));
@@ -322,10 +325,38 @@ static int pool_base_limit(void) {
     return (int)lim;
 }
 
+/* Test-only fault-injection hook for deterministic pthread_create failure testing (zero overhead when 0). */
+static int g_debug_fail_create;
+static uint64_t g_pool_create_fails;
+static int g_pool_warned;
+void _scion_dispatch_debug_fail_create(int n) {
+    __atomic_store_n(&g_debug_fail_create, n, __ATOMIC_RELEASE);
+}
+uint64_t _scion_dispatch_debug_create_fails(void) {
+    return __atomic_load_n(&g_pool_create_fails, __ATOMIC_ACQUIRE);
+}
+static int dispatch_spawn_detached(void *(*fn)(void *), void *arg) {
+    int f = __atomic_load_n(&g_debug_fail_create, __ATOMIC_ACQUIRE);
+    while (f > 0) {
+        if (__atomic_compare_exchange_n(&g_debug_fail_create, &f, f - 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            __atomic_fetch_add(&g_pool_create_fails, 1, __ATOMIC_RELAXED);
+            return 35; /* EAGAIN */
+        }
+    }
+    uint64_t attr[8];
+    pthread_attr_init(attr);
+    pthread_attr_setdetachstate(attr, 2); /* PTHREAD_CREATE_DETACHED */
+    void *t = 0;
+    int rc = pthread_create(&t, attr, fn, arg);
+    pthread_attr_destroy(attr);
+    if (rc != 0) __atomic_fetch_add(&g_pool_create_fails, 1, __ATOMIC_RELAXED);
+    return rc;
+}
+
 /* Lazily-created base workers (<= base_limit) remain parked once created so repeated bursts avoid
- * host thread-handle churn (g_threads/Win32 HANDLEs/joinable pthreads are retained by the host layer)
- * and thread-creation latency. Overcommit workers (> base_limit) retire after 1 s idle, returning
- * their ARM64 JIT instance to g_spare and freeing their guest stack and Linux sigaltstack. */
+ * thread-creation latency. Overcommit workers (> base_limit) and the lazy watchdog are created
+ * detached, retire cleanly after their idle timeout, and are fully reaped by the host layer
+ * (reclaiming Win32 HANDLEs, Linux pthreads, gthread slots, guest stacks, and returning ARM64 JITs). */
 static void *worker(void *a) {
     int base_limit = pool_base_limit();
     pthread_mutex_lock(&pool_lock);
@@ -383,12 +414,10 @@ static void *watchdog(void *a) {
         if (pool_len && !pool_idle && pool_taken == last && pool_threads < POOL_MAX_THREADS) {
             pool_threads++;
             pthread_mutex_unlock(&pool_lock);
-            void *t = 0;
-            if (pthread_create(&t, 0, worker, 0) != 0) {
+            if (dispatch_spawn_detached(worker, 0) != 0) {
                 pthread_mutex_lock(&pool_lock);
                 pool_threads--;
             } else {
-                pthread_detach(t);
                 pthread_mutex_lock(&pool_lock);
             }
         }
@@ -426,35 +455,35 @@ static void pool_push(dfunc fn, void *ctx) {
     pthread_mutex_unlock(&pool_lock);
 
     if (spawn_worker) {
-        void *t = 0;
-        if (pthread_create(&t, 0, worker, 0) != 0) {
-            pthread_mutex_lock(&pool_lock);
-            pool_threads--;
-            /* If no worker thread exists at all, drain queued work inline on the calling thread
-             * so enqueued items are never abandoned indefinitely. */
-            while (pool_threads == 0 && pool_head) {
-                struct ditem *qit = pool_head;
-                pool_head = qit->next;
-                if (!pool_head) pool_tail = 0;
-                pool_len--;
-                pool_taken++;
-                pthread_mutex_unlock(&pool_lock);
-                qit->fn(qit->ctx);
-                free(qit);
+        if (dispatch_spawn_detached(worker, 0) != 0) {
+            /* Never drain queued items inline on the calling thread (violates dispatch_async and
+             * can deadlock callers holding locks or waiting on async return). Perform bounded
+             * retries if no worker exists at all; otherwise keep items queued for the next push. */
+            int ok = 0;
+            for (int attempt = 0; attempt < 2 && !ok; attempt++) {
                 pthread_mutex_lock(&pool_lock);
+                int need_retry = (pool_threads == 1 && pool_head != 0); /* our reserved slot is the only one */
+                pthread_mutex_unlock(&pool_lock);
+                if (!need_retry) break;
+                usleep(1000);
+                if (dispatch_spawn_detached(worker, 0) == 0) ok = 1;
             }
-            pthread_mutex_unlock(&pool_lock);
-        } else {
-            pthread_detach(t);
+            if (!ok) {
+                pthread_mutex_lock(&pool_lock);
+                pool_threads--;
+                int empty_pool = (pool_threads == 0 && pool_head != 0);
+                pthread_mutex_unlock(&pool_lock);
+                if (empty_pool && !__atomic_exchange_n(&g_pool_warned, 1, __ATOMIC_ACQ_REL)) {
+                    static const char msg[] = "[scion] dispatch: worker creation failed; queued work deferred until next retry\n";
+                    (void)write(2, msg, sizeof(msg) - 1);
+                }
+            }
         }
     } else if (spawn_watchdog) {
-        void *t = 0;
-        if (pthread_create(&t, 0, watchdog, 0) != 0) {
+        if (dispatch_spawn_detached(watchdog, 0) != 0) {
             pthread_mutex_lock(&pool_lock);
             watchdog_on = 0;
             pthread_mutex_unlock(&pool_lock);
-        } else {
-            pthread_detach(t);
         }
     }
 }
