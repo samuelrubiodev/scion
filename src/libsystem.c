@@ -301,21 +301,33 @@ int raise(int sig) { return raise_self(sig); }
 typedef struct gthread *pthread_t;
 pthread_t pthread_self(void) { return self(); }
 int pthread_equal(pthread_t a, pthread_t b) { return a == b; }
-int pthread_attr_init(uint64_t *a) { memset(a, 0, 64); a[1] = 512 * 1024; return 0; }
+int pthread_attr_init(uint64_t *a) { memset(a, 0, 64); a[1] = 512 * 1024; a[2] = 1; /* PTHREAD_CREATE_JOINABLE */ return 0; }
 int pthread_attr_getstacksize(const uint64_t *a, size_t *s) { *s = a[1]; return 0; }
 int pthread_attr_setstacksize(uint64_t *a, size_t s) { a[1] = s; return 0; }
-int pthread_attr_setdetachstate(uint64_t *a, int d) { return 0; }
+int pthread_attr_getdetachstate(const uint64_t *a, int *d) { if (!a || !d) return 22; *d = (a[2] == 2) ? 2 : 1; return 0; }
+int pthread_attr_setdetachstate(uint64_t *a, int d) { if (!a || (d != 1 && d != 2)) return 22; a[2] = (uint64_t)d; return 0; }
 int pthread_attr_destroy(uint64_t *a) { return 0; }
 /* every thread starts here, so pthread_exit can jump back out of it (TSD slot 120: Apple-reserved, unused here) */
 struct tstart { void *(*fn)(void *); void *arg, *ret; uint64_t jb[64]; };
 int setjmp(uint64_t *jb) __attribute__((returns_twice)); void longjmp(uint64_t *jb, int v) __attribute__((noreturn));
 static int next_key = 256; /* keys below 256 are Apple-reserved TSD slots */
 static void (*key_dtor[512])(void *);
+#define CACHE_EBR_TSD_SLOT 121
 static void run_key_dtors(void) { /* as POSIX: up to 4 rounds while destructors set values again */
     uint64_t *tsd = self()->tsd;
     for (int round = 0, again = 1; again && round < 4; round++) {
         again = 0;
-        for (int k = 0; k < next_key && k < 512; k++) if (key_dtor[k] && tsd[k]) { void *v = (void *)tsd[k]; tsd[k] = 0; key_dtor[k](v); again = 1; }
+        for (int k = 0; k < next_key && k < 512; k++) {
+            if (k == CACHE_EBR_TSD_SLOT) continue; /* defer EBR reader teardown until no guest ObjC code can run */
+            if (key_dtor[k] && tsd[k]) { void *v = (void *)tsd[k]; tsd[k] = 0; key_dtor[k](v); again = 1; }
+        }
+    }
+    /* Final pass: unregister ObjC cache EBR reader after all user/Swift/autorelease-pool dtors have run.
+     * Run up to 2 passes in case an async signal handler re-registered the reader during teardown. */
+    for (int pass = 0; pass < 2 && key_dtor[CACHE_EBR_TSD_SLOT] && tsd[CACHE_EBR_TSD_SLOT]; pass++) {
+        void *v = (void *)tsd[CACHE_EBR_TSD_SLOT];
+        tsd[CACHE_EBR_TSD_SLOT] = 0;
+        key_dtor[CACHE_EBR_TSD_SLOT](v);
     }
 }
 static void *thread_trampoline(void *p) {
@@ -338,14 +350,22 @@ int pthread_create(pthread_t *t, const uint64_t *a, void *(*start)(void *), void
     struct tstart *ts = malloc(sizeof *ts);
     if (!ts) return 12;
     ts->fn = start; ts->arg = arg; ts->ret = 0;
-    int64_t r = H(thread, thread_trampoline, ts, a ? a[1] : 512 * 1024);
+    int64_t flags = (a && a[2] == 2) ? D_THREAD_CREATE_DETACHED : 0;
+    int64_t r = H(thread, thread_trampoline, ts, a ? a[1] : 512 * 1024, flags);
     if (r < 0) { free(ts); return (int)-r; }
     if (t) *t = (pthread_t)r;
     return 0;
 }
 int pthread_kill(pthread_t t, int sig) { return t == self() ? raise_self(sig) : (int)-H(tkill, t, sig); }
-int pthread_join(pthread_t t, void **res) { if (res) *res = 0; return (int)-H(join, t); }
-int pthread_detach(pthread_t t) { return 0; }
+int pthread_join(pthread_t t, void **res) {
+    uint64_t rv = 0;
+    int64_t r = H(join, t, D_THREAD_OP_JOIN, &rv);
+    if (r < 0) return (int)-r;
+    if (res) *res = (void *)rv;
+    return 0;
+}
+int pthread_detach(pthread_t t) { return (int)-H(join, t, D_THREAD_OP_DETACH, 0); }
+int _scion_ui_mem_stats(void *out) { return (int)H(ui, 36 /* UI_MEM_STATS */, out, 0, 0, 0); }
 int pthread_setname_np(const char *n) { return 0; }
 int pthread_threadid_np(pthread_t t, uint64_t *id) { *id = (t ? t : self())->tid; return 0; }
 void *pthread_get_stackaddr_np(pthread_t t) { return (void *)t->stack_top; }
@@ -1155,7 +1175,8 @@ __asm__(".globl _scion_tlv_get_addr\n_scion_tlv_get_addr:\n"
         " movdqu %xmm8, 192(%rsp)\n movdqu %xmm9, 208(%rsp)\n movdqu %xmm10, 224(%rsp)\n movdqu %xmm11, 240(%rsp)\n"
         " movdqu %xmm12, 256(%rsp)\n movdqu %xmm13, 272(%rsp)\n movdqu %xmm14, 288(%rsp)\n movdqu %xmm15, 304(%rsp)\n"
         " call _scion_tlv_slow\n"
-        " movq 0(%rsp), %rcx\n movq 8(%rsp), %rdx\n movq 16(%rsp), %rsi\n movq 24(%rsp), %rdi\n"
+        " movq 0(%rsp), %rcx\n movq %rdx, 8(%rsp)\n"
+        " movq 8(%rsp), %rdx\n movq 16(%rsp), %rsi\n movq 24(%rsp), %rdi\n"
         " movq 32(%rsp), %r8\n movq 40(%rsp), %r9\n movq 48(%rsp), %r10\n movq 56(%rsp), %r11\n"
         " movdqu 64(%rsp), %xmm0\n movdqu 80(%rsp), %xmm1\n movdqu 96(%rsp), %xmm2\n movdqu 112(%rsp), %xmm3\n"
         " movdqu 128(%rsp), %xmm4\n movdqu 144(%rsp), %xmm5\n movdqu 160(%rsp), %xmm6\n movdqu 176(%rsp), %xmm7\n"
