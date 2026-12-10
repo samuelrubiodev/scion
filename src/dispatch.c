@@ -329,6 +329,7 @@ static int pool_base_limit(void) {
 static int g_debug_fail_create;
 static uint64_t g_pool_create_fails;
 static int g_pool_warned;
+static int g_pool_needs_worker;
 void _scion_dispatch_debug_fail_create(int n) {
     __atomic_store_n(&g_debug_fail_create, n, __ATOMIC_RELEASE);
 }
@@ -455,7 +456,9 @@ static void pool_push(dfunc fn, void *ctx) {
     pthread_mutex_unlock(&pool_lock);
 
     if (spawn_worker) {
-        if (dispatch_spawn_detached(worker, 0) != 0) {
+        if (dispatch_spawn_detached(worker, 0) == 0) {
+            __atomic_store_n(&g_pool_needs_worker, 0, __ATOMIC_RELEASE);
+        } else {
             /* Never drain queued items inline on the calling thread (violates dispatch_async and
              * can deadlock callers holding locks or waiting on async return). Perform bounded
              * retries if no worker exists at all; otherwise keep items queued for the next push. */
@@ -468,10 +471,13 @@ static void pool_push(dfunc fn, void *ctx) {
                 usleep(1000);
                 if (dispatch_spawn_detached(worker, 0) == 0) ok = 1;
             }
-            if (!ok) {
+            if (ok) {
+                __atomic_store_n(&g_pool_needs_worker, 0, __ATOMIC_RELEASE);
+            } else {
                 pthread_mutex_lock(&pool_lock);
                 pool_threads--;
                 int empty_pool = (pool_threads == 0 && pool_head != 0);
+                if (empty_pool) __atomic_store_n(&g_pool_needs_worker, 1, __ATOMIC_RELEASE);
                 pthread_mutex_unlock(&pool_lock);
                 if (empty_pool && !__atomic_exchange_n(&g_pool_warned, 1, __ATOMIC_ACQ_REL)) {
                     static const char msg[] = "[scion] dispatch: worker creation failed; queued work deferred until next retry\n";
@@ -485,6 +491,29 @@ static void pool_push(dfunc fn, void *ctx) {
             watchdog_on = 0;
             pthread_mutex_unlock(&pool_lock);
         }
+    }
+}
+
+static void pool_kick_deferred(void) {
+    if (!__atomic_load_n(&g_pool_needs_worker, __ATOMIC_ACQUIRE)) return;
+    pthread_mutex_lock(&pool_lock);
+    if (pool_threads > 0 || !pool_head) {
+        __atomic_store_n(&g_pool_needs_worker, 0, __ATOMIC_RELEASE);
+        pthread_mutex_unlock(&pool_lock);
+        return;
+    }
+    pool_threads++;
+    pthread_mutex_unlock(&pool_lock);
+
+    if (dispatch_spawn_detached(worker, 0) == 0) {
+        __atomic_store_n(&g_pool_needs_worker, 0, __ATOMIC_RELEASE);
+        pthread_mutex_lock(&pool_lock);
+        pthread_cond_broadcast(&pool_cv);
+        pthread_mutex_unlock(&pool_lock);
+    } else {
+        pthread_mutex_lock(&pool_lock);
+        pool_threads--;
+        pthread_mutex_unlock(&pool_lock);
     }
 }
 
@@ -702,6 +731,8 @@ void dispatch_async_f(struct dqueue *q, void *ctx, dfunc fn) {
         } else {
             pool_push(drain, q);
         }
+    } else if (!q->is_main) {
+        pool_kick_deferred();
     }
     if (q->is_main) {
         pthread_mutex_lock(&q->lock);
