@@ -66,6 +66,7 @@ void mw_perf_note_tracking_update(void);
 void mw_perf_note_layout_skip(void);
 double mw_perf_layout_begin(void);
 void mw_perf_layout_end(double t0);
+void mw_perf_layout_solver(double build_ms, double solve_ms, double apply_ms, uint64_t vars, uint64_t terms, uint64_t nnz, uint64_t comps, uint64_t rounds, uint64_t cache_hit, uint64_t changed);
 void mw_perf_note_needs_render(NSWindow *w);
 double mw_perf_event_begin(void);
 void mw_perf_event_end(NSWindow *w, double t0);
@@ -102,6 +103,7 @@ void mw_fill_round(NSRect r, CGFloat radius, NSColor *c);
 void mw_stroke_round(NSRect r, CGFloat radius, CGFloat width, NSColor *c);
 void mw_solve_layout(NSView *root);                      /* layout.m: Auto Layout for the subtree */
 NSSize mw_fitting_size(NSView *root);                    /* layout.m: non-mutating Auto Layout fitting size */
+void mw_layout_view_dealloc(NSView *v);                  /* layout.m: invalidate cached solver plans for v */
 NSViewController *mw_view_controller_for_view(NSView *v); /* perf.m: owning NSViewController of v (if any) */
 void mw_binding_push(id control, NSString *binding, id value); /* misc.m: push control edits to bound model */
 void mw_cache_display(NSView *v, NSRect r, NSBitmapImageRep *rep);

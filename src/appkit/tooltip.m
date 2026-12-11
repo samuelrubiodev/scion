@@ -323,6 +323,7 @@ void mw_tooltip_view_invalidated(NSView *v) {
 
 void mw_tooltip_view_dealloc(NSView *v) {
     if (!v) return;
+    mw_layout_view_dealloc(v);
     uint64_t vid = mw_tooltip_view_id(v, NO);
     if ([v.toolTip length] > 0 && g_tip_reg_count > 0) g_tip_reg_count--;
     NSMutableArray<_MWToolTipRect *> *arr = mw_view_tooltips(v, NO);

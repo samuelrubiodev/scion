@@ -144,7 +144,7 @@ run_case() {  # INDEX NAME EXPECTED_OUT EXPECTED_EXIT ENV ARGS -> $RES/INDEX: OK
     { echo "FAIL $c_name (exit $rc, expected $c_exit, ${dt}s, log: $logp)"; echo "$got" | grep -v "^X connection" | tail -5 | sed 's/^/     /'; } > "$c_out"
   else
     case "$got" in
-      *"$c_want"*) echo "OK   $c_name (${dt}s)" > "$c_out";;
+      *"$c_want"*) { echo "OK   $c_name (${dt}s)"; printf '%s\n' "$got" | grep -E '^(\[bench\]|\[ui-prof-layout )' || true; } > "$c_out";;
       *)
         logp=$(save_fail_log "$c_idx" "$c_name" "expected output substring not found: $c_want" "$rc" "$c_exit" "$dt" "$c_cmd" "$got")
         { echo "FAIL $c_name (output mismatch, exit $rc, ${dt}s, log: $logp)"; echo "$got" | grep -v "^X connection" | tail -5 | sed 's/^/     /'; } > "$c_out"
