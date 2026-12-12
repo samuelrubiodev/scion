@@ -892,6 +892,8 @@ NSArray *NSSearchPathForDirectoriesInDomains(NSSearchPathDirectory d, NSSearchPa
 - (BOOL)copyItemAtURL:(NSURL *)a toURL:(NSURL *)b error:(NSError **)e { return [self copyItemAtPath:[a path] toPath:[b path] error:e]; }
 - (BOOL)setAttributes:(NSDictionary *)a ofItemAtPath:(NSString *)p error:(NSError **)e { return YES; } /* ponytail: attributes are not written */
 - (NSURL *)temporaryDirectory { return [NSURL fileURLWithPath:NSTemporaryDirectory() isDirectory:YES]; }
+- (NSURL *)homeDirectoryForCurrentUser { return [NSURL fileURLWithPath:NSHomeDirectory() isDirectory:YES]; }
+- (NSURL *)homeDirectoryForUser:(NSString *)u { return [NSURL fileURLWithPath:NSHomeDirectory() isDirectory:YES]; } /* (one user) */
 - (NSArray *)URLsForDirectory:(NSSearchPathDirectory)d inDomains:(NSSearchPathDomainMask)m {
     NSMutableArray *a = [NSMutableArray array];
     for (NSString *p in NSSearchPathForDirectoriesInDomains(d, m, YES)) [a addObject:[NSURL fileURLWithPath:p isDirectory:YES]];

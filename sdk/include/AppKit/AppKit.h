@@ -745,10 +745,21 @@ APPKIT_EXTERN NSNotificationName const NSViewFrameDidChangeNotification, NSViewB
 APPKIT_EXTERN NSApplication *NSApp;
 int NSApplicationMain(int argc, const char *argv[]);
 void NSBeep(void);
+@class NSSound;
+@protocol NSSoundDelegate <NSObject>
+@optional
+- (void)sound:(NSSound *)sound didFinishPlaying:(BOOL)finished;
+@end
+/* WAV files (PCM 8/16/24/32-bit and float) played through the host's audio output */
 @interface NSSound : NSObject <NSCopying>
-@property(nullable, readonly, copy) NSString *name; - (BOOL)setName:(nullable NSString *)n; @property float volume; @property BOOL loops; @property(nullable, assign) id delegate;
+@property(nullable, readonly, copy) NSString *name; - (BOOL)setName:(nullable NSString *)n; @property float volume; @property BOOL loops;
+@property(nullable, assign) id<NSSoundDelegate> delegate;
+@property(readonly) NSTimeInterval duration; @property NSTimeInterval currentTime; @property(readonly) BOOL isPlaying;
 + (nullable instancetype)soundNamed:(NSString *)n;
-- (BOOL)play; - (BOOL)stop;
+- (nullable instancetype)initWithContentsOfFile:(NSString *)path byReference:(BOOL)byRef;
+- (nullable instancetype)initWithContentsOfURL:(NSURL *)url byReference:(BOOL)byRef;
+- (nullable instancetype)initWithData:(NSData *)data;
+- (BOOL)play; - (BOOL)stop; - (BOOL)pause; - (BOOL)resume;
 @end
 void NSRectFill(NSRect r); void NSFrameRect(NSRect r); void NSRectFillUsingOperation(NSRect r, NSCompositingOperation op);
 void NSFrameRectWithWidth(NSRect r, CGFloat w); void NSRectClip(NSRect r); void NSEraseRect(NSRect r);

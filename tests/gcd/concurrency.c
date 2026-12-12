@@ -95,6 +95,8 @@ static void test_serial_and_target(void) {
     dispatch_release(child2);
     dispatch_release(child1);
     dispatch_release(parent);
+    /* Wait briefly for the worker thread to unwind nested drain() frames and drop its internal retain on parent. */
+    for (int i = 0; i < 500 && atomic_load(&g_spec_dtor_calls) == 0; i++) usleep(1000);
     CHECK(atomic_load(&g_spec_dtor_calls) == 1, "queue-specific destructor not called on queue release (%d)", atomic_load(&g_spec_dtor_calls));
 }
 

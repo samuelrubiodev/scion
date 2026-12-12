@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+- Real memory and CPU figures: `host_statistics(64)` (`HOST_VM_INFO64`, `HOST_VM_INFO`, `HOST_CPU_LOAD_INFO`,
+  `HOST_LOAD_INFO`), `host_processor_info`, `task_info` (`MACH_TASK_BASIC_INFO`, `TASK_VM_INFO`, thread times),
+  `proc_pidinfo(PROC_PIDTASKINFO)` for this process, `getrusage` and `sysctl` `hw.memsize` (so
+  `NSProcessInfo.physicalMemory` is the machine's). New host call `PROC_STATS`: `/proc` on Linux, Windows'
+  `GlobalMemoryStatusEx`, `GetSystemTimes` and process counters.
+
+- `NSSound` plays WAV files (PCM 8/16/24/32-bit and float, any rate and channel count) through the host's audio
+  output: `initWithContentsOfFile:`/`URL:`/`initWithData:`, `soundNamed:` (the app's resources), `play`, `stop`,
+  `pause`, `resume`, `loops`, `volume`, `duration`, `isPlaying` and the delegate's `sound:didFinishPlaying:`. Closes #7.
+- ImageIO reads images: `CGImageSourceCreateWithURL`/`WithData`, `CGImageSourceCopyPropertiesAtIndex` (pixel width and
+  height), `CGImageSourceCreateImageAtIndex` and `CGImageSourceCreateThumbnailAtIndex` (scaled to
+  `kCGImageSourceThumbnailMaxPixelSize`); `CGImageDestinationCreateWithData` and the JPEG quality option. Apps that link
+  ImageIO.framework get it from AppKit.dylib. PureMac's image thumbnails use it.
+
+- `NSFileManager.homeDirectoryForCurrentUser` and `homeDirectoryForUser:` (Whisky's settings read it at launch).
+
 - SwiftUI animations: `withAnimation` (and its completion), `Transaction`, `withTransaction`, `transaction(_:)`,
   `animation(_:value:)`, `Binding.animation(_:)`; linear, eased and bezier curves, springs (`spring`, `smooth`,
   `snappy`, `bouncy`, `interpolatingSpring`), delay, speed and repeats. Frames, opacity, `rotationEffect` and

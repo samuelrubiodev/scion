@@ -191,6 +191,16 @@ enum {
     PROC_SPAWN, /* struct dspawn * -> pid */
     PROC_WAIT,  /* pid (-1 any child), int *status, options (D_WNOHANG) -> pid, 0 (WNOHANG, none ended) */
     PROC_KILL,  /* pid, sig (0: does it exist) */
+    PROC_STATS, /* struct dstats * -> 0: the machine's memory and CPU time, and this process's */
+};
+/* PROC_STATS. Times in ns; the CPU times are all CPUs together since boot; loads are the 1, 5 and 15 minute averages
+ * (0 on Windows, which has none) */
+struct dstats {
+    uint64_t mem_total, mem_free, mem_available;   /* bytes; available: free plus what can be reclaimed (caches) */
+    uint64_t cpu_user, cpu_system, cpu_idle, cpu_nice;
+    uint64_t self_resident, self_virtual, self_user, self_system, self_resident_peak;
+    double load[3];
+    uint32_t self_threads, pad;
 };
 /* posix_spawn: a Mach-O program runs in a new scion, anything else natively (Windows: an .exe, found on PATH for
  * /bin, /usr/bin... paths). File actions run in order; Windows hands the child its descriptors 0-2 only. */

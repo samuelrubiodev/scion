@@ -229,6 +229,7 @@ extern void _scion_objc_mem_stats(struct ScionObjcMemStats *out);
 @public
     pthread_mutex_t slot_mu;
     NSObject *slot;
+    int ready;
     int done;
     int64_t ops;
 }
@@ -248,6 +249,7 @@ extern void _scion_objc_mem_stats(struct ScionObjcMemStats *out);
 static void *sync_handoff_consumer(void *arg) {
     _SyncHandoffCtx *ctx = (__bridge _SyncHandoffCtx *)arg;
     @autoreleasepool {
+        __atomic_fetch_add(&ctx->ready, 1, __ATOMIC_RELEASE);
         for (;;) {
             NSObject *local = nil;
             pthread_mutex_lock(&ctx->slot_mu);
@@ -257,7 +259,7 @@ static void *sync_handoff_consumer(void *arg) {
             if (local) {
                 @synchronized (local) {
                     @synchronized (local) {
-                        __atomic_fetch_add(&ctx->ops, 1, __ATOMIC_RELAXED);
+                        __atomic_fetch_add(&ctx->ops, 1, __ATOMIC_RELEASE);
                     }
                 }
                 local = nil;
@@ -306,8 +308,15 @@ static void test_synchronized_lifecycle(void) {
     _SyncHandoffCtx *hctx = [[_SyncHandoffCtx alloc] init];
 
     pthread_t cons[3];
+    int created = 0;
     for (int i = 0; i < 3; i++) {
-        CHECK(pthread_create(&cons[i], NULL, sync_handoff_consumer, (__bridge void *)hctx) == 0, "pthread_create handoff %d", i);
+        int rc = pthread_create(&cons[i], NULL, sync_handoff_consumer, (__bridge void *)hctx);
+        CHECK(rc == 0, "pthread_create handoff %d", i);
+        if (rc == 0) created++;
+    }
+    /* Wait for all consumers to enter their loop so the producer always exercises real concurrency. */
+    while (__atomic_load_n(&hctx->ready, __ATOMIC_ACQUIRE) < created) {
+        sched_yield();
     }
     for (int i = 0; i < 2000; i++) {
         @autoreleasepool {
@@ -321,6 +330,10 @@ static void test_synchronized_lifecycle(void) {
             fresh = nil;
             if ((i & 31) == 0) sched_yield();
         }
+    }
+    /* Keep the final slot published until consumers have observed at least one handoff. */
+    for (int w = 0; w < 2000 && __atomic_load_n(&hctx->ops, __ATOMIC_ACQUIRE) == 0; w++) {
+        usleep(1000);
     }
     pthread_mutex_lock(&hctx->slot_mu);
     hctx->slot = nil;

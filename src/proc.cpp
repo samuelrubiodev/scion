@@ -9,7 +9,11 @@
 #include <mutex>
 #ifdef _WIN32
 #include <windows.h>
+#include <psapi.h>
 #else
+#include <stdio.h>
+#include <sys/resource.h>
+#include <unistd.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
@@ -215,6 +219,20 @@ static A proc_kill(A pid, A sig) {
     return rc;
 }
 
+/* GlobalMemoryStatusEx, GetSystemTimes (kernel time includes idle) and this process's counters; no load averages */
+static A proc_stats(dstats *s) {
+    MEMORYSTATUSEX m{sizeof m};
+    if (GlobalMemoryStatusEx(&m)) { s->mem_total = m.ullTotalPhys; s->mem_free = s->mem_available = m.ullAvailPhys; }
+    auto ns = [](FILETIME t) { return (((uint64_t)t.dwHighDateTime << 32) | t.dwLowDateTime) * 100; };
+    FILETIME idle, kern, user, c, e;
+    if (GetSystemTimes(&idle, &kern, &user)) { s->cpu_idle = ns(idle); s->cpu_system = ns(kern) - ns(idle); s->cpu_user = ns(user); }
+    if (GetProcessTimes(GetCurrentProcess(), &c, &e, &kern, &user)) { s->self_system = ns(kern); s->self_user = ns(user); }
+    PROCESS_MEMORY_COUNTERS_EX pm{}; pm.cb = sizeof pm;
+    if (K32GetProcessMemoryInfo(GetCurrentProcess(), (PROCESS_MEMORY_COUNTERS *)&pm, sizeof pm)) {
+        s->self_resident = pm.WorkingSetSize; s->self_resident_peak = pm.PeakWorkingSetSize; s->self_virtual = pm.PrivateUsage;
+    }
+    return 0;
+}
 #else
 /* ======================================================================= Linux */
 A host_open_flags(A fl);   /* host_linux.cpp */
@@ -300,6 +318,43 @@ static A proc_kill(A pid, A sig) {
     if (sig < 0 || sig >= 32 || (sig && !g_sigs[sig])) return -D_EINVAL;
     return ::kill((pid_t)pid, g_sigs[sig]) ? -errno : 0;
 }
+/* /proc: meminfo, stat (clock ticks), loadavg and this process's status and times */
+static A proc_stats(dstats *s) {
+    char line[256]; unsigned long long v;
+    if (FILE *f = fopen("/proc/meminfo", "r")) {
+        while (fgets(line, sizeof line, f)) {
+            if (sscanf(line, "MemTotal: %llu", &v) == 1) s->mem_total = v << 10;
+            else if (sscanf(line, "MemFree: %llu", &v) == 1) s->mem_free = v << 10;
+            else if (sscanf(line, "MemAvailable: %llu", &v) == 1) s->mem_available = v << 10;
+        }
+        fclose(f);
+    }
+    double tick = 1e9 / sysconf(_SC_CLK_TCK);
+    if (FILE *f = fopen("/proc/stat", "r")) {
+        unsigned long long u = 0, n = 0, sy = 0, id = 0, io = 0, irq = 0, sirq = 0;
+        if (fscanf(f, "cpu %llu %llu %llu %llu %llu %llu %llu", &u, &n, &sy, &id, &io, &irq, &sirq) >= 4) {
+            s->cpu_user = (uint64_t)(u * tick); s->cpu_nice = (uint64_t)(n * tick);
+            s->cpu_system = (uint64_t)((sy + irq + sirq) * tick); s->cpu_idle = (uint64_t)((id + io) * tick);
+        }
+        fclose(f);
+    }
+    if (FILE *f = fopen("/proc/loadavg", "r")) { if (fscanf(f, "%lf %lf %lf", &s->load[0], &s->load[1], &s->load[2]) != 3) s->load[0] = 0; fclose(f); }
+    if (FILE *f = fopen("/proc/self/status", "r")) {
+        while (fgets(line, sizeof line, f)) {
+            if (sscanf(line, "VmRSS: %llu", &v) == 1) s->self_resident = v << 10;
+            else if (sscanf(line, "VmHWM: %llu", &v) == 1) s->self_resident_peak = v << 10;
+            else if (sscanf(line, "VmSize: %llu", &v) == 1) s->self_virtual = v << 10;
+            else if (sscanf(line, "Threads: %llu", &v) == 1) s->self_threads = (uint32_t)v;
+        }
+        fclose(f);
+    }
+    struct rusage ru;
+    if (!getrusage(RUSAGE_SELF, &ru)) {
+        s->self_user = (uint64_t)ru.ru_utime.tv_sec * 1000000000 + ru.ru_utime.tv_usec * 1000ull;
+        s->self_system = (uint64_t)ru.ru_stime.tv_sec * 1000000000 + ru.ru_stime.tv_usec * 1000ull;
+    }
+    return 0;
+}
 #endif
 
 HCABI A hc_proc(A op, A a, A b, A c, A, A) {
@@ -307,6 +362,7 @@ HCABI A hc_proc(A op, A a, A b, A c, A, A) {
     case PROC_SPAWN: { dspawn *s = GP<dspawn>(a); return s ? proc_spawn(s) : -D_EINVAL; }
     case PROC_WAIT: return proc_wait(a, b, c);
     case PROC_KILL: return proc_kill(a, b);
+    case PROC_STATS: { dstats *s = GP<dstats>(a); if (!s) return -D_EINVAL; *s = dstats{}; return proc_stats(s); }
     }
     return -D_EINVAL;
 }

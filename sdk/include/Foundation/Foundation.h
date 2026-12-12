@@ -771,7 +771,8 @@ NS_SWIFT_NAME(FileHandle)
 - (BOOL)moveItemAtURL:(NSURL *)a toURL:(NSURL *)b error:(NSError **)error;
 - (BOOL)copyItemAtURL:(NSURL *)a toURL:(NSURL *)b error:(NSError **)error;
 - (BOOL)setAttributes:(NSDictionary *)a ofItemAtPath:(NSString *)p error:(NSError **)error;
-@property (readonly, copy) NSURL *temporaryDirectory;
+@property (readonly, copy) NSURL *temporaryDirectory; @property (readonly, copy) NSURL *homeDirectoryForCurrentUser;
+- (nullable NSURL *)homeDirectoryForUser:(NSString *)userName;
 - (NSArray<NSURL *> *)URLsForDirectory:(NSSearchPathDirectory)d inDomains:(NSSearchPathDomainMask)m;
 - (nullable NSURL *)URLForDirectory:(NSSearchPathDirectory)d inDomain:(NSSearchPathDomainMask)m appropriateForURL:(nullable NSURL *)u create:(BOOL)c error:(NSError **)error;
 @end

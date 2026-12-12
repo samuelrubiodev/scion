@@ -1182,26 +1182,94 @@ static NSDictionary *mw_ut_ext(void) {
 @end
 
 /* a CGImageDestinationRef is this object (CFRelease releases it); the image is encoded when finalized */
-@interface _MWImageDestination : NSObject { @public NSString *_path; NSBitmapImageFileType _type; NSBitmapImageRep *_rep; } @end
+@interface _MWImageDestination : NSObject { @public NSString *_path; NSMutableData *_data; NSBitmapImageFileType _type; NSBitmapImageRep *_rep; NSDictionary *_props; } @end
 @implementation _MWImageDestination
-- (void)dealloc { [_path release]; [_rep release]; [super dealloc]; }
+- (void)dealloc { [_path release]; [_data release]; [_rep release]; [_props release]; [super dealloc]; }
 @end
-CGImageDestinationRef CGImageDestinationCreateWithURL(CFURLRef url, CFStringRef type, size_t count, CFDictionaryRef options) {
-    NSString *t = (NSString *)type, *path = [(NSURL *)url path];
-    if (!path || !t) return NULL;
+CFStringRef const kCGImageDestinationLossyCompressionQuality = CFSTR("kCGImageDestinationLossyCompressionQuality");
+static _MWImageDestination *mw_dest(CFStringRef type) {
+    NSString *t = (NSString *)type;
+    if (!t) return nil;
     _MWImageDestination *d = [_MWImageDestination new];
-    d->_path = [path copy];
     d->_type = [t isEqual:@"public.jpeg"] ? NSBitmapImageFileTypeJPEG : [t isEqual:@"public.tiff"] ? NSBitmapImageFileTypeTIFF
              : [t isEqual:@"com.compuserve.gif"] ? NSBitmapImageFileTypeGIF : [t isEqual:@"com.microsoft.bmp"] ? NSBitmapImageFileTypeBMP : NSBitmapImageFileTypePNG;
+    return d;
+}
+CGImageDestinationRef CGImageDestinationCreateWithURL(CFURLRef url, CFStringRef type, size_t count, CFDictionaryRef options) {
+    NSString *path = [(NSURL *)url path];
+    _MWImageDestination *d = path ? mw_dest(type) : nil;
+    if (d) d->_path = [path copy];
+    return (CGImageDestinationRef)d;
+}
+/* the encoded image is appended to data when finalized */
+CGImageDestinationRef CGImageDestinationCreateWithData(CFMutableDataRef data, CFStringRef type, size_t count, CFDictionaryRef options) {
+    _MWImageDestination *d = data ? mw_dest(type) : nil;
+    if (d) d->_data = [(NSMutableData *)data retain];
     return (CGImageDestinationRef)d;
 }
 void CGImageDestinationAddImage(CGImageDestinationRef d, CGImageRef image, CFDictionaryRef properties) {
     _MWImageDestination *x = (_MWImageDestination *)d;
     if (!x || !image) return;
     [x->_rep release]; x->_rep = [[NSBitmapImageRep alloc] initWithCGImage:image];
+    NSNumber *q = [(NSDictionary *)properties objectForKey:(NSString *)kCGImageDestinationLossyCompressionQuality];
+    [x->_props release]; x->_props = [(q ? @{NSImageCompressionFactor: q} : @{}) retain];
 }
 bool CGImageDestinationFinalize(CGImageDestinationRef d) {
     _MWImageDestination *x = (_MWImageDestination *)d;
-    NSData *data = x && x->_rep ? [x->_rep representationUsingType:x->_type properties:@{}] : nil;
-    return data && [data writeToFile:x->_path atomically:YES];
+    NSData *data = x && x->_rep ? [x->_rep representationUsingType:x->_type properties:x->_props ?: @{}] : nil;
+    if (!data) return false;
+    if (x->_data) { [x->_data appendData:data]; return true; }
+    return [data writeToFile:x->_path atomically:YES];
+}
+
+/* a CGImageSourceRef is this object: the encoded bytes, decoded (by NSBitmapImageRep) when an image is asked for */
+@interface _MWImageSource : NSObject { @public NSData *_data; NSBitmapImageRep *_rep; } @end
+@implementation _MWImageSource
+- (void)dealloc { [_data release]; [_rep release]; [super dealloc]; }
+- (NSBitmapImageRep *)rep { if (!_rep) _rep = [[NSBitmapImageRep alloc] initWithData:_data]; return _rep; }
+@end
+CFStringRef const kCGImagePropertyPixelWidth = CFSTR("PixelWidth"), kCGImagePropertyPixelHeight = CFSTR("PixelHeight");
+CFStringRef const kCGImageSourceThumbnailMaxPixelSize = CFSTR("kCGImageSourceThumbnailMaxPixelSize");
+CFStringRef const kCGImageSourceCreateThumbnailFromImageAlways = CFSTR("kCGImageSourceCreateThumbnailFromImageAlways");
+CFStringRef const kCGImageSourceCreateThumbnailFromImageIfAbsent = CFSTR("kCGImageSourceCreateThumbnailFromImageIfAbsent");
+CFStringRef const kCGImageSourceCreateThumbnailWithTransform = CFSTR("kCGImageSourceCreateThumbnailWithTransform");
+CFStringRef const kCGImageSourceShouldCache = CFSTR("kCGImageSourceShouldCache");
+CFStringRef const kCGImageSourceShouldCacheImmediately = CFSTR("kCGImageSourceShouldCacheImmediately");
+CGImageSourceRef CGImageSourceCreateWithData(CFDataRef data, CFDictionaryRef options) {
+    if (!data) return NULL;
+    _MWImageSource *s = [_MWImageSource new];
+    s->_data = [(NSData *)data copy];
+    return (CGImageSourceRef)s;
+}
+CGImageSourceRef CGImageSourceCreateWithURL(CFURLRef url, CFDictionaryRef options) {
+    NSData *d = url ? [NSData dataWithContentsOfURL:(NSURL *)url] : nil;
+    return d ? CGImageSourceCreateWithData((CFDataRef)d, options) : NULL;
+}
+size_t CGImageSourceGetCount(CGImageSourceRef s) { return s && [(_MWImageSource *)s rep] ? 1 : 0; }   /* ponytail: one frame */
+CGImageRef CGImageSourceCreateImageAtIndex(CGImageSourceRef s, size_t i, CFDictionaryRef options) {
+    NSBitmapImageRep *r = s && i == 0 ? [(_MWImageSource *)s rep] : nil;
+    return r ? CGImageRetain([r CGImage]) : NULL;
+}
+CFDictionaryRef CGImageSourceCopyPropertiesAtIndex(CGImageSourceRef s, size_t i, CFDictionaryRef options) {
+    NSBitmapImageRep *r = s && i == 0 ? [(_MWImageSource *)s rep] : nil;
+    if (!r) return NULL;
+    return (CFDictionaryRef)[@{(NSString *)kCGImagePropertyPixelWidth: @(r.pixelsWide), (NSString *)kCGImagePropertyPixelHeight: @(r.pixelsHigh)} retain];
+}
+/* the image scaled down so its longer side is at most kCGImageSourceThumbnailMaxPixelSize (never up); ponytail: no EXIF
+   thumbnails or orientation, so every option to make one from the image is taken as yes */
+CGImageRef CGImageSourceCreateThumbnailAtIndex(CGImageSourceRef s, size_t i, CFDictionaryRef options) {
+    CGImageRef full = CGImageSourceCreateImageAtIndex(s, i, options);
+    if (!full) return NULL;
+    double w = CGImageGetWidth(full), h = CGImageGetHeight(full), side = w > h ? w : h;
+    NSNumber *max = [(NSDictionary *)options objectForKey:(NSString *)kCGImageSourceThumbnailMaxPixelSize];
+    double k = max && max.doubleValue > 0 && side > max.doubleValue ? max.doubleValue / side : 1;
+    if (k == 1) return full;
+    size_t tw = (size_t)(w * k + 0.5) ?: 1, th = (size_t)(h * k + 0.5) ?: 1;
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    CGContextRef c = CGBitmapContextCreate(NULL, tw, th, 8, tw * 4, cs, kCGImageAlphaPremultipliedLast);
+    CGContextSetInterpolationQuality(c, kCGInterpolationHigh);
+    CGContextDrawImage(c, CGRectMake(0, 0, tw, th), full);
+    CGImageRef thumb = CGBitmapContextCreateImage(c);
+    CGContextRelease(c); CGColorSpaceRelease(cs); CGImageRelease(full);
+    return thumb;
 }

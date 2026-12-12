@@ -273,7 +273,7 @@ static std::string expand(const std::string &p, Image *loader) {
 static std::string locate(const std::string &name, Image *loader) {
     static const std::map<std::string, std::string> alias = {
         {"CoreFoundation", "Foundation"}, {"QuartzCore", "Metal"}, {"MetalFX", "Metal"}, {"Cocoa", "AppKit"}, {"CoreGraphics", "AppKit"}, {"CoreText", "AppKit"}, {"ApplicationServices", "AppKit"},
-        {"CoreVideo", "AppKit"}, {"MetalKit", "AppKit"}, {"CoreHaptics", "GameController"}, {"AudioUnit", "AudioToolbox"}, {"CoreAudio", "AudioToolbox"}, {"CoreServices", "Foundation"}, {"EventKit", "Foundation"}, {"ScriptingBridge", "Foundation"}, {"libSystem.B", "libSystem.B"},
+        {"CoreVideo", "AppKit"}, {"ImageIO", "AppKit"}, {"MetalKit", "AppKit"}, {"CoreHaptics", "GameController"}, {"AudioUnit", "AudioToolbox"}, {"CoreAudio", "AudioToolbox"}, {"CoreServices", "Foundation"}, {"EventKit", "Foundation"}, {"ScriptingBridge", "Foundation"}, {"libSystem.B", "libSystem.B"},
         {"libc++abi", "libc++.1"}, {"libc++", "libc++.1"},
     };
     if (!name.rfind("@rpath/", 0)) {

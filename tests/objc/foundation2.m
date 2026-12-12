@@ -1,6 +1,11 @@
 /* More Foundation (JSON, NSRunLoop/NSTimer, notifications, NSOperationQueue, NSHashTable, NSNumberFormatter, NSSecureCoding/NIBArchive). Prints "FOUNDATION2 OK". */
 #import <Foundation/Foundation.h>
 #include <string.h>
+#include <unistd.h>
+int proc_pidinfo(int pid, int flavor, uint64_t arg, void *buf, int size);
+#include <mach/mach.h>
+#include <sys/sysctl.h>
+#include <sys/resource.h>
 int printf(const char *, ...);
 static int fails;
 #define CHECK(...) do { if (__VA_ARGS__) printf("ok   %s\n", #__VA_ARGS__); else { printf("FAIL %s (line %d)\n", #__VA_ARGS__, __LINE__); fails++; } } while (0)
@@ -43,6 +48,29 @@ static NSData *make_nib_archive(uint32_t nobj, uint32_t oobj, uint32_t nkey, uin
 
 int main(void) {
     @autoreleasepool {
+        /* the home folder as a URL */
+        NSURL *home = [[NSFileManager defaultManager] homeDirectoryForCurrentUser];
+        CHECK(home.isFileURL && [home.path isEqualToString:NSHomeDirectory()] && [home.absoluteString hasSuffix:@"/"]);
+        /* the machine's memory and CPU time; this process's */
+        uint64_t memsize = 0; size_t msz = 8;
+        CHECK(sysctlbyname("hw.memsize", &memsize, &msz, NULL, 0) == 0 && memsize > (64ull << 20) && memsize == NSProcessInfo.processInfo.physicalMemory);
+        unsigned vm[38]; mach_msg_type_number_t vmc = 38;
+        CHECK(host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t)vm, &vmc) == 0 && vmc == 38);
+        double pages = (double)vm[0] + vm[1] + vm[2], page = (double)getpagesize();
+        CHECK(pages * page > memsize * 0.8 && pages * page < memsize * 1.2);
+        unsigned c0[4], c1[4]; mach_msg_type_number_t tc = 4;
+        CHECK(host_statistics(mach_host_self(), HOST_CPU_LOAD_INFO, (host_info_t)c0, &tc) == 0 && tc == 4 && c0[0] + c0[1] + c0[2] > 0);
+        volatile double spin = 0; for (int i = 0; i < 60000000; i++) spin += i * 0.5;
+        tc = 4; host_statistics(mach_host_self(), HOST_CPU_LOAD_INFO, (host_info_t)c1, &tc);
+        CHECK(c1[0] + c1[1] + c1[2] + c1[3] >= c0[0] + c0[1] + c0[2] + c0[3]);
+        natural_t ncpu = 0; mach_msg_type_number_t pcnt = 0; processor_info_array_t per = NULL;
+        CHECK(host_processor_info(mach_host_self(), PROCESSOR_CPU_LOAD_INFO, &ncpu, &per, &pcnt) == 0 && ncpu == NSProcessInfo.processInfo.processorCount && pcnt == ncpu * 4);
+        uint64_t pti[12] = {0};
+        CHECK(proc_pidinfo(getpid(), 4, 0, pti, sizeof pti) == 96 && pti[1] > (1u << 20) && pti[2] > 0);
+        mach_task_basic_info_data_t tb; mach_msg_type_number_t tbc = MACH_TASK_BASIC_INFO_COUNT;
+        CHECK(task_info(mach_task_self(), MACH_TASK_BASIC_INFO, (task_info_t)&tb, &tbc) == 0 && tb.resident_size > (1u << 20));
+        struct rusage ru;
+        CHECK(getrusage(RUSAGE_SELF, &ru) == 0 && ru.ru_utime.tv_sec * 1000000 + ru.ru_utime.tv_usec > 0 && ru.ru_maxrss > 0);
         /* JSON: reading */
         NSData *d = [@"{\"name\":\"Ana\",\"age\":30,\"pi\":3.25,\"ok\":true,\"none\":null,\"list\":[1,\"two\",[3]],\"esc\":\"a\\\"b\\\\c\\u00f1\\ud83d\\ude00\\/\"}" dataUsingEncoding:NSUTF8StringEncoding];
         NSError *e = nil;
