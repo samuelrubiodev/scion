@@ -810,12 +810,17 @@ static LayoutPlan *plan_acquire(void *root, int n, const Term *terms, size_t nt,
     }
     if (slot >= 0) {
         layout_plan_free(&g_plan_cache[slot]);
+        g_plan_cache[slot].valid = NO;
         g_plan_cache[slot].in_use = YES;
-        g_plan_cache[slot].lru = ++g_plan_clock;
         pthread_mutex_unlock(&g_plan_mu);
-        layout_plan_build(&g_plan_cache[slot], root, n, terms, nt, keys, hash);
-        g_plan_cache[slot].in_use = YES;
-        g_plan_cache[slot].lru = g_plan_clock;
+        LayoutPlan local_plan;
+        layout_plan_build(&local_plan, root, n, terms, nt, keys, hash);
+        pthread_mutex_lock(&g_plan_mu);
+        local_plan.valid = YES;
+        local_plan.in_use = YES;
+        local_plan.lru = ++g_plan_clock;
+        g_plan_cache[slot] = local_plan;
+        pthread_mutex_unlock(&g_plan_mu);
         *cache_hit = NO;
         *owned_temp = NO;
         return &g_plan_cache[slot];

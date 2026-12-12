@@ -3,6 +3,7 @@
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <pthread.h>
 #include <stdlib.h>
 
 static int g_fail = 0;
@@ -458,6 +459,63 @@ static void test_seeded_random_hierarchy(void) {
     }
 }
 
+/* 7. Negative stress test (AUD2-01): concurrent/reentrant plan cache build + view dealloc. */
+static volatile int g_cache_stress_fail = 0;
+
+static void *plan_cache_worker(void *arg) {
+    int tid = (int)(intptr_t)arg;
+    for (int iter = 0; iter < 40; iter++) {
+        @autoreleasepool {
+            int count = (iter % 3 == 0) ? 10 : 4; /* mix sparse (>24 vars) and dense (<=24 vars) */
+            SolverTestView *root = [[SolverTestView alloc] initWithFrame:NSMakeRect(0, 0, 400, 300)];
+            root.customFlipped = YES;
+            __block int reentered = 0;
+            root.onLayout = ^(SolverTestView *v) {
+                if (!reentered) {
+                    reentered = 1;
+                    NSSize fit = [v fittingSize];
+                    if (!isfinite(fit.width) || !isfinite(fit.height) || fit.width < 0 || fit.height < 0)
+                        __atomic_fetch_add(&g_cache_stress_fail, 1, __ATOMIC_RELAXED);
+                }
+            };
+            SolverTestView *prev = nil;
+            for (int i = 0; i < count; i++) {
+                SolverTestView *c = [[SolverTestView alloc] initWithFrame:NSZeroRect];
+                c.translatesAutoresizingMaskIntoConstraints = NO;
+                c.customIntrinsic = NSMakeSize(20.0 + (double)((tid + i) % 15), 18.0);
+                [root addSubview:c];
+                if (!prev) {
+                    [root addConstraint:pin(c, NSLayoutAttributeLeading, NSLayoutRelationEqual, root, NSLayoutAttributeLeading, 1, 4, 1000)];
+                } else {
+                    [root addConstraint:pin(c, NSLayoutAttributeLeading, NSLayoutRelationEqual, prev, NSLayoutAttributeTrailing, 1, 2, 1000)];
+                }
+                [root addConstraint:pin(c, NSLayoutAttributeTop, NSLayoutRelationEqual, root, NSLayoutAttributeTop, 1, 4, 1000)];
+                [root addConstraint:pin(c, NSLayoutAttributeWidth, NSLayoutRelationEqual, nil, NSLayoutAttributeNotAnAttribute, 1, 20.0 + (double)(i % 5), 1000)];
+                [root addConstraint:pin(c, NSLayoutAttributeHeight, NSLayoutRelationEqual, nil, NSLayoutAttributeNotAnAttribute, 1, 18.0, 1000)];
+                prev = c;
+            }
+            root.needsLayout = YES;
+            [root layoutSubtreeIfNeeded];
+            NSSize fit = [root fittingSize];
+            if (!isfinite(fit.width) || !isfinite(fit.height))
+                __atomic_fetch_add(&g_cache_stress_fail, 1, __ATOMIC_RELAXED);
+            /* root and subviews dealloc at end of autoreleasepool, racing mw_layout_view_dealloc against plan_acquire */
+        }
+    }
+    return NULL;
+}
+
+static void test_plan_cache_concurrent_stress(void) {
+    g_cache_stress_fail = 0;
+    pthread_t th[4];
+    for (int i = 0; i < 4; i++) {
+        check(pthread_create(&th[i], NULL, plan_cache_worker, (void *)(intptr_t)i) == 0,
+              "plan cache stress thread create");
+    }
+    for (int i = 0; i < 4; i++) pthread_join(th[i], NULL);
+    check(g_cache_stress_fail == 0, "plan cache concurrent build/dealloc stress");
+}
+
 int main(void) {
     @autoreleasepool {
         [NSApplication sharedApplication];
@@ -467,6 +525,7 @@ int main(void) {
         test_embedded_vc_preferred_content_size();
         test_hit_testing_and_no_spurious_layout();
         test_seeded_random_hierarchy();
+        test_plan_cache_concurrent_stress();
     }
     if (g_fail) {
         fprintf(stderr, "AUTOLAYOUT SOLVER FAIL (%d failures)\n", g_fail);
