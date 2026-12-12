@@ -62,7 +62,7 @@ int main(void) {
     int w_ok = mach_vm_write(t, a, (u64)&v, 8), w_ro = mach_vm_write(t, a + 0x4000, (u64)&v, 8);
     int r_ok = mach_vm_read_overwrite(t, a, 8, (u64)&r, &n), r_bad = mach_vm_read_overwrite(t, 0x10, 8, (u64)&r, &n);
     num("vm_write RW (0 expected)=", w_ok); num("vm_write RO (!=0 expected)=", w_ro != 0);
-    num("vm_read valid (0)=", r_ok); num("vm_read invalid (!=0 expected)=", r_bad != 0);
+    num("vm_read valid (0)=", r_ok); num("vm_read invalid (!=0)=", r_bad != 0);
     if (w_ok || !w_ro || r_ok || !r_bad || r != v) { out("FAIL mach_vm\n"); failures++; }
     s = sigsetjmp(jb, 1);
     if (!s) { *(volatile int *)(a + 0x4000) = 5; out("FAIL: writing to RO memory raised no signal\n"); failures++; }
@@ -99,14 +99,16 @@ int main(void) {
     __atomic_store_n(&sig_race_stop, 1, __ATOMIC_RELEASE);
     pthread_join(sender, 0);
     num("sigaction+SIGUSR1 race hits=", (u64)__atomic_load_n(&usr1_hits, __ATOMIC_ACQUIRE));
-    /* AUD2-10: calloc/malloc integer overflow checks */
-    size_t smax = ~(size_t)0;
+    /* AUD2-10: calloc/malloc integer overflow checks (via volatile fn ptrs to prevent -O2 folding) */
+    void *(*volatile fn_calloc)(size_t, size_t) = calloc;
+    void *(*volatile fn_malloc)(size_t) = malloc;
+    volatile size_t smax = ~(size_t)0;
     *__error() = 0;
-    void *ov_c = calloc(smax / 2 + 2, 2);
+    void *ov_c = fn_calloc(smax / 2 + 2, 2);
     int ov_c_err = *__error();
     if (ov_c || ov_c_err != 12 /* ENOMEM */) { out("FAIL calloc overflow\n"); failures++; free(ov_c); }
     *__error() = 0;
-    void *ov_m = malloc(smax - 4);
+    void *ov_m = fn_malloc(smax - 4);
     int ov_m_err = *__error();
     if (ov_m || ov_m_err != 12 /* ENOMEM */) { out("FAIL malloc overflow\n"); failures++; free(ov_m); }
 

@@ -454,12 +454,14 @@ static void test_c11_cross_arch(void) {
 #include <setjmp.h>
 #include <unistd.h>
 
-static sigjmp_buf g_overflow_jb;
+static volatile int g_overflow_fault_count;
 static volatile uint64_t g_overflow_fault_addr;
-static void overflow_segv_handler(int sig, siginfo_t *si, void *uc) {
-    (void)uc;
+static void overflow_segv_handler(int sig, siginfo_t *si, void *ucv) {
+    (void)sig;
+    ucontext_t *uc = (ucontext_t *)ucv;
+    g_overflow_fault_count++;
     g_overflow_fault_addr = (uint64_t)(uintptr_t)si->si_addr;
-    siglongjmp(g_overflow_jb, sig);
+    uc->uc_mcontext->__ss.__pc += 4;
 }
 
 static void test_arm64_valid_overflow_fault(void) {
@@ -467,14 +469,25 @@ static void test_arm64_valid_overflow_fault(void) {
     memset(&sa, 0, sizeof(sa));
     sa.sa_sigaction = overflow_segv_handler;
     sa.sa_flags = SA_SIGINFO;
-    sigaction(SIGSEGV, &sa, &old_sa);
-    int caught = sigsetjmp(g_overflow_jb, 1);
-    if (!caught) {
-        volatile uint64_t *bad = (volatile uint64_t *)(uintptr_t)0xfffffffffffffffcULL;
-        (void)*bad;
-    }
+    CHECK(sigaction(SIGSEGV, &sa, &old_sa) == 0, "B2-H1: sigaction SIGSEGV failed");
+    g_overflow_fault_count = 0;
+    g_overflow_fault_addr = 0;
+    /* ldapur always enters ArmEnv::rd_ordered -> ArmEnv::valid(a, 8, false),
+     * exercising the a + n uint64 wraparound check directly. */
+    register uint64_t x19_val __asm__("x19") = 0xDEADBEEFCAFEBABEull;
+    register uint64_t x20_bad __asm__("x20") = 0xfffffffffffffffcULL;
+    __asm__ volatile(
+        ".arch armv8.4-a\n"
+        "ldapur x19, [x20, #0]\n"
+        : "+r"(x19_val)
+        : "r"(x20_bad)
+        : "memory");
     sigaction(SIGSEGV, &old_sa, NULL);
-    CHECK(caught == SIGSEGV, "B2-H1: near-UINT64_MAX read must raise guest SIGSEGV (got %d)", caught);
+    CHECK(g_overflow_fault_count == 1,
+          "B2-H1: near-UINT64_MAX ldapur must raise guest SIGSEGV (count=%d)", g_overflow_fault_count);
+    CHECK(g_overflow_fault_addr == 0xfffffffffffffffcULL,
+          "B2-H1: expected fault addr 0xfffffffffffffffc, got 0x%llx",
+          (unsigned long long)g_overflow_fault_addr);
 }
 
 struct __attribute__((aligned(16))) CaspPair { uint64_t lo, hi; };
@@ -494,7 +507,6 @@ static void *casp_worker(void *arg) {
             register uint64_t x3 __asm__("x3") = new_hi;
             register void *x4 __asm__("x4") = &g_casp_pair;
             __asm__ volatile(
-                ".arch armv8.4-a\n"
                 "caspal x0, x1, x2, x3, [x4]"
                 : "+r"(x0), "+r"(x1)
                 : "r"(x2), "r"(x3), "r"(x4)
