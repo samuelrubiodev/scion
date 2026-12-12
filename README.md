@@ -58,7 +58,7 @@ with SDL2, FreeType, fontconfig, libpng, libjpeg, libcurl, Vulkan and LLVM 20, p
 
 ```sh
 sudo apt install libsdl2-2.0-0 libfreetype6 libfontconfig1 libpng16-16 libjpeg-turbo8 libcurl4 libvulkan1 libllvm20 \
-                 mesa-vulkan-drivers zenity          # Debian/Ubuntu; zenity gives the file dialogs
+                 mesa-vulkan-drivers zenity libnotify-bin   # Debian/Ubuntu; zenity gives the file dialogs, libnotify-bin notifications
 ./scion path/to/tool --help
 ./scion "path/to/Some App.app"
 ./scion install "path/to/Some App.app"   # application menu entry, icon and file types (freedesktop.org)

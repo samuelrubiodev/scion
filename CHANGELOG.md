@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Notifications appear on the desktop: a delivered `UNNotificationRequest` is shown by the host (Windows: a balloon,
+  a toast on Windows 10/11, from an icon of the app's in the notification area; Linux: `notify-send`, when libnotify is
+  installed), with the app's name. New host call `UI_NOTIFY`.
+
 - UserNotifications: `UNUserNotificationCenter` (always authorized), notification content, sounds, time-interval
   triggers and requests; a notification is delivered when its trigger fires and written to the log (no system toast
   yet). `NSHapticFeedbackManager`, which does nothing. Apps that link UserNotifications.framework get them from

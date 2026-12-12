@@ -218,6 +218,9 @@ static void offscreen(void) {
     UNNotification *first = delivered.firstObject;
     CHECK(delivered.count == 1 && [first.request.content.body isEqualToString:@"3 GB freed"] && [first.request.content isKindOfClass:[UNNotificationContent class]],
           "a notification is delivered (%lu)", (unsigned long)delivered.count);
+    extern int mw_notify_test_last(char *buf, int cap);
+    char shown[256] = "";
+    CHECK(mw_notify_test_last(shown, sizeof shown) == 1 && !strcmp(shown, "Cleaned\n3 GB freed"), "the host shows it (%s)", shown);
     [[NSHapticFeedbackManager defaultPerformer] performFeedbackPattern:NSHapticFeedbackPatternGeneric performanceTime:NSHapticFeedbackPerformanceTimeNow];
     // NSBezierPath
     NSBezierPath *o = [NSBezierPath bezierPathWithOvalInRect:NSMakeRect(0, 0, 10, 10)];

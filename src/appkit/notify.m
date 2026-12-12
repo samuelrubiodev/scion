@@ -1,6 +1,6 @@
-/* notify.m — UserNotifications (local notifications: always authorized; a request is delivered when its trigger fires,
- * which writes it to the log — ponytail: no system toast yet, Windows' and Linux's notification services when an app
- * needs them) and NSHapticFeedbackManager (no trackpad to drive). */
+/* notify.m — UserNotifications (local notifications: always authorized; a request is delivered when its trigger fires:
+ * the host shows it — a balloon/toast on Windows, notify-send on Linux — and it is written to the log) and
+ * NSHapticFeedbackManager (no trackpad to drive). */
 #import "internal.h"
 #import <UserNotifications/UserNotifications.h>
 #include <stdio.h>
@@ -113,6 +113,9 @@ static void mw_later(void (^b)(void)) { dispatch_async(dispatch_get_global_queue
     UNNotificationContent *c = r.content;
     fprintf(stderr, "[notification] %s%s%s%s%s\n", c.title.UTF8String, c.subtitle.length ? " — " : "", c.subtitle.UTF8String,
             c.body.length ? ": " : "", c.body.UTF8String);
+    NSString *body = c.subtitle.length ? [NSString stringWithFormat:@"%@\n%@", c.subtitle, c.body] : c.body;
+    NSString *app = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleName"] ?: [[NSProcessInfo processInfo] processName];
+    ui(UI_NOTIFY, U(c.title.UTF8String), U(body.UTF8String), U(app.UTF8String), 0, 0);
 }
 - (void)addNotificationRequest:(UNNotificationRequest *)r withCompletionHandler:(void (^)(NSError *))h {
     @synchronized (self) {   /* a request with the same identifier replaces the pending one */
@@ -146,6 +149,9 @@ static void mw_later(void (^b)(void)) { dispatch_async(dispatch_get_global_queue
     if (h) { h = [[h copy] autorelease]; mw_later(^{ h(nil); }); }
 }
 @end
+
+/* tests: the last notification the host was asked to show, "title\nbody" */
+int mw_notify_test_last(char *buf, int cap) { return (int)ui(UI_TEST, 9, U(buf), (uint64_t)cap, 0, 0); }
 
 /* ======================================================================= NSHapticFeedbackManager */
 @interface _MWHapticPerformer : NSObject <NSHapticFeedbackPerformer> @end
