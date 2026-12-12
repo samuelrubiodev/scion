@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `NSFileManager.homeDirectoryForCurrentUser` and `homeDirectoryForUser:` (Whisky's settings read it at launch).
+
 - SwiftUI animations: `withAnimation` (and its completion), `Transaction`, `withTransaction`, `transaction(_:)`,
   `animation(_:value:)`, `Binding.animation(_:)`; linear, eased and bezier curves, springs (`spring`, `smooth`,
   `snappy`, `bouncy`, `interpolatingSpring`), delay, speed and repeats. Frames, opacity, `rotationEffect` and
