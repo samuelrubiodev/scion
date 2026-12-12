@@ -238,9 +238,21 @@ int flock(int fd, int op) { return 0; } /* ponytail: one process per data direct
 struct rlimit { uint64_t cur, max; };
 int getrlimit(int r, struct rlimit *l) { l->cur = 256; l->max = 0x7fffffffffffffffull; return 0; }
 int setrlimit(int r, const struct rlimit *l) { return 0; }
-int getrusage(int who, void *ru) { memset(ru, 0, 144); return 0; }
+/* the machine's and this process's memory and CPU time (PROC_STATS) */
+static struct dstats host_stats(void) { struct dstats s; memset(&s, 0, sizeof s); H(proc, PROC_STATS, &s); return s; }
+/* user and system time and the peak resident size (bytes, as Darwin reports it); children: none counted */
+int getrusage(int who, void *ru) {
+    memset(ru, 0, 144);
+    if (who != 0) return 0;
+    struct dstats s = host_stats();
+    int64_t *t = ru;
+    t[0] = (int64_t)(s.self_user / 1000000000); t[1] = (int64_t)(s.self_user / 1000 % 1000000);
+    t[2] = (int64_t)(s.self_system / 1000000000); t[3] = (int64_t)(s.self_system / 1000 % 1000000);
+    t[4] = (int64_t)s.self_resident_peak;
+    return 0;
+}
 
-enum { CTL_KERN = 1, CTL_HW = 6, KERN_OSRELEASE = 2, HW_NCPU = 3, HW_PAGESIZE = 7 };
+enum { CTL_KERN = 1, CTL_HW = 6, KERN_OSRELEASE = 2, HW_NCPU = 3, HW_PAGESIZE = 7, HW_MEMSIZE = 24 };
 #ifdef __x86_64__
 #define PAGE 4096
 #else
@@ -256,11 +268,14 @@ int sysctl(int *mib, unsigned n, void *old, size_t *oldlen, void *nw, size_t nwl
     int v;
     if (n == 2 && mib[0] == CTL_HW && mib[1] == HW_NCPU) return v = (int)H(ncpu), sysout(old, oldlen, &v, 4);
     if (n == 2 && mib[0] == CTL_HW && mib[1] == HW_PAGESIZE) return v = PAGE, sysout(old, oldlen, &v, 4);
+    if (n == 2 && mib[0] == CTL_HW && mib[1] == HW_MEMSIZE) { uint64_t q = host_stats().mem_total; return sysout(old, oldlen, &q, 8); }
     if (n == 2 && mib[0] == CTL_KERN && mib[1] == KERN_OSRELEASE) return sysout(old, oldlen, "23.6.0", 7);
     return fail(D_ENOENT);
 }
 int sysctlbyname(const char *name, void *old, size_t *oldlen, void *nw, size_t nwlen) {
-    int v;
+    int v; uint64_t q;
+    if (!strcmp(name, "hw.memsize")) return q = host_stats().mem_total, sysout(old, oldlen, &q, 8);
+    if (!strcmp(name, "hw.physicalcpu") || !strcmp(name, "hw.activecpu")) return v = (int)H(ncpu), sysout(old, oldlen, &v, 4);
     if (!strcmp(name, "kern.osrelease")) return sysout(old, oldlen, "23.6.0", 7);
     if (!strcmp(name, "hw.ncpu") || !strcmp(name, "hw.logicalcpu")) return v = (int)H(ncpu), sysout(old, oldlen, &v, 4);
     if (!strcmp(name, "hw.pagesize")) return v = PAGE, sysout(old, oldlen, &v, 4);
@@ -475,10 +490,58 @@ int sendfile(int fd, int s, off_t o, off_t *len, void *h, int f) { return fail(D
 enum { KERN_SUCCESS, KERN_INVALID_ADDRESS, KERN_PROTECTION_FAILURE, KERN_NO_SPACE, KERN_INVALID_ARGUMENT, KERN_FAILURE };
 uint32_t mach_task_self_ = 0x203;
 #if defined(__arm64__)
-uintptr_t vm_page_size = 16384, vm_page_mask = 16383; int vm_page_shift = 14; /* what arm64 macOS reports */
+uintptr_t vm_page_size = 16384, vm_page_mask = 16383, vm_kernel_page_size = 16384; int vm_page_shift = 14; /* what arm64 macOS reports */
 #else
-uintptr_t vm_page_size = 4096, vm_page_mask = 4095; int vm_page_shift = 12;
+uintptr_t vm_page_size = 4096, vm_page_mask = 4095, vm_kernel_page_size = 4096; int vm_page_shift = 12;
 #endif
+/* the machine's memory and CPU time from the host (PROC_STATS), in Mach's shapes. Memory in pages: free is free,
+ * inactive what can be reclaimed (caches), active the rest of what is in use (ponytail: nothing wired or compressed) */
+static void vm_counts(const struct dstats *s, uint32_t *free_, uint32_t *active, uint32_t *inactive) {
+    uint64_t avail = s->mem_available < s->mem_free ? s->mem_free : s->mem_available;
+    *free_ = (uint32_t)(s->mem_free / vm_kernel_page_size);
+    *inactive = (uint32_t)((avail - s->mem_free) / vm_kernel_page_size);
+    *active = (uint32_t)((s->mem_total > avail ? s->mem_total - avail : 0) / vm_kernel_page_size);
+}
+enum { HOST_LOAD_INFO = 1, HOST_VM_INFO = 2, HOST_CPU_LOAD_INFO = 3, HOST_VM_INFO64 = 4 };
+int host_statistics64(uint32_t host, int flavor, void *info, uint32_t *count) {
+    struct dstats s = host_stats();
+    uint32_t *w = info;
+    switch (flavor) {
+    case HOST_VM_INFO64: case HOST_VM_INFO:   /* vm_statistics(64): free, active, inactive, wired first; the rest zero */
+        if (*count < (flavor == HOST_VM_INFO ? 15u : 38u)) return KERN_FAILURE;
+        *count = flavor == HOST_VM_INFO ? 15 : 38;
+        memset(info, 0, *count * 4);
+        vm_counts(&s, &w[0], &w[1], &w[2]);
+        return KERN_SUCCESS;
+    case HOST_CPU_LOAD_INFO:   /* ticks of 1/100 s: user, system, idle, nice */
+        if (*count < 4) return KERN_FAILURE;
+        *count = 4;
+        w[0] = (uint32_t)(s.cpu_user / 10000000); w[1] = (uint32_t)(s.cpu_system / 10000000);
+        w[2] = (uint32_t)(s.cpu_idle / 10000000); w[3] = (uint32_t)(s.cpu_nice / 10000000);
+        return KERN_SUCCESS;
+    case HOST_LOAD_INFO:   /* load averages scaled by 1000, then the mach factors */
+        if (*count < 6) return KERN_FAILURE;
+        *count = 6;
+        for (int i = 0; i < 3; i++) { w[i] = (uint32_t)(s.load[i] * 1000); w[3 + i] = 0; }
+        return KERN_SUCCESS;
+    }
+    return KERN_INVALID_ARGUMENT;
+}
+int host_statistics(uint32_t host, int flavor, void *info, uint32_t *count) { return host_statistics64(host, flavor, info, count); }
+int mach_vm_allocate(uint32_t task, uint64_t *addr, uint64_t size, int flags);
+/* per CPU ticks (PROCESSOR_CPU_LOAD_INFO = 2): ponytail: every CPU gets an equal share of the machine's total */
+int host_processor_info(uint32_t host, int flavor, uint32_t *ncpu, void **info, uint32_t *count) {
+    if (flavor != 2) return KERN_INVALID_ARGUMENT;
+    uint32_t n = (uint32_t)H(ncpu), load[4] = {0}, c = 4;
+    if (!n) n = 1;
+    host_statistics64(host, HOST_CPU_LOAD_INFO, load, &c);
+    uint64_t addr = 0;
+    if (mach_vm_allocate(0, &addr, n * 16, 1)) return 6;   /* KERN_RESOURCE_SHORTAGE */
+    uint32_t *t = (uint32_t *)(uintptr_t)addr;
+    for (uint32_t i = 0; i < n * 4; i++) t[i] = load[i % 4] / n;
+    *ncpu = n; *info = t; *count = n * 4;
+    return KERN_SUCCESS;
+}
 uint32_t mach_thread_self(void) { return self()->port; }
 int pthread_main_np(void) { return self()->port == 0x1000; } /* the first thread registered: the main one */
 uint32_t mach_host_self(void) { return 0x303; }
@@ -524,7 +587,27 @@ int mach_vm_remap(uint32_t tt, uint64_t *taddr, uint64_t size, uint64_t mask, in
 int vm_remap(uint32_t tt, uint64_t *taddr, uint64_t size, uint64_t mask, int flags, uint32_t st, uint64_t saddr,
              int copy, int *cur, int *max, int inh) { return mach_vm_remap(tt, taddr, size, mask, flags, st, saddr, copy, cur, max, inh); }
 int mach_vm_region() { return KERN_INVALID_ADDRESS; }
-int task_info(uint32_t task, int flavor, int *info, uint32_t *count) { memset(info, 0, (size_t)*count * 4); return KERN_SUCCESS; }
+/* this process's memory and CPU time: MACH_TASK_BASIC_INFO (20), TASK_VM_INFO (22, resident and phys_footprint),
+ * TASK_THREAD_TIMES_INFO (3); anything else zero */
+int task_info(uint32_t task, int flavor, int *info, uint32_t *count) {
+    memset(info, 0, (size_t)*count * 4);
+    struct dstats s = host_stats();
+    uint64_t *q = (uint64_t *)info;
+    if (flavor == 20 && *count >= 12) {   /* virtual, resident, resident max, user time, system time (s, us) */
+        q[0] = s.self_virtual; q[1] = s.self_resident; q[2] = s.self_resident_peak;
+        info[6] = (int)(s.self_user / 1000000000); info[7] = (int)(s.self_user / 1000 % 1000000);
+        info[8] = (int)(s.self_system / 1000000000); info[9] = (int)(s.self_system / 1000 % 1000000);
+        *count = 12;
+    } else if (flavor == 22 && *count >= 38) {   /* task_vm_info up to phys_footprint */
+        q[0] = s.self_virtual; info[3] = (int)vm_kernel_page_size; q[2] = s.self_resident; q[3] = s.self_resident_peak;
+        q[6] = s.self_resident; q[7] = s.self_resident_peak; q[18] = s.self_resident;
+    } else if (flavor == 3 && *count >= 4) {
+        info[0] = (int)(s.self_user / 1000000000); info[1] = (int)(s.self_user / 1000 % 1000000);
+        info[2] = (int)(s.self_system / 1000000000); info[3] = (int)(s.self_system / 1000 % 1000000);
+        *count = 4;
+    }
+    return KERN_SUCCESS;
+}
 int thread_info(uint32_t th, int flavor, int *info, uint32_t *count) { memset(info, 0, (size_t)*count * 4); return KERN_SUCCESS; }
 int thread_policy_set(uint32_t th, int flavor, void *p, uint32_t n) { return KERN_SUCCESS; }
 int thread_policy_get(uint32_t th, int flavor, void *p, uint32_t *n, int *def) { if (def) *def = 1; return KERN_SUCCESS; }
@@ -732,6 +815,17 @@ int renameatx_np(int fa, const char *a, int fb, const char *b, unsigned fl) {
     return p && q ? renamex_np(p, q, fl) : -1;
 }
 int proc_pid_rusage(int pid, int flavor, void *buf) { return fail(D_ENOSYS); } /* ponytail: no per-process CPU accounting */
+/* PROC_PIDTASKINFO (4) of this process: sizes, CPU times and thread count; nothing about other processes */
+int proc_pidinfo(int pid, int flavor, uint64_t arg, void *buf, int size) {
+    if (pid != getpid()) return fail(D_ESRCH);
+    if (flavor != 4 || size < 96) return fail(D_EINVAL);
+    struct dstats s = host_stats();
+    memset(buf, 0, 96);
+    uint64_t *q = buf; int32_t *w = buf;
+    q[0] = s.self_virtual; q[1] = s.self_resident; q[2] = s.self_user; q[3] = s.self_system;
+    w[12 + 9] = (int32_t)s.self_threads;   /* pti_threadnum */
+    return 96;
+}
 void *copyfile_state_alloc(void) { return 0; }
 int copyfile_state_free(void *s) { return 0; }
 int copyfile_state_get(void *s, uint32_t f, void *d) { return -1; }
