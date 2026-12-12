@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- UserNotifications: `UNUserNotificationCenter` (always authorized), notification content, sounds, time-interval
+  triggers and requests; a notification is delivered when its trigger fires and written to the log (no system toast
+  yet). `NSHapticFeedbackManager`, which does nothing. Apps that link UserNotifications.framework get them from
+  AppKit.dylib.
+
 - Real memory and CPU figures: `host_statistics(64)` (`HOST_VM_INFO64`, `HOST_VM_INFO`, `HOST_CPU_LOAD_INFO`,
   `HOST_LOAD_INFO`), `host_processor_info`, `task_info` (`MACH_TASK_BASIC_INFO`, `TASK_VM_INFO`, thread times),
   `proc_pidinfo(PROC_PIDTASKINFO)` for this process, `getrusage` and `sysctl` `hw.memsize` (so
