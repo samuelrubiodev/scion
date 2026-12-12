@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- ImageIO reads images: `CGImageSourceCreateWithURL`/`WithData`, `CGImageSourceCopyPropertiesAtIndex` (pixel width and
+  height), `CGImageSourceCreateImageAtIndex` and `CGImageSourceCreateThumbnailAtIndex` (scaled to
+  `kCGImageSourceThumbnailMaxPixelSize`); `CGImageDestinationCreateWithData` and the JPEG quality option. Apps that link
+  ImageIO.framework get it from AppKit.dylib. PureMac's image thumbnails use it.
+
 - `NSFileManager.homeDirectoryForCurrentUser` and `homeDirectoryForUser:` (Whisky's settings read it at launch).
 
 - SwiftUI animations: `withAnimation` (and its completion), `Transaction`, `withTransaction`, `transaction(_:)`,

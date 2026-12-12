@@ -1,7 +1,8 @@
-// 2D drawing: CoreGraphics (fills, strokes, clipping, images) and AppKit (views, controls, text, PNG, windows composited
+// 2D drawing: CoreGraphics (fills, strokes, clipping, images) and AppKit (views, controls, text, PNG, ImageIO, windows composited
 // by the host, controls driven by the mouse, and views over Metal). Prints "DRAWING OK".
 #import <AppKit/AppKit.h>
 #import <MetalKit/MetalKit.h>
+#import <ImageIO/ImageIO.h>
 #include <stdio.h>
 #include <math.h>
 
@@ -182,6 +183,21 @@ static void offscreen(void) {
     NSImage *ni = [[NSImage alloc] initWithData:png];
     CHECK(ni && ni.size.width == rep.pixelsWide, "NSImage from PNG");
     CHECK([rep representationUsingType:NSBitmapImageFileTypeJPEG properties:@{NSImageCompressionFactor: @0.8}].length > 100, "JPEG encoded");
+    // ImageIO: an image source's size, image and thumbnail; a destination into data
+    CGImageSourceRef src = CGImageSourceCreateWithData((__bridge CFDataRef)png, NULL);
+    NSDictionary *props = CFBridgingRelease(CGImageSourceCopyPropertiesAtIndex(src, 0, NULL));
+    CHECK(CGImageSourceGetCount(src) == 1 && [props[(__bridge NSString *)kCGImagePropertyPixelWidth] integerValue] == rep.pixelsWide,
+          "CGImageSource properties (%s)", [[props description] UTF8String]);
+    NSDictionary *topts = @{(__bridge NSString *)kCGImageSourceThumbnailMaxPixelSize: @25, (__bridge NSString *)kCGImageSourceCreateThumbnailFromImageAlways: @YES};
+    CGImageRef thumb = CGImageSourceCreateThumbnailAtIndex(src, 0, (__bridge CFDictionaryRef)topts);
+    size_t tw = thumb ? CGImageGetWidth(thumb) : 0, th = thumb ? CGImageGetHeight(thumb) : 0;
+    CHECK((tw == 25 || th == 25) && tw <= 25 && th <= 25, "a thumbnail no larger than its maximum (%zux%zu)", tw, th);
+    NSMutableData *jpeg = [NSMutableData data];
+    CGImageDestinationRef dst = CGImageDestinationCreateWithData((__bridge CFMutableDataRef)jpeg, CFSTR("public.jpeg"), 1, NULL);
+    CGImageDestinationAddImage(dst, thumb, (__bridge CFDictionaryRef)@{(__bridge NSString *)kCGImageDestinationLossyCompressionQuality: @0.7});
+    CHECK(CGImageDestinationFinalize(dst) && jpeg.length > 100 && [NSBitmapImageRep imageRepWithData:jpeg].pixelsWide == (NSInteger)tw,
+          "CGImageDestination into data (%lu bytes)", (unsigned long)jpeg.length);
+    CFRelease(dst); CGImageRelease(thumb); CFRelease(src);
     // NSBezierPath
     NSBezierPath *o = [NSBezierPath bezierPathWithOvalInRect:NSMakeRect(0, 0, 10, 10)];
     CHECK([o containsPoint:NSMakePoint(5, 5)] && ![o containsPoint:NSMakePoint(0.5, 0.5)], "NSBezierPath containsPoint");
