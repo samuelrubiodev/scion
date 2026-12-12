@@ -114,6 +114,7 @@ bool guest_pc(uint64_t pc);
 
 /* ---- signals (host.cpp) ---- */
 extern struct dsigaction g_sig[64];
+struct dsigaction host_sig_read(int sig, bool reset_hand);
 struct gthread *cur_gthread();
 extern uint64_t g_missing_stub;
 extern std::vector<std::string> g_missing;
