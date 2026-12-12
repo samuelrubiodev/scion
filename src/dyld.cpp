@@ -374,32 +374,38 @@ static const char *do_rebase(Image &im, Rd r) {
             if (off > UINT64_MAX - cur_seg->vmaddr) return "rebase address overflow";
             addr = cur_seg->vmaddr + off;
             break;
-        case 0x30: if (!advance_addr(addr, r.uleb())) return "rebase address overflow"; break;
-        case 0x40: if (!advance_addr(addr, (uint64_t)imm * 8)) return "rebase address overflow"; break;
+        case 0x30: addr += r.uleb(); break; /* Mach-O encodes negative deltas as two's-complement ULEB */
+        case 0x40: addr += (uint64_t)imm * 8; break;
         case 0x50:
             for (n = imm; n--; ) {
                 if (!fix(addr)) return "rebase outside the image";
-                if (!advance_addr(addr, 8)) return "rebase address overflow";
+                if (n && !advance_addr(addr, 8)) return "rebase address overflow";
+                else if (!n) addr += 8;
             }
             break;
         case 0x60:
             for (n = r.uleb(); n-- && !r.bad; ) {
                 if (!fix(addr)) return "rebase outside the image";
-                if (!advance_addr(addr, 8)) return "rebase address overflow";
+                if (n && !advance_addr(addr, 8)) return "rebase address overflow";
+                else if (!n) addr += 8;
             }
             break;
         case 0x70:
             skip = r.uleb(); if (r.bad) break;
             if (!fix(addr)) return "rebase outside the image";
-            if (skip > UINT64_MAX - 8 || !advance_addr(addr, 8 + skip)) return "rebase address overflow";
+            addr += 8 + skip;
             break;
         case 0x80:
             n = r.uleb(); skip = r.uleb(); if (r.bad) break;
             if (skip > UINT64_MAX - 8) return "rebase skip overflow";
             for (uint64_t step = 8 + skip; n--; ) {
                 if (!fix(addr)) return "rebase outside the image";
-                uint64_t prev = addr;
-                if (!advance_addr(addr, step) || addr <= prev) return "rebase address overflow";
+                if (n) {
+                    uint64_t prev = addr;
+                    if (!advance_addr(addr, step) || addr <= prev || !seg_slot_ok(addr)) return "rebase address overflow";
+                } else {
+                    addr += step;
+                }
             }
             break;
         default: return "unknown rebase opcode";
@@ -434,24 +440,30 @@ static const char *do_bind(Image &im, Rd r, bool lazy) {
             if (off > UINT64_MAX - cur_seg->vmaddr) return "bind address overflow";
             addr = cur_seg->vmaddr + off;
             break;
-        case 0x80: if (!advance_addr(addr, r.uleb())) return "bind address overflow"; break;
-        case 0x90: if (!bind()) return "bind outside the image"; if (!advance_addr(addr, 8)) return "bind address overflow"; break;
+        case 0x80: addr += r.uleb(); break; /* Mach-O encodes negative deltas as two's-complement ULEB */
+        case 0x90: if (!bind()) return "bind outside the image"; addr += 8; break;
         case 0xA0:
             skip = r.uleb(); if (r.bad) break;
             if (!bind()) return "bind outside the image";
-            if (skip > UINT64_MAX - 8 || !advance_addr(addr, 8 + skip)) return "bind address overflow";
+            addr += 8 + skip;
             break;
         case 0xB0:
             if (!bind()) return "bind outside the image";
-            if (!advance_addr(addr, 8 + (uint64_t)imm * 8)) return "bind address overflow";
+            addr += 8 + (uint64_t)imm * 8;
             break;
         case 0xC0:
             n = r.uleb(); skip = r.uleb(); if (r.bad) break;
             if (skip > UINT64_MAX - 8) return "bind skip overflow";
             for (uint64_t step = 8 + skip; n--; ) {
                 if (!bind()) return "bind outside the image";
-                uint64_t prev = addr;
-                if (!advance_addr(addr, step) || addr <= prev) return "bind address overflow";
+                if (n) {
+                    uint64_t prev = addr;
+                    if (!advance_addr(addr, step) || addr <= prev || !slot_ok(im, addr) ||
+                        (cur_seg && (addr < cur_seg->vmaddr || cur_seg->vmsize < 8 || addr - cur_seg->vmaddr > cur_seg->vmsize - 8)))
+                        return "bind address overflow";
+                } else {
+                    addr += step;
+                }
             }
             break;
         default: return "unknown bind opcode";

@@ -44,7 +44,7 @@ static void build_dyldinfo_macho(uint8_t *buf, uint32_t cpu,
     memset(&seg, 0, sizeof seg);
     seg.cmd = 0x19; seg.cmdsize = sizeof(struct seg64);
     memcpy(seg.segname, "__TEXT", 6);
-    seg.vmaddr = 0x10000; seg.vmsize = 0x4000; seg.fileoff = 0; seg.filesize = 0x4000;
+    seg.vmaddr = 0; seg.vmsize = 0x4000; seg.fileoff = 0; seg.filesize = 0x4000;
     seg.maxprot = 7; seg.initprot = 7;
     memcpy(buf + sizeof h, &seg, sizeof seg);
     struct dyldinfo di;
@@ -82,7 +82,7 @@ static void build_chained_multi_macho(uint8_t *buf, uint32_t cpu, uint16_t ps0,
     memset(&seg, 0, sizeof seg);
     seg.cmd = 0x19; seg.cmdsize = sizeof(struct seg64);
     memcpy(seg.segname, "__TEXT", 6);
-    seg.vmaddr = 0x10000; seg.vmsize = 0x4000; seg.fileoff = 0; seg.filesize = 0x4000;
+    seg.vmaddr = 0; seg.vmsize = 0x4000; seg.fileoff = 0; seg.filesize = 0x4000;
     seg.maxprot = 7; seg.initprot = 7;
     memcpy(buf + sizeof h, &seg, sizeof seg);
 
