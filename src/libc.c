@@ -210,12 +210,15 @@ static void put(struct fout *o, const char *s, size_t n) {
     for (size_t i = 0; i < n; i++, o->len++) if (o->len + 1 < o->cap) o->buf[o->len] = s[i];
 }
 static void pad(struct fout *o, char c, int n) { while (n-- > 0) put(o, &c, 1); }
-static int fmt_double(char *b, double v, int prec, char conv, int alt) { /* %f %e %g with correct rounding for common magnitudes */
-    char *p = b;
+static int fmt_double(char *b, size_t cap, double v, int prec, char conv, int alt) { /* %f %e %g with correct rounding for common magnitudes */
+    if (cap < 16) { if (cap) b[0] = 0; return 0; }
+    char *p = b, *lim = b + cap - 1;
     if (v != v) { memcpy(b, "nan", 4); return 3; }
     if (v < 0 || (v == 0 && 1 / v < 0)) { *p++ = '-'; v = -v; }
     if (v == __builtin_inf()) { memcpy(p, "inf", 4); return (int)(p - b) + 3; }
     if (prec < 0) prec = 6;
+    int max_prec = (int)(cap > 32 ? cap - 32 : 0);
+    if (prec > max_prec) prec = max_prec;
     int exp10 = 0;
     if (conv == 'g' || conv == 'G') {
         if (prec == 0) prec = 1;
@@ -223,8 +226,10 @@ static int fmt_double(char *b, double v, int prec, char conv, int alt) { /* %f %
         if (t != 0) { while (t >= 10) t /= 10, e++; while (t < 1) t *= 10, e--; }
         if (e < -4 || e >= prec) { conv = conv == 'g' ? 'e' : 'E'; prec--; }
         else { conv = 'f'; prec = prec - 1 - e; }
+        if (prec < 0) prec = 0;
+        if (prec > max_prec) prec = max_prec;
         if (!alt) { /* %g strips trailing zeros */
-            int n = fmt_double(p, v, prec, conv, 1);
+            int n = fmt_double(p, (size_t)(lim - p + 1), v, prec, conv, 1);
             char *q = p + n, *dot = 0, *ex = 0;
             for (char *r = p; r < q; r++) { if (*r == '.') dot = r; if (*r == 'e' || *r == 'E') ex = r; }
             if (dot) {
@@ -239,21 +244,22 @@ static int fmt_double(char *b, double v, int prec, char conv, int alt) { /* %f %
     if (conv == 'e' || conv == 'E') {
         if (v != 0) { while (v >= 10) v /= 10, exp10++; while (v < 1) v *= 10, exp10--; }
     }
-    double r = 0.5; for (int i = 0; i < prec; i++) r /= 10;
+    double r = 0.5; for (int i = 0; i < prec && i < 32; i++) r /= 10;
     v += r;
     if ((conv == 'e' || conv == 'E') && v >= 10) { v /= 10; exp10++; }
     if (v >= 1e19) { /* beyond integer formatting: fall back to exponent form */
-        int e = 0; while (v >= 10) v /= 10, e++;
-        int n = fmt_double(p, v, prec, 'e', alt); p += n; return (int)(p - b);
+        int n = fmt_double(p, (size_t)(lim - p + 1), v, prec, 'e', alt); p += n; return (int)(p - b);
     }
+    int is_exp = (conv == 'e' || conv == 'E');
+    char *frac_lim = is_exp ? lim - 6 : lim;
     uint64_t ip = (uint64_t)v; double fr = v - (double)ip;
     char tmp[24]; int k = 0; do tmp[k++] = (char)('0' + ip % 10); while (ip /= 10);
-    while (k) *p++ = tmp[--k];
-    if (prec || alt) *p++ = '.';
-    for (int i = 0; i < prec; i++) { fr *= 10; int d = (int)fr; if (d > 9) d = 9; *p++ = (char)('0' + d); fr -= d; }
-    if (conv == 'e' || conv == 'E') {
+    while (k && p < frac_lim) *p++ = tmp[--k];
+    if ((prec || alt) && p < frac_lim) *p++ = '.';
+    for (int i = 0; i < prec && p < frac_lim; i++) { fr *= 10; int d = (int)fr; if (d > 9) d = 9; *p++ = (char)('0' + d); fr -= d; }
+    if (is_exp && p + 5 <= lim) {
         *p++ = conv; *p++ = exp10 < 0 ? '-' : '+'; if (exp10 < 0) exp10 = -exp10;
-        if (exp10 >= 100) *p++ = (char)('0' + exp10 / 100);
+        if (exp10 >= 100 && p + 3 <= lim) *p++ = (char)('0' + exp10 / 100);
         *p++ = (char)('0' + exp10 / 10 % 10); *p++ = (char)('0' + exp10 % 10);
     }
     *p = 0;
@@ -299,7 +305,7 @@ static void vformat(struct fout *o, const char *f, va_list ap) {
         if (*f == '*') { width = va_arg(ap, int); if (width < 0) left = 1, width = -width; f++; } else if (isdigit((unsigned char)*f)) { width = 0; while (isdigit((unsigned char)*f)) width = width * 10 + (*f++ - '0'); }
         if (*f == '.') { f++; prec = 0; if (*f == '*') { prec = va_arg(ap, int); f++; } else while (isdigit((unsigned char)*f)) prec = prec * 10 + (*f++ - '0'); }
         for (;; f++) { if (*f == 'l') lng++; else if (*f == 'h') { if (h) hh = 1; h = 1; } else if (*f == 'z' || *f == 't' || *f == 'j' || *f == 'q') lng = 2; else if (*f == 'L') lng = 2; else break; }
-        char buf[352], *s = buf; int n = 0, neg = 0;
+        char buf[352], *s = buf; int n = 0, neg = 0, zpad = 0;
         const char *pre = "";
         switch (*f) {
         case 'd': case 'i': {
@@ -307,8 +313,8 @@ static void vformat(struct fout *o, const char *f, va_list ap) {
             if (hh) v = (signed char)v; else if (h) v = (short)v;
             unsigned long long u = v < 0 ? 0ull - (unsigned long long)v : (unsigned long long)v; neg = v < 0;
             char t[24]; int k = 0; do t[k++] = (char)('0' + u % 10); while (u /= 10);
-            while (k < prec) t[k++] = '0';
             if (prec == 0 && v == 0) k = 0;
+            if (prec >= 0) { zero = 0; if (prec > k) zpad = prec - k; }
             while (k) buf[n++] = t[--k];
             pre = neg ? "-" : plus ? "+" : space ? " " : "";
             break;
@@ -319,19 +325,21 @@ static void vformat(struct fout *o, const char *f, va_list ap) {
             else if (*f == 'D') { long long v = va_arg(ap, long); neg = v < 0; u = neg ? 0ull - (unsigned long long)v : (unsigned long long)v; }
             else u = (lng || *f == 'O' || *f == 'U') ? va_arg(ap, unsigned long long) : va_arg(ap, unsigned int);
             if (hh) u = (unsigned char)u; else if (h) u = (unsigned short)u;
+            unsigned long long orig_u = u;
             const char *dig = *f == 'X' ? "0123456789ABCDEF" : "0123456789abcdef";
             char t[24]; int k = 0; do t[k++] = dig[u % base]; while (u /= base);
-            while (k < prec) t[k++] = '0';
+            if (prec == 0 && orig_u == 0) k = 0;
+            if (prec >= 0) { zero = 0; if (prec > k) zpad = prec - k; }
             while (k) buf[n++] = t[--k];
             if (alt && base == 16) pre = *f == 'X' ? "0X" : "0x";
-            if (alt && base == 8 && buf[0] != '0') pre = "0";
+            if (alt && base == 8 && zpad == 0 && (n == 0 || buf[0] != '0')) pre = "0";
             if (neg) pre = "-";
             break;
         }
         case 'f': case 'F': case 'e': case 'E': case 'g': case 'G': case 'a': case 'A': {
             double v = lng == 2 ? (double)va_arg(ap, long double) : va_arg(ap, double);
             char c = *f == 'F' ? 'f' : *f == 'a' ? 'e' : *f == 'A' ? 'E' : *f;
-            n = fmt_double(buf, v, prec, c, alt);
+            n = fmt_double(buf, sizeof buf, v, prec, c, alt);
             if (buf[0] == '-') { s = buf + 1; n--; pre = "-"; } else pre = plus ? "+" : space ? " " : "";
             prec = -1;
             break;
@@ -360,10 +368,11 @@ static void vformat(struct fout *o, const char *f, va_list ap) {
         case 0: return;
         default: buf[0] = '%'; buf[1] = *f; n = 2; break;
         }
-        int total = n + (int)strlen(pre);
+        int total = n + zpad + (int)strlen(pre);
         if (!left && !zero) pad(o, ' ', width - total);
         put(o, pre, strlen(pre));
         if (!left && zero) pad(o, '0', width - total);
+        if (zpad > 0) pad(o, '0', zpad);
         put(o, s, (size_t)n);
         if (left) pad(o, ' ', width - total);
     }

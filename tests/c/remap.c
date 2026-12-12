@@ -77,6 +77,22 @@ int main(void) {
     CHECK(munmap(virt, 0x10000) == 0 && strcmp(src + 0x4000, "origin") == 0);
 #endif
     test_mmap_vma_leak_4k();
+    /* B3-H1: high-precision integer and float snprintf must not overflow vformat stack buffers */
+    {
+        char out_d[128];
+        int nd = snprintf(out_d, sizeof(out_d), "%.100d", 42);
+        int zeros_ok = (nd == 100 && strlen(out_d) == 100 && out_d[98] == '4' && out_d[99] == '2');
+        for (int i = 0; i < 98 && zeros_ok; i++) if (out_d[i] != '0') zeros_ok = 0;
+        CHECK(zeros_ok);
+
+        char out_x[128];
+        int nx = snprintf(out_x, sizeof(out_x), "%#.64x", 0xab);
+        CHECK(nx == 66 && out_x[0] == '0' && out_x[1] == 'x' && out_x[64] == 'a' && out_x[65] == 'b');
+
+        char out_f[600];
+        int nf = snprintf(out_f, sizeof(out_f), "%.500f", 1.5);
+        CHECK(nf > 0 && strncmp(out_f, "1.500000", 8) == 0);
+    }
     printf(fails ? "REMAP: %d FAILURES\n" : "REMAP OK\n", fails);
     return fails;
 }
