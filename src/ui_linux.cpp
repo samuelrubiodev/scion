@@ -16,6 +16,10 @@
 #include <fontconfig/fontconfig.h>
 #include <png.h>
 #include <jpeglib.h>
+#include <fcntl.h>
+#include <spawn.h>
+#include <sys/wait.h>
+#include <unistd.h>
 #include <algorithm>
 #include <cmath>
 #include <atomic>
@@ -408,6 +412,13 @@ static std::map<int, Tray> g_trays;   /* UI thread */
 static std::mutex g_test_mu;
 static std::string g_test_dialog; static bool g_test_dialog_set;
 static int g_test_popup = -1;
+static std::string g_test_notify;   /* the last notification, "title\nbody" (UI_TEST 9) */
+static constexpr size_t kMaxUiBridgeStr = 4096;
+static std::string bounded_ui_str(A p, size_t max_len = kMaxUiBridgeStr) {
+    if (!p) return "";
+    const char *cs = (const char *)p;
+    return std::string(cs, strnlen(cs, max_len));
+}
 static std::vector<MwMenuItem> g_menu; static std::vector<std::string> g_menu_strings;   /* kept, not shown yet */
 
 /* ======================================================================= UI thread */
@@ -1111,9 +1122,28 @@ HCABI A hc_ui(A op, A a, A b, A c, A d, A e) {
           w->pw = (int)img->w; w->ph = (int)img->h; }
         return on_ui(UI_PRESENT, a);
     }
+    case UI_NOTIFY: {   /* notify-send (libnotify), when installed; nothing otherwise */
+        std::string t = bounded_ui_str(a), m = bounded_ui_str(b), n = bounded_ui_str(c);
+        { std::lock_guard<std::mutex> l(g_test_mu); g_test_notify = t + "\n" + m; }
+        std::thread([t, m, n] {
+            const char *argv[] = {"notify-send", "--app-name", n.c_str(), "--", t.c_str(), m.c_str(), nullptr};
+            posix_spawn_file_actions_t fa; posix_spawn_file_actions_init(&fa);
+            posix_spawn_file_actions_addopen(&fa, 1, "/dev/null", O_WRONLY, 0); posix_spawn_file_actions_addopen(&fa, 2, "/dev/null", O_WRONLY, 0);
+            pid_t pid;
+            if (posix_spawnp(&pid, "notify-send", &fa, nullptr, (char *const *)argv, environ) == 0) waitpid(pid, nullptr, 0);
+            posix_spawn_file_actions_destroy(&fa);
+        }).detach();
+        return 1;
+    }
     case UI_TEST: {
         if (a == 4 || a == 5 || a == 7 || a == 8) return on_ui(UI_TEST, a, b, c);
         std::lock_guard<std::mutex> l(g_test_mu);
+        if (a == 9) {
+            if (g_test_notify.empty() || !b || (int64_t)c <= 0) return 0;
+            size_t cap = std::min<size_t>((size_t)c, kMaxUiBridgeStr);
+            snprintf((char *)b, cap, "%s", g_test_notify.c_str());
+            return 1;
+        }
         if (a == 1) { g_test_dialog = b ? (const char *)b : ""; g_test_dialog_set = true; }
         else if (a == 2) g_test_popup = (int)b;
         else if (a == 3) {   /* what window b shows (UI_PRESENT) -> MwImage *c, pixels malloc'd (UI_FREE) */
