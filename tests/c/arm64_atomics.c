@@ -448,6 +448,101 @@ static void test_c11_cross_arch(void) {
     CHECK(forbidden == 0, "C11 SB seq_cst forbidden outcomes=%d", forbidden);
 }
 
+#ifdef __aarch64__
+#include <mach/mach.h>
+#include <signal.h>
+#include <setjmp.h>
+#include <unistd.h>
+
+static sigjmp_buf g_overflow_jb;
+static volatile uint64_t g_overflow_fault_addr;
+static void overflow_segv_handler(int sig, siginfo_t *si, void *uc) {
+    (void)uc;
+    g_overflow_fault_addr = (uint64_t)(uintptr_t)si->si_addr;
+    siglongjmp(g_overflow_jb, sig);
+}
+
+static void test_arm64_valid_overflow_fault(void) {
+    struct sigaction sa, old_sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_sigaction = overflow_segv_handler;
+    sa.sa_flags = SA_SIGINFO;
+    sigaction(SIGSEGV, &sa, &old_sa);
+    int caught = sigsetjmp(g_overflow_jb, 1);
+    if (!caught) {
+        volatile uint64_t *bad = (volatile uint64_t *)(uintptr_t)0xfffffffffffffffcULL;
+        (void)*bad;
+    }
+    sigaction(SIGSEGV, &old_sa, NULL);
+    CHECK(caught == SIGSEGV, "B2-H1: near-UINT64_MAX read must raise guest SIGSEGV (got %d)", caught);
+}
+
+struct __attribute__((aligned(16))) CaspPair { uint64_t lo, hi; };
+static struct CaspPair g_casp_pair;
+
+static void *casp_worker(void *arg) {
+    (void)arg;
+    for (int i = 0; i < 1000; i++) {
+        for (;;) {
+            uint64_t old_lo = __atomic_load_n(&g_casp_pair.lo, __ATOMIC_RELAXED);
+            uint64_t old_hi = __atomic_load_n(&g_casp_pair.hi, __ATOMIC_RELAXED);
+            uint64_t exp_lo = old_lo, exp_hi = old_hi;
+            uint64_t new_lo = old_lo + 1, new_hi = old_hi + 2;
+            register uint64_t x0 __asm__("x0") = exp_lo;
+            register uint64_t x1 __asm__("x1") = exp_hi;
+            register uint64_t x2 __asm__("x2") = new_lo;
+            register uint64_t x3 __asm__("x3") = new_hi;
+            register void *x4 __asm__("x4") = &g_casp_pair;
+            __asm__ volatile(
+                ".arch armv8.4-a\n"
+                "caspal x0, x1, x2, x3, [x4]"
+                : "+r"(x0), "+r"(x1)
+                : "r"(x2), "r"(x3), "r"(x4)
+                : "memory"
+            );
+            if (x0 == exp_lo && x1 == exp_hi) break;
+        }
+    }
+    return NULL;
+}
+
+static void noop_usr1(int sig) { (void)sig; }
+static void *short_arm64_worker(void *arg) {
+    volatile int acc = *(int *)arg;
+    for (int i = 0; i < 200; i++) acc += i;
+    (void)acc;
+    return NULL;
+}
+
+static void test_arm64_casp_and_spare_aba_stress(void) {
+    g_casp_pair.lo = 0;
+    g_casp_pair.hi = 0;
+    pthread_t ct[4];
+    for (int i = 0; i < 4; i++) CHECK(pthread_create(&ct[i], NULL, casp_worker, NULL) == 0, "casp pthread_create %d", i);
+    for (int i = 0; i < 4; i++) pthread_join(ct[i], NULL);
+    CHECK(g_casp_pair.lo == 4000 && g_casp_pair.hi == 8000,
+          "AUD2-07: CASP pair expected (4000,8000), got (%llu,%llu)",
+          (unsigned long long)g_casp_pair.lo, (unsigned long long)g_casp_pair.hi);
+
+    struct sigaction sa, old_sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = noop_usr1;
+    sigaction(SIGUSR1, &sa, &old_sa);
+    for (int round = 0; round < 32; round++) {
+        pthread_t t;
+        int seed = round;
+        if (pthread_create(&t, NULL, short_arm64_worker, &seed) == 0) {
+            mach_port_t port = pthread_mach_thread_np(t);
+            (void)pthread_kill(t, SIGUSR1);
+            if (thread_suspend(port) == KERN_SUCCESS) (void)thread_resume(port);
+            pthread_join(t, NULL);
+        }
+    }
+    sigaction(SIGUSR1, &old_sa, NULL);
+    CHECK(1, "AUD2-07: short ARM64 thread pthread_kill/thread_suspend stress completed");
+}
+#endif
+
 int main(void) {
     test_c11_cross_arch();
 #ifdef __aarch64__
@@ -457,6 +552,8 @@ int main(void) {
     test_arm64_litmus_sb_rcsc();
     test_arm64_single_copy_no_tear();
     test_arm64_fault_pc_and_rt();
+    test_arm64_valid_overflow_fault();
+    test_arm64_casp_and_spare_aba_stress();
 #endif
     if (atomic_load(&g_fail)) {
         fprintf(stderr, "ARM64 ATOMICS FAIL (%d)\n", atomic_load(&g_fail));
