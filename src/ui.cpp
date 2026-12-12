@@ -527,6 +527,20 @@ static A notify(const char *title, const char *body, const char *app) {
     wcsncpy(nd.szInfo, wide(body && *body ? body : " ").c_str(), 255);
     return Shell_NotifyIconW(NIM_MODIFY, &nd) ? 1 : 0;
 }
+/* a URL or a document opened with its default program, or a file shown selected in Explorer */
+static A open_target(const char *target, int how) {
+    std::string t = target ? target : "";
+    if (t.empty()) return 0;
+    bool url = t.find("://") != std::string::npos || t.rfind("mailto:", 0) == 0;
+    std::wstring w = url ? wide(t.c_str()) : darwin_to_win(t.c_str(), -1);
+    if (how == 1) {
+        w.erase(std::remove(w.begin(), w.end(), L'"'), w.end());
+        HINSTANCE r = ShellExecuteW(nullptr, nullptr, L"explorer.exe", (L"/select,\"" + w + L"\"").c_str(), nullptr, SW_SHOWNORMAL);
+        return (INT_PTR)r > 32 ? 1 : 0;
+    }
+    HINSTANCE r = ShellExecuteW(nullptr, L"open", w.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    return (INT_PTR)r > 32 ? 1 : 0;
+}
 static A status_item(int id, int op, const MwImage *img, const char *tip) {
     tray_window();
     NOTIFYICONDATAW nd{}; nd.cbSize = sizeof nd; nd.hWnd = g_traywnd; nd.uID = (UINT)id;
@@ -665,6 +679,8 @@ static std::mutex g_test_mu;
 static std::string g_test_dialog; static bool g_test_dialog_set; /* UI_TEST: the next answers, without showing anything */
 static int g_test_popup = -1;
 static std::string g_test_notify;   /* the last notification, "title\nbody" (UI_TEST 9) */
+static std::string g_test_open;     /* the last UI_OPEN, "how target" (UI_TEST 10) */
+static bool g_test_open_dry;        /* tests: UI_OPEN only records */
 static constexpr size_t kMaxUiBridgeStr = 4096;
 static std::string bounded_ui_str(A p, size_t max_len = kMaxUiBridgeStr) {
     if (!p) return "";
@@ -777,6 +793,7 @@ static A ui_thread_op(Req *q) {
     case UI_POPUP_MENU: return popup_menu(win_by_id((uint32_t)q->a), (int)q->b, (int)q->c, (const MwMenuItem *)q->d, (int)q->e);
     case UI_STATUS_ITEM: return status_item((int)q->a, (int)q->b, (const MwImage *)q->c, (const char *)q->d);
     case UI_NOTIFY: return notify((const char *)q->a, (const char *)q->b, (const char *)q->c);
+    case UI_OPEN: return open_target((const char *)q->a, (int)q->b);
     case UI_TEST: {
         auto it = g_trays.find((int)q->b);
         if (it == g_trays.end()) return 0;
@@ -1343,10 +1360,28 @@ A hc_ui(A op, A a, A b, A c, A d, A e) {
         { std::lock_guard<std::mutex> l(g_test_mu); g_test_notify = t + "\n" + m; }
         return on_ui(UI_NOTIFY, (A)(uintptr_t)t.c_str(), (A)(uintptr_t)m.c_str(), (A)(uintptr_t)n.c_str());
     }
+    case UI_OPEN: {
+        std::string t = bounded_ui_str(a);
+        int how = (b == 1) ? 1 : 0;
+        {
+            std::lock_guard<std::mutex> l(g_test_mu);
+            g_test_open = std::to_string(how) + " " + t;
+            if (g_test_open_dry) return 1;
+        }
+        if (t.empty()) return 0;
+        return on_ui(UI_OPEN, (A)(uintptr_t)t.c_str(), (A)how);
+    }
     case UI_TEST: {
         if (a == 7) return -2;
         if (a == 4 || a == 5) return on_ui(UI_TEST, a, b, c);   /* status items live on the UI thread */
         std::lock_guard<std::mutex> l(g_test_mu);
+        if (a == 10) {
+            if (!b) { g_test_open_dry = true; return 1; }
+            if (g_test_open.empty() || (int64_t)c <= 0) return 0;
+            size_t cap = std::min<size_t>((size_t)c, kMaxUiBridgeStr);
+            snprintf((char *)b, cap, "%s", g_test_open.c_str());
+            return 1;
+        }
         if (a == 9) {
             if (g_test_notify.empty() || !b || (int64_t)c <= 0) return 0;
             size_t cap = std::min<size_t>((size_t)c, kMaxUiBridgeStr);
