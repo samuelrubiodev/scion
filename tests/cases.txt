@@ -71,6 +71,7 @@ NSStatusItem: icon and click {arch} | visible windows "popover inside"; document
 GameController + CoreHaptics {arch} | GAMEPAD OK           | 0   | - | gamepad_{arch}
 GCKeyboard / GCMouse {arch}        | KEYBOARD OK          | 0   | - | keyboard_{arch}
 AudioToolbox {arch}                | AUDIO OK             | 0   | - | audio_{arch}
+NSSound (WAV) {arch}               | NSSOUND OK           | 0   | SCION_AUDIO_NULL=1 | sound_{arch}
 # Swift (optional: SWIFT_TC)
 Swift language {arch}              | SWIFT OK             | 0   | - | swift_language_{arch}
 Swift Concurrency {arch}           | CONCURRENCY OK       | 0   | - | swift_concurrency_{arch}

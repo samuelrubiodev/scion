@@ -63,7 +63,8 @@ If you get another app running, please add it here (and, if it can be fetched fr
   curves, springs, delays and repeats; frames, opacity, rotation and scale move between states) and transitions
   (opacity, move, slide, scale, offset, push, asymmetric, combined). Scion answers availability checks as macOS 14.6.
 - **Input and sound:** keyboard, mouse, XInput controllers with rumble (GameController, CoreHaptics), raw input
-  (`GCKeyboard`, `GCMouse`), audio output (AudioUnit, AudioQueue).
+  (`GCKeyboard`, `GCMouse`), audio output (AudioUnit, AudioQueue), `NSSound` with WAV files (no AIFF, MP3 or AAC
+  yet, nor the system's named sounds).
 
 ## Not there yet
 

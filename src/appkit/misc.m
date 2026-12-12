@@ -3,6 +3,8 @@
  * NSUserDefaultsController and NSController, a WebView that shows nothing, segmented controls from nibs, and the
  * pasteboard, workspace and binding constants. */
 #import "internal.h"
+#include <string.h>
+#include <unistd.h>
 @interface NSView (MWNibDecode) - (void)_mwDecodeNib:(NSCoder *)c; @end
 extern void (*mw_defaults_change_hook)(NSUserDefaults *defaults, NSString *key, BOOL did);
 
@@ -756,16 +758,114 @@ static CGAffineTransform affine(NSAffineTransform *t) { MWAffine a = [t transfor
 }
 @end
 
-/* NSSound (declared in AppKit.h): no audio output for these (ponytail: AudioToolbox's queue when an app's sounds matter) */
-@implementation NSSound
-+ (instancetype)soundNamed:(NSString *)n { NSSound *s = [[[self alloc] init] autorelease]; s.name = n; return s; }
-- (instancetype)initWithContentsOfFile:(NSString *)p byReference:(BOOL)r { if ((self = [super init])) { _name = [[p lastPathComponent] copy]; _volume = 1; } return self; }
+/* NSSound (declared in AppKit.h): WAV decoded to float32 and played on a thread through the host's audio output
+ * (UI_AUDIO_*). soundNamed: looks in the app's resources (ponytail: no system sounds such as "Glass"; no AIFF, MP3 or
+ * AAC: AudioToolbox's decoders when an app needs them). */
+static uint32_t rd16(const uint8_t *p) { return p[0] | p[1] << 8; }
+static uint32_t rd32(const uint8_t *p) { return p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24; }
+/* the samples of a RIFF WAVE file as interleaved float32, or nil */
+static NSData *wav_decode(NSData *d, int *rate, int *channels) {
+    const uint8_t *p = d.bytes, *end = p + d.length;
+    if (d.length < 12 || memcmp(p, "RIFF", 4) || memcmp(p + 8, "WAVE", 4)) return nil;
+    int fmt = 0, bits = 0, ch = 0, hz = 0; const uint8_t *data = NULL; uint32_t size = 0;
+    for (const uint8_t *c = p + 12; c + 8 <= end; ) {
+        uint32_t n = rd32(c + 4);
+        const uint8_t *body = c + 8;
+        if (n > (uint32_t)(end - body)) n = (uint32_t)(end - body);
+        if (!memcmp(c, "fmt ", 4) && n >= 16) {
+            fmt = rd16(body); ch = rd16(body + 2); hz = rd32(body + 4); bits = rd16(body + 14);
+            if (fmt == 0xFFFE && n >= 26) fmt = rd16(body + 24);   /* WAVE_FORMAT_EXTENSIBLE: the subformat */
+        } else if (!memcmp(c, "data", 4)) { data = body; size = n; }
+        c = body + n + ((n & 1) && (body + n < end) ? 1 : 0);
+    }
+    if (!data || ch <= 0 || hz <= 0 || !((fmt == 1 && bits >= 8 && bits <= 32 && bits % 8 == 0) || (fmt == 3 && (bits == 32 || bits == 64)))) return nil;
+    size_t bps = bits / 8, n = size / bps;
+    NSMutableData *out = [NSMutableData dataWithLength:n * sizeof(float)];
+    float *f = out.mutableBytes;
+    for (size_t i = 0; i < n; i++) {
+        const uint8_t *s = data + i * bps;
+        if (fmt == 3) { if (bits == 32) { float v; memcpy(&v, s, 4); f[i] = v; } else { double v; memcpy(&v, s, 8); f[i] = (float)v; } }
+        else if (bits == 8) f[i] = (s[0] - 128) / 128.0f;   /* 8-bit WAV is unsigned */
+        else { uint32_t v = 0; for (size_t k = 0; k < bps; k++) v |= (uint32_t)s[k] << (8 * (k + 4 - bps)); f[i] = (int32_t)v / 2147483648.0f; }
+    }
+    *rate = hz; *channels = ch;
+    return out;
+}
+@implementation NSSound {
+    NSData *_samples; int _rate, _channels;
+    volatile int _playing, _stopping; size_t _pos;
+}
++ (instancetype)soundNamed:(NSString *)n {
+    if (!n.length) return nil;
+    NSString *p = [[NSBundle mainBundle] pathForResource:n ofType:n.pathExtension.length ? nil : @"wav"];
+    NSSound *s = p ? [[[self alloc] initWithContentsOfFile:p byReference:YES] autorelease] : nil;
+    if (s) s.name = n;
+    return s;
+}
+- (instancetype)initWithData:(NSData *)d {
+    if (!(self = [super init])) return nil;
+    _samples = [wav_decode(d, &_rate, &_channels) retain];
+    if (!_samples) { [self release]; return nil; }
+    _volume = 1;
+    return self;
+}
+- (instancetype)initWithContentsOfFile:(NSString *)p byReference:(BOOL)r {
+    NSData *d = p ? [NSData dataWithContentsOfFile:p] : nil;
+    if (!d) { [self release]; return nil; }
+    if ((self = [self initWithData:d])) _name = [[[p lastPathComponent] stringByDeletingPathExtension] copy];
+    return self;
+}
 - (instancetype)initWithContentsOfURL:(NSURL *)u byReference:(BOOL)r { return [self initWithContentsOfFile:u.path byReference:r]; }
-- (instancetype)initWithData:(NSData *)d { return [self initWithContentsOfFile:@"" byReference:NO]; }
-- (void)dealloc { [_name release]; [super dealloc]; }
-- (id)copyWithZone:(NSZone *)z { return [self retain]; }
-- (BOOL)play { return YES; } - (BOOL)stop { return YES; } - (BOOL)pause { return YES; } - (BOOL)resume { return YES; }
-- (BOOL)isPlaying { return NO; } - (NSTimeInterval)duration { return 0; } - (NSTimeInterval)currentTime { return 0; } - (void)setCurrentTime:(NSTimeInterval)t {}
+- (void)dealloc { [_name release]; [_samples release]; [super dealloc]; }
+- (id)copyWithZone:(NSZone *)z {
+    NSSound *c = [[NSSound alloc] init];
+    c->_samples = [_samples retain]; c->_rate = _rate; c->_channels = _channels; c->_volume = _volume; c->_loops = _loops;
+    c->_name = [_name copy];
+    return c;
+}
+- (NSTimeInterval)duration { return _rate ? (double)_samples.length / sizeof(float) / _channels / _rate : 0; }
+- (NSTimeInterval)currentTime { return _rate ? (double)_pos / _channels / _rate : 0; }
+- (void)setCurrentTime:(NSTimeInterval)t { size_t f = t > 0 ? (size_t)(t * _rate) : 0; _pos = f * _channels; }
+- (BOOL)isPlaying { return _playing; }
+- (void)_mwPlay {
+    @autoreleasepool {
+        int64_t stream = ui(UI_AUDIO_OPEN, (uint64_t)_rate, (uint64_t)_channels, 0, 0, 0);
+        const float *all = _samples.bytes; size_t total = _samples.length / sizeof(float), chunk = ((size_t)_rate / 20 ?: 1) * (size_t)_channels;
+        float *buf = malloc(chunk * sizeof(float));
+        if (!buf) { ui(UI_AUDIO_CTL, (uint64_t)stream, 2, 0, 0, 0); _playing = 0; [self release]; return; }
+        int started = 0;
+        do {
+            while (_pos < total && !_stopping) {
+                size_t n = total - _pos < chunk ? total - _pos : chunk;
+                for (size_t i = 0; i < n; i++) buf[i] = all[_pos + i] * _volume;
+                ui(UI_AUDIO_WRITE, (uint64_t)stream, U(buf), n / _channels, 0, 0);
+                if (!started) { ui(UI_AUDIO_CTL, (uint64_t)stream, 0, 0, 0, 0); started = 1; }
+                _pos += n;
+            }
+            if (_loops && !_stopping) _pos = 0;
+        } while (_loops && !_stopping);
+        while (!_stopping && ui(UI_AUDIO_CTL, (uint64_t)stream, 3, 0, 0, 0) > 0) usleep(5000);   /* let the queued frames play */
+        BOOL finished = !_stopping, paused = _stopping == 2;
+        ui(UI_AUDIO_CTL, (uint64_t)stream, 1, 0, 0, 0); ui(UI_AUDIO_CTL, (uint64_t)stream, 2, 0, 0, 0);
+        free(buf);
+        if (!paused) _pos = 0;
+        _playing = 0;
+        id d = _delegate;
+        if (!paused && [d respondsToSelector:@selector(sound:didFinishPlaying:)])   /* NO when stopped */
+            dispatch_async(dispatch_get_main_queue(), ^{ [d sound:self didFinishPlaying:finished]; [self release]; });
+        else [self release];
+    }
+}
+- (BOOL)play {
+    if (_playing || !_samples) return NO;
+    _playing = 1; _stopping = 0;
+    [self retain];   /* while it plays (released when it ends) */
+    [NSThread detachNewThreadSelector:@selector(_mwPlay) toTarget:self withObject:nil];
+    return YES;
+}
+- (BOOL)stop { if (!_playing) return NO; _stopping = 1; return YES; }
+- (BOOL)pause { if (!_playing) return NO; _stopping = 2; while (_playing) usleep(1000); return YES; }
+- (BOOL)resume { return _pos ? [self play] : NO; }
 - (BOOL)setName:(NSString *)n { [_name release]; _name = [n copy]; return YES; }
 @end
 
