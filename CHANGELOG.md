@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- `NSWorkspace` opens URLs and documents with the host's default program and shows files in its file manager
+  (`openURL:`, `openFile:`, `selectFile:inFileViewerRootedAtPath:`, `activateFileViewerSelectingURLs:`): Windows'
+  shell (`ShellExecuteW`, Explorer `/select`) and `xdg-open` on Linux. New host call `UI_OPEN`. Closes #6.
+- README: running on Linux is the native host's; the Wine instructions are gone (Wine stays a way to test the Windows
+  build, see docs/testing.md).
+
 - Notifications appear on the desktop: a delivered `UNNotificationRequest` is shown by the host (Windows: a balloon,
   a toast on Windows 10/11, from an icon of the app's in the notification area; Linux: `notify-send`, when libnotify is
   installed), with the app's name. New host call `UI_NOTIFY`.

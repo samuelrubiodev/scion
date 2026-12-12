@@ -2,14 +2,15 @@
 
 Scion's regression suite is a set of small macOS programs, each checking one area and printing a known line when
 everything passed (`CXX OK`, `METAL CUBE OK`, `APPKIT OK`...). They are compiled on Linux, without Apple's tools, and run
-through `scion.exe`, either under Wine on Linux or on Windows.
+through Scion: natively on Linux (`bin/scion`), on Windows, or through `scion.exe` under Wine on Linux (how CI
+checks the Windows build without a Windows machine).
 
 ```sh
 tests/build.sh        # build the test programs -> out/tests
 tests/run.sh          # run them under Wine          (Linux)
 tests/run.ps1         # run them natively            (Windows: powershell -ExecutionPolicy Bypass -File tests\run.ps1)
 tests/run.sh Metal    # only the tests whose name contains "Metal"
-SCION=$PWD/bin/scion tests/run.sh   # the native Linux host, no Wine (#10; see the skip list in .github/workflows/ci.yml)
+SCION=$PWD/bin/scion tests/run.sh   # the native Linux host, no Wine (see the skip list in .github/workflows/ci.yml)
 tests/fuzz/run.sh 60  # fuzz the readers of files that come with an app, 60 s each (see below)
 ```
 
