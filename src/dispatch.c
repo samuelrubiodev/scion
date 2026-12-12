@@ -6,7 +6,7 @@
 
 typedef uint64_t pthread_mutex_t[8];
 typedef uint64_t pthread_cond_t[6];
-void *malloc(size_t); void free(void *); void *calloc(size_t, size_t);
+void *malloc(size_t); void free(void *); void *calloc(size_t, size_t); void *realloc(void *, size_t);
 void *memmove(void *, const void *, size_t); void *memcpy(void *, const void *, size_t);
 size_t strlen(const char *);
 int munmap(void *, size_t);
@@ -187,6 +187,18 @@ void dispatch_retain(void *o) {
         if (old == DOBJ_IMMORTAL || old <= 0) return;
         if (__atomic_compare_exchange_n(&h->refs, &old, old + 1, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
             return;
+    }
+}
+
+static int dobj_try_retain(void *o) {
+    if (!dobj_is_valid(o)) return 0;
+    struct dobj_hdr *h = (struct dobj_hdr *)o;
+    int32_t old = __atomic_load_n(&h->refs, __ATOMIC_RELAXED);
+    for (;;) {
+        if (old == DOBJ_IMMORTAL) return 1;
+        if (old <= 0) return 0;
+        if (__atomic_compare_exchange_n(&h->refs, &old, old + 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+            return 1;
     }
 }
 
@@ -554,6 +566,10 @@ static void conc_dispatch_item(struct dqueue *q, struct ditem *it, int is_barrie
     struct conc_job *j = malloc(sizeof *j);
     if (!j) {
         free(it);
+        pthread_mutex_lock(&q->lock);
+        if (is_barrier) q->barrier_running = 0;
+        else if (q->active > 0) q->active--;
+        pthread_mutex_unlock(&q->lock);
         dispatch_release(q);
         return;
     }
@@ -1048,7 +1064,7 @@ void dispatch_after(uint64_t when, struct dqueue *q, void *block) {
 struct apply_state {
     size_t n;
     volatile size_t next_idx;
-    volatile int remaining;
+    int remaining;
     struct dqueue *q;
     void *ctx;
     void (*fn)(void *, size_t);
@@ -1065,11 +1081,10 @@ static void apply_worker(void *p) {
         st->fn(st->ctx, i);
     }
     cur_frame_pop(&f);
-    if (__atomic_sub_fetch(&st->remaining, 1, __ATOMIC_ACQ_REL) == 0) {
-        pthread_mutex_lock(&st->m);
+    pthread_mutex_lock(&st->m);
+    if (--st->remaining == 0)
         pthread_cond_signal(&st->cv);
-        pthread_mutex_unlock(&st->m);
-    }
+    pthread_mutex_unlock(&st->m);
 }
 void dispatch_apply_f(size_t n, struct dqueue *q, void *ctx, void (*fn)(void *, size_t)) {
     if (!n || !fn) return;
@@ -1106,7 +1121,7 @@ void dispatch_apply_f(size_t n, struct dqueue *q, void *ctx, void (*fn)(void *, 
     cur_frame_pop(&f);
 
     pthread_mutex_lock(&st.m);
-    while (__atomic_load_n(&st.remaining, __ATOMIC_ACQUIRE) > 0) pthread_cond_wait(&st.cv, &st.m);
+    while (st.remaining > 0) pthread_cond_wait(&st.cv, &st.m);
     pthread_mutex_unlock(&st.m);
 }
 static void apply_block_tramp(void *b, size_t i) {
@@ -1327,8 +1342,8 @@ static void src_deliver(void *p);
 static void fd_rearm(struct dsource *s);
 static void src_signal(struct dsource *s) { /* call with s->m held */
     if (!s->data || s->suspend || s->canceled || s->pending || !s->handler) return;
+    if (!dobj_try_retain(s)) return;
     s->pending = 1;
-    dispatch_retain(s);
     dispatch_async_f(s->q, s, src_deliver);
 }
 static void src_deliver(void *p) {
@@ -1421,19 +1436,41 @@ static void sig_handler(int sig) { if (sig > 0 && sig < 32) __atomic_add_fetch(&
 static void *sig_poll(void *a) {
     for (;;) {
         usleep(10000);
-        pthread_mutex_lock(&sig_lock);
         for (int sig = 1; sig < 32; sig++) {
             long n = __atomic_exchange_n(&sig_count[sig], 0, __ATOMIC_RELAXED);
             if (!n) continue;
-            for (struct dsource *s = sig_sources; s; s = s->next_signal)
-                if ((int)s->handle == sig) {
-                    pthread_mutex_lock(&s->m);
+            struct dsource *stack_buf[16];
+            struct dsource **matched = stack_buf;
+            size_t cap = 16, cnt = 0;
+            pthread_mutex_lock(&sig_lock);
+            for (struct dsource *s = sig_sources; s; s = s->next_signal) {
+                if ((int)s->handle != sig) continue;
+                if (cnt == cap) {
+                    size_t ncap = cap * 2;
+                    struct dsource **nb = (matched == stack_buf)
+                        ? malloc(ncap * sizeof(*nb))
+                        : realloc(matched, ncap * sizeof(*nb));
+                    if (!nb) break;
+                    if (matched == stack_buf) memcpy(nb, stack_buf, cnt * sizeof(*nb));
+                    matched = nb;
+                    cap = ncap;
+                }
+                if (!dobj_try_retain(s)) continue;
+                matched[cnt++] = s;
+            }
+            pthread_mutex_unlock(&sig_lock);
+            for (size_t i = 0; i < cnt; i++) {
+                struct dsource *s = matched[i];
+                pthread_mutex_lock(&s->m);
+                if (!s->canceled) {
                     s->data += (unsigned long)n;
                     src_signal(s);
-                    pthread_mutex_unlock(&s->m);
                 }
+                pthread_mutex_unlock(&s->m);
+                dispatch_release(s);
+            }
+            if (matched != stack_buf) free(matched);
         }
-        pthread_mutex_unlock(&sig_lock);
     }
     return a;
 }
@@ -1634,10 +1671,7 @@ uintptr_t dispatch_source_get_handle(struct dsource *s) { return s ? s->handle :
 unsigned long dispatch_source_get_mask(struct dsource *s) { return s ? s->mask : 0; }
 
 /* generic object calls */
-void dispatch_resume(void *o) {
-    if (!is_source(o)) return;
-    struct dsource *s = o;
-    pthread_mutex_lock(&s->m);
+static void src_resume_locked(struct dsource *s) {
     if (s->suspend > 0 && --s->suspend == 0) {
         if (!s->activated) {
             s->activated = 1;
@@ -1655,9 +1689,21 @@ void dispatch_resume(void *o) {
         src_signal(s);
         src_maybe_cancel(s);
     }
+}
+void dispatch_resume(void *o) {
+    if (!is_source(o)) return;
+    struct dsource *s = o;
+    pthread_mutex_lock(&s->m);
+    src_resume_locked(s);
     pthread_mutex_unlock(&s->m);
 }
-void dispatch_activate(void *o) { if (is_source(o) && !((struct dsource *)o)->activated) dispatch_resume(o); }
+void dispatch_activate(void *o) {
+    if (!is_source(o)) return;
+    struct dsource *s = o;
+    pthread_mutex_lock(&s->m);
+    if (!s->activated) src_resume_locked(s);
+    pthread_mutex_unlock(&s->m);
+}
 void dispatch_suspend(void *o) {
     if (!is_source(o)) return;
     struct dsource *s = o;

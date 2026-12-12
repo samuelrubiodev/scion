@@ -145,6 +145,31 @@ int main(void) {
     CHECK(file_fires == 1, "a file fires (%d)", (int)file_fires);
     close(fd); unlink("sources_file.tmp");
 
+    /* Negative stress test (AUD2-09): SRC_SIGNAL create/cancel/release racing concurrent SIGUSR1 */
+    {
+        __block atomic_int stop_sig = 0;
+        dispatch_queue_t sig_sender = dispatch_queue_create("sig.sender", DISPATCH_QUEUE_SERIAL);
+        dispatch_async(sig_sender, ^{
+            while (!atomic_load(&stop_sig)) {
+                kill(getpid(), SIGUSR1);
+                usleep(500);
+            }
+        });
+        for (int iter = 0; iter < 60; iter++) {
+            dispatch_source_t ss = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, SIGUSR1, 0, q);
+            CHECK(ss != NULL, "signal source create iter=%d", iter);
+            if (!ss) continue;
+            dispatch_source_set_event_handler(ss, ^{ (void)dispatch_source_get_data(ss); });
+            dispatch_activate(ss);
+            usleep(1500);
+            if (iter & 1) dispatch_source_cancel(ss);
+            dispatch_release(ss);
+        }
+        atomic_store(&stop_sig, 1);
+        dispatch_sync(sig_sender, ^{});
+        dispatch_release(sig_sender);
+    }
+
     printf(fails ? "SOURCES FAIL (%d)\n" : "SOURCES OK\n", fails);
     return fails != 0;
 }
