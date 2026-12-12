@@ -686,10 +686,25 @@ void NSBeep(void) { }
 - (BOOL)accessibilityDisplayShouldInvertColors { return NO; }
 - (BOOL)isVoiceOverEnabled { return NO; }
 - (BOOL)isSwitchControlEnabled { return NO; }
-- (BOOL)openURL:(NSURL *)u { return NO; } /* ponytail: no shell integration yet */
-- (BOOL)openFile:(NSString *)f { return NO; }
-- (void)activateFileViewerSelectingURLs:(NSArray *)u { }
-- (BOOL)selectFile:(NSString *)f inFileViewerRootedAtPath:(NSString *)r { return NO; }
+/* URLs and documents open with the host's default program; files are shown in its file manager */
+- (BOOL)openURL:(NSURL *)u {
+    if (!u) return NO;
+    if (u.isFileURL) return [self openFile:u.path];
+    return ui(UI_OPEN, U(u.absoluteString.UTF8String), 0, 0, 0, 0) == 1;
+}
+- (BOOL)openFile:(NSString *)f {
+    if (!f.length || ![[NSFileManager defaultManager] fileExistsAtPath:f]) return NO;
+    return ui(UI_OPEN, U(f.fileSystemRepresentation), 0, 0, 0, 0) == 1;
+}
+- (BOOL)openFile:(NSString *)f withApplication:(NSString *)app { return [self openFile:f]; }   /* ponytail: the default program */
+- (void)activateFileViewerSelectingURLs:(NSArray *)urls {
+    NSURL *u = urls.firstObject;   /* ponytail: the first one */
+    if (u.isFileURL) ui(UI_OPEN, U(u.path.fileSystemRepresentation), 1, 0, 0, 0);
+}
+- (BOOL)selectFile:(NSString *)f inFileViewerRootedAtPath:(NSString *)r {
+    if (f.length) return ui(UI_OPEN, U(f.fileSystemRepresentation), 1, 0, 0, 0) == 1;
+    return r.length && [self openFile:r];
+}
 - (NSImage *)iconForFile:(NSString *)f { return [[[NSImage alloc] initWithSize:NSMakeSize(32, 32)] autorelease]; }
 - (void)openURL:(NSURL *)url configuration:(NSWorkspaceOpenConfiguration *)c completionHandler:(void (^)(NSRunningApplication *, NSError *))h {
     BOOL ok = [self openURL:url];
@@ -699,6 +714,9 @@ void NSBeep(void) { }
     if (h) h(nil, [NSError errorWithDomain:NSCocoaErrorDomain code:4 userInfo:nil]);
 }
 @end
+/* tests: UI_OPEN only records from now on; the last one as "how target" */
+void mw_workspace_test_dry(void) { ui(UI_TEST, 10, 0, 0, 0, 0); }
+int mw_workspace_test_last(char *buf, int cap) { return (int)ui(UI_TEST, 10, U(buf), (uint64_t)cap, 0, 0); }
 @implementation NSWorkspaceOpenConfiguration
 @synthesize promptsUserIfNeeded, addsToRecentItems, activates, hides, hidesOthers, createsNewApplicationInstance, allowsRunningApplicationSubstitution, arguments, environment;
 + (instancetype)configuration { NSWorkspaceOpenConfiguration *c = [[[self alloc] init] autorelease]; c.activates = YES; c.addsToRecentItems = YES; return c; }

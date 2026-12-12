@@ -221,6 +221,20 @@ static void offscreen(void) {
     extern int mw_notify_test_last(char *buf, int cap);
     char shown[256] = "";
     CHECK(mw_notify_test_last(shown, sizeof shown) == 1 && !strcmp(shown, "Cleaned\n3 GB freed"), "the host shows it (%s)", shown);
+    // NSWorkspace: URLs and documents go to the host's default program, files to its file manager (recorded, not run)
+    extern void mw_workspace_test_dry(void); extern int mw_workspace_test_last(char *buf, int cap);
+    mw_workspace_test_dry();
+    NSWorkspace *ws = [NSWorkspace sharedWorkspace];
+    char opened[512] = "";
+    CHECK([ws openURL:[NSURL URLWithString:@"https://example.com/a?b=1"]] && mw_workspace_test_last(opened, sizeof opened) && !strcmp(opened, "0 https://example.com/a?b=1"),
+          "openURL: (%s)", opened);
+    NSString *doc = [NSTemporaryDirectory() stringByAppendingPathComponent:@"open me.txt"];
+    [@"x" writeToFile:doc atomically:NO encoding:NSUTF8StringEncoding error:NULL];
+    CHECK([ws openURL:[NSURL fileURLWithPath:doc]] && mw_workspace_test_last(opened, sizeof opened) && !strcmp(opened, [@"0 " stringByAppendingString:doc].UTF8String),
+          "a file URL opens the file (%s)", opened);
+    CHECK(![ws openFile:[doc stringByAppendingString:@".missing"]], "openFile: on a missing file fails");
+    CHECK([ws selectFile:doc inFileViewerRootedAtPath:@""] && mw_workspace_test_last(opened, sizeof opened) && !strcmp(opened, [@"1 " stringByAppendingString:doc].UTF8String),
+          "selectFile: shows it in the file manager (%s)", opened);
     [[NSHapticFeedbackManager defaultPerformer] performFeedbackPattern:NSHapticFeedbackPatternGeneric performanceTime:NSHapticFeedbackPerformanceTimeNow];
     // NSBezierPath
     NSBezierPath *o = [NSBezierPath bezierPathWithOvalInRect:NSMakeRect(0, 0, 10, 10)];
