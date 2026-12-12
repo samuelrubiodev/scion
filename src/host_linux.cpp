@@ -187,17 +187,93 @@ HC hc_xattr(A op, A fd, A path, A name, A buf, A size) {
 /* ======================================================================= memory */
 /* Guest memory without a fixed address goes below 2^39, from 4 GB up, as on macOS arm64: guest code (JS engines,
  * emulators) checks that its pointers fit in 39 bits. ponytail: a moving cursor and MAP_FIXED_NOREPLACE probes */
-static void *low_map(size_t n, int prot, int flags, int fd, off_t off) {
+struct LowRegion {
+    uint64_t live_lo;
+    uint64_t live_hi;
+    uint64_t actual_end;
+};
+static std::mutex g_low_mu;
+static std::map<uint64_t, LowRegion> g_low_regions;
+
+static void low_track_add(uint64_t base, size_t req_len, size_t aligned_len) {
+    size_t page_len = (req_len + 0xFFF) & ~(size_t)0xFFF;
+    if (!page_len) page_len = 0x1000;
+    if (aligned_len <= page_len) return;
+    std::lock_guard<std::mutex> l(g_low_mu);
+    g_low_regions[base] = {base, base + page_len, base + aligned_len};
+}
+
+/* Remove or trim tracked low_map regions overlapped by [lo, hi).
+ * When collect_pad is true (munmap), any trailing 64 KB alignment padding whose live prefix
+ * is now unmapped is returned in out_pads so the caller can munmap it too. */
+static void low_track_unmap(uint64_t lo, uint64_t hi, bool collect_pad,
+                            std::vector<std::pair<uint64_t, uint64_t>> *out_pads) {
+    if (hi <= lo) return;
+    std::lock_guard<std::mutex> l(g_low_mu);
+    auto it = g_low_regions.upper_bound(lo);
+    if (it != g_low_regions.begin()) --it;
+    while (it != g_low_regions.end() && it->first < hi) {
+        LowRegion &r = it->second;
+        if (r.actual_end <= lo) { ++it; continue; }
+        if (!collect_pad) {
+            /* MAP_FIXED overwrite: drop tracking for any overlapped padding */
+            if (lo <= r.live_lo && hi >= r.live_hi) {
+                it = g_low_regions.erase(it);
+                continue;
+            }
+            if (hi > r.live_hi && lo < r.actual_end) {
+                if (lo <= r.live_hi) r.actual_end = r.live_hi;
+                else r.actual_end = lo;
+            }
+            if (r.actual_end <= r.live_hi) {
+                it = g_low_regions.erase(it);
+                continue;
+            }
+            ++it;
+            continue;
+        }
+        /* Unmapping [lo, hi): check how it overlaps the guest-visible [live_lo, live_hi) */
+        if (lo <= r.live_lo && hi >= r.live_hi) {
+            if (r.actual_end > hi && out_pads) {
+                uint64_t pad_lo = std::max(r.live_hi, hi);
+                if (r.actual_end > pad_lo) out_pads->push_back({pad_lo, r.actual_end});
+            }
+            it = g_low_regions.erase(it);
+            continue;
+        }
+        if (hi >= r.live_hi && lo < r.live_hi) {
+            if (r.actual_end > hi && out_pads) {
+                uint64_t pad_lo = std::max(r.live_hi, hi);
+                if (r.actual_end > pad_lo) out_pads->push_back({pad_lo, r.actual_end});
+            }
+            it = g_low_regions.erase(it);
+            continue;
+        }
+        if (lo <= r.live_lo && hi > r.live_lo) {
+            r.live_lo = hi;
+        }
+        ++it;
+    }
+}
+
+static void *low_map(size_t req_len, int prot, int flags, int fd, off_t off) {
     static std::atomic<uint64_t> cursor{1ull << 32};
-    n = (n + 0xFFFF) & ~(size_t)0xFFFF;
+    size_t n = (req_len + 0xFFFF) & ~(size_t)0xFFFF;
+    if (!n) n = 0x10000;
     for (int pass = 0; pass < 2; pass++)
         for (uint64_t a = pass ? 1ull << 32 : cursor.load(); a + n <= (1ull << 39); a += std::max<size_t>(n, 1 << 20)) {
             void *p = mmap((void *)a, n, prot, flags | MAP_FIXED_NOREPLACE, fd, off);
-            if (p != MAP_FAILED) { cursor = a + n; return p; }
+            if (p != MAP_FAILED) {
+                cursor = a + n;
+                low_track_add((uint64_t)p, req_len, n);
+                return p;
+            }
             if (errno != EEXIST) break;
         }
     void *p = mmap(nullptr, n, prot, flags, fd, off);
-    return p == MAP_FAILED ? nullptr : p;
+    if (p == MAP_FAILED) return nullptr;
+    low_track_add((uint64_t)p, req_len, n);
+    return p;
 }
 void *image_alloc(uint64_t at, uint64_t len) {
     void *p = at ? mmap((void *)at, len, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0) : MAP_FAILED;
@@ -255,13 +331,27 @@ bool host_mem_query(uint64_t a, uint64_t *lo, uint64_t *hi, int *prot) {
     }
     return false;
 }
+static A low_unmap_host(uint64_t addr, size_t len) {
+    uint64_t page_len = ((uint64_t)len + 0xFFF) & ~0xFFFull;
+    std::vector<std::pair<uint64_t, uint64_t>> pads;
+    low_track_unmap(addr, addr + page_len, true, &pads);
+    A r = chk(munmap((void *)addr, len));
+    maps_changed(addr, (uint64_t)len);
+    for (auto &pad : pads) {
+        munmap((void *)pad.first, (size_t)(pad.second - pad.first));
+        maps_changed(pad.first, pad.second - pad.first);
+    }
+    return r;
+}
 HC hc_mmap(A addr, A len, A prot, A flags, A fd, A off) {
     int f = (flags & D_MAP_SHARED ? MAP_SHARED : MAP_PRIVATE) | (flags & D_MAP_ANON ? MAP_ANONYMOUS : 0);
     int pr = (int)(prot & 7), hfd = flags & D_MAP_ANON ? -1 : (int)fd;
     if (!pr) f |= MAP_NORESERVE;
     void *p;
     if (flags & D_MAP_FIXED) {
-        if (g_guest_arm) { arm64_alias_set((uint64_t)addr, ((uint64_t)len + 0xFFF) & ~0xFFFull, 0); arm64_invalidate((uint64_t)addr, (uint64_t)len); }
+        uint64_t page_len = ((uint64_t)len + 0xFFF) & ~0xFFFull;
+        low_track_unmap((uint64_t)addr, (uint64_t)addr + page_len, false, nullptr);
+        if (g_guest_arm) { arm64_alias_set((uint64_t)addr, page_len, 0); arm64_invalidate((uint64_t)addr, (uint64_t)len); }
         p = mmap((void *)addr, (size_t)len, pr, f | MAP_FIXED, hfd, off);
     }
     else {
@@ -275,9 +365,7 @@ HC hc_mmap(A addr, A len, A prot, A flags, A fd, A off) {
 }
 HC hc_munmap(A addr, A len, A, A, A, A) {
     if (g_guest_arm) { arm64_alias_set((uint64_t)addr, ((uint64_t)len + 0xFFF) & ~0xFFFull, 0); arm64_invalidate((uint64_t)addr, (uint64_t)len); }
-    A r = chk(munmap((void *)addr, (size_t)len));
-    maps_changed((uint64_t)addr, (uint64_t)len);
-    return r;
+    return low_unmap_host((uint64_t)addr, (size_t)len);
 }
 HC hc_mprotect(A addr, A len, A prot, A, A, A) {
     /* an alias (vm_remap without copy) is only a translation: protect the pages it shows.
@@ -605,8 +693,7 @@ static void *thread_entry(void *p) {
     }
     if (g_guest_arm) {
         arm64_thread_end();
-        munmap(ts.stk, (size_t)ts.stacksize);
-        maps_changed((uint64_t)ts.stk, (uint64_t)ts.stacksize);
+        low_unmap_host((uint64_t)ts.stk, (size_t)ts.stacksize);
         t->stack_top = 0;
         t->stack_size = 0;
     }
@@ -650,7 +737,7 @@ HC hc_thread(A start, A arg, A stacksize, A flags, A, A) {
     }
     HostThread *h = alloc_gthread(false, detached);
     if (!h) {
-        if (stk) { munmap(stk, (size_t)stacksize); maps_changed((uint64_t)stk, (uint64_t)stacksize); }
+        if (stk) low_unmap_host((uint64_t)stk, (size_t)stacksize);
         return -D_ENOMEM;
     }
     A gt_ret = (A)h->gt;
@@ -677,7 +764,7 @@ HC hc_thread(A start, A arg, A stacksize, A flags, A, A) {
     pthread_attr_destroy(&a);
     if (r) {
         delete ts;
-        if (stk) { munmap(stk, (size_t)stacksize); maps_changed((uint64_t)stk, (uint64_t)stacksize); }
+        if (stk) low_unmap_host((uint64_t)stk, (size_t)stacksize);
         bool drop_reg = false;
         {
             std::lock_guard<std::mutex> l(g_thrmu);
@@ -761,13 +848,52 @@ HC hc_join(A tp, A op, A out_ret, A, A, A) {
 
 /* ======================================================================= signals (x86_64 guests) */
 struct dsigaction g_sig[64];
+static std::atomic<uint64_t> g_sig_seq[64];
 static std::mutex g_sigmu;
 static const int SIG_GUEST = SIGRTMIN + 1, SIG_SUSPEND = SIGRTMIN + 2;   /* async guest signals, thread_suspend */
+/* Async-signal-safe read of g_sig[sig] via per-slot seqlock (writers block SIG_GUEST so
+ * a signal handler on the mutating thread cannot observe an odd sequence). */
+struct dsigaction host_sig_read(int sig, bool reset_hand) {
+    if (sig <= 0 || sig >= 64) return dsigaction{};
+    struct dsigaction a{};
+    for (;;) {
+        uint64_t s1 = g_sig_seq[sig].load(std::memory_order_acquire);
+        if (s1 & 1) continue;
+        a.handler = __atomic_load_n(&g_sig[sig].handler, __ATOMIC_RELAXED);
+        a.mask = __atomic_load_n(&g_sig[sig].mask, __ATOMIC_RELAXED);
+        a.flags = __atomic_load_n(&g_sig[sig].flags, __ATOMIC_RELAXED);
+        std::atomic_thread_fence(std::memory_order_acquire);
+        uint64_t s2 = g_sig_seq[sig].load(std::memory_order_relaxed);
+        if (s1 == s2) break;
+    }
+    if (reset_hand && (a.flags & D_SA_RESETHAND) && a.handler) {
+        uint64_t expected = a.handler;
+        __atomic_compare_exchange_n(&g_sig[sig].handler, &expected, (uint64_t)0, false,
+                                    __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+    }
+    return a;
+}
 HC hc_sigaction(A sig, A act, A old, A, A, A) {
     if (sig <= 0 || sig >= 64) return -D_EINVAL;
-    std::lock_guard<std::mutex> l(g_sigmu);
-    if (old) *(struct dsigaction *)old = g_sig[sig];
-    if (act) g_sig[sig] = *(const struct dsigaction *)act;
+    sigset_t blk, prev;
+    sigemptyset(&blk);
+    sigaddset(&blk, SIG_GUEST);
+    pthread_sigmask(SIG_BLOCK, &blk, &prev);
+    {
+        std::lock_guard<std::mutex> l(g_sigmu);
+        if (old) *(struct dsigaction *)old = g_sig[sig];
+        if (act) {
+            const struct dsigaction *na = (const struct dsigaction *)act;
+            uint64_t s = g_sig_seq[sig].load(std::memory_order_relaxed);
+            g_sig_seq[sig].store(s + 1, std::memory_order_release);
+            std::atomic_thread_fence(std::memory_order_release);
+            __atomic_store_n(&g_sig[sig].handler, na->handler, __ATOMIC_RELAXED);
+            __atomic_store_n(&g_sig[sig].mask, na->mask, __ATOMIC_RELAXED);
+            __atomic_store_n(&g_sig[sig].flags, na->flags, __ATOMIC_RELAXED);
+            g_sig_seq[sig].store(s + 2, std::memory_order_release);
+        }
+    }
+    pthread_sigmask(SIG_SETMASK, &prev, nullptr);
     return 0;
 }
 HC hc_sigaltstack(A ss, A old, A, A, A, A) {
@@ -821,7 +947,7 @@ asm(".globl sigtramp_x86\nsigtramp_x86:\n"
     " call hc_sigreturn_entry\n ud2\n");
 static bool redirect_x86(ucontext_t *uc, int sig, int code, uint64_t addr, struct gthread *t) {
     greg_t *g = uc->uc_mcontext.gregs;
-    struct dsigaction a; { std::lock_guard<std::mutex> l(g_sigmu); a = g_sig[sig]; if (a.flags & D_SA_RESETHAND) g_sig[sig].handler = 0; }
+    struct dsigaction a = host_sig_read(sig, true);
     if (a.handler == 1 && sig != D_SIGSEGV && sig != D_SIGBUS && sig != D_SIGILL && sig != D_SIGFPE) return false;   /* SIG_IGN */
     if (a.handler <= 1) {   /* SIG_DFL */
         if (dsig_default_ignored(sig)) return false;

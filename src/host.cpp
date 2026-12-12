@@ -32,11 +32,29 @@ static std::mutex g_fdmu;
 enum FdKind { FD_FREE, FD_FILE, FD_DIR, FD_KQ, FD_SOCK };
 struct Fd {
     FdKind kind = FD_FREE; HANDLE h = INVALID_HANDLE_VALUE; std::wstring path; bool append = false;
+    bool keep_handle = false; /* stdin/stdout/stderr handles are not closed on release */
     int dev = 0; /* reads from /dev/zero (1) or /dev/random, /dev/urandom (2): writes go to NUL */
+    std::mutex dir_mu;
     HANDLE find = INVALID_HANDLE_VALUE; bool find_done = false; WIN32_FIND_DATAW fd{};
     uintptr_t sock = ~(uintptr_t)0; std::shared_ptr<void> sock_owner;   /* FD_SOCK: closed with the last descriptor (net.cpp) */
+    Fd() = default;
+    Fd(const Fd &) = delete;
+    Fd &operator=(const Fd &) = delete;
+    Fd(Fd &&o) noexcept
+        : kind(o.kind), h(o.h), path(std::move(o.path)), append(o.append), keep_handle(o.keep_handle),
+          dev(o.dev), find(o.find), find_done(o.find_done), fd(o.fd), sock(o.sock),
+          sock_owner(std::move(o.sock_owner)) {
+        o.kind = FD_FREE;
+        o.h = INVALID_HANDLE_VALUE;
+        o.find = INVALID_HANDLE_VALUE;
+        o.sock = ~(uintptr_t)0;
+    }
+    ~Fd() {
+        if (find != INVALID_HANDLE_VALUE) FindClose(find);
+        if (h != INVALID_HANDLE_VALUE && !keep_handle) CloseHandle(h);
+    }
 };
-static std::vector<Fd> g_fds;
+static std::vector<std::shared_ptr<Fd>> g_fds;
 
 static int64_t err_from_win(DWORD e = GetLastError()) {
     switch (e) {
@@ -94,7 +112,7 @@ std::wstring darwin_to_win(const char *p, int dirfd) {
         else s = g_root + s;
     } else if (dirfd >= 0) {
         std::lock_guard<std::mutex> l(g_fdmu);
-        if (dirfd < (int)g_fds.size() && g_fds[dirfd].kind == FD_DIR) return g_fds[dirfd].path + L"\\" + widen(s);
+        if (dirfd < (int)g_fds.size() && g_fds[dirfd] && g_fds[dirfd]->kind == FD_DIR) return g_fds[dirfd]->path + L"\\" + widen(s);
     }
     for (char &c : s) if (c == '/') c = '\\';
     return widen(s);
@@ -157,30 +175,31 @@ void *low_alloc(size_t n, DWORD type, DWORD prot) {
 }
 
 static int fd_alloc(Fd &&f, int want = -1) {
+    auto sp = std::make_shared<Fd>(std::move(f));
     std::lock_guard<std::mutex> l(g_fdmu);
     if (want >= 0) {
         if ((int)g_fds.size() <= want) g_fds.resize(want + 1);
-        g_fds[want] = std::move(f);
+        g_fds[want] = std::move(sp);
         return want;
     }
-    for (size_t i = 0; i < g_fds.size(); i++) if (g_fds[i].kind == FD_FREE) { g_fds[i] = std::move(f); return (int)i; }
-    g_fds.push_back(std::move(f));
+    for (size_t i = 0; i < g_fds.size(); i++) if (!g_fds[i]) { g_fds[i] = std::move(sp); return (int)i; }
+    g_fds.push_back(std::move(sp));
     return (int)g_fds.size() - 1;
 }
-static Fd *fd_get(int64_t fd) {
+static std::shared_ptr<Fd> fd_get(int64_t fd) {
     std::lock_guard<std::mutex> l(g_fdmu);
-    return fd >= 0 && fd < (int64_t)g_fds.size() && g_fds[fd].kind != FD_FREE ? &g_fds[fd] : nullptr;
+    return fd >= 0 && fd < (int64_t)g_fds.size() && g_fds[fd] && g_fds[fd]->kind != FD_FREE ? g_fds[fd] : nullptr;
 }
 /* for net.cpp */
 uintptr_t host_fd_socket(int fd) {
     std::lock_guard<std::mutex> l(g_fdmu);
-    return fd >= 0 && fd < (int)g_fds.size() && g_fds[fd].kind == FD_SOCK ? g_fds[fd].sock : ~(uintptr_t)0;
+    return fd >= 0 && fd < (int)g_fds.size() && g_fds[fd] && g_fds[fd]->kind == FD_SOCK ? g_fds[fd]->sock : ~(uintptr_t)0;
 }
 int host_fd_add_socket(uintptr_t s, std::shared_ptr<void> owner) { Fd f; f.kind = FD_SOCK; f.sock = s; f.sock_owner = std::move(owner); return fd_alloc(std::move(f)); }
 HANDLE host_fd_handle(int fd) {   /* proc.cpp: what a child gets for descriptor fd */
     std::lock_guard<std::mutex> l(g_fdmu);
-    if (fd < 0 || fd >= (int)g_fds.size()) return INVALID_HANDLE_VALUE;
-    Fd &f = g_fds[fd];
+    if (fd < 0 || fd >= (int)g_fds.size() || !g_fds[fd]) return INVALID_HANDLE_VALUE;
+    Fd &f = *g_fds[fd];
     return f.kind == FD_FILE ? f.h : f.kind == FD_SOCK ? (HANDLE)f.sock : INVALID_HANDLE_VALUE;
 }
 int host_fd_add_kqueue() { Fd f; f.kind = FD_KQ; return fd_alloc(std::move(f)); }
@@ -205,7 +224,7 @@ static inline A G(A x) { return g_guest_arm ? (A)arm64_translate((uint64_t)x) : 
 static A hc_write(A fd, A buf, A n, A, A, A) {
     buf = G(buf);
     TRACE("write fd=%lld n=%lld\n", (long long)fd, (long long)n);
-    Fd *f = fd_get(fd); if (!f || (f->kind != FD_FILE && f->kind != FD_SOCK)) return -D_EBADF;
+    auto f = fd_get(fd); if (!f || (f->kind != FD_FILE && f->kind != FD_SOCK)) return -D_EBADF;
     if (f->kind == FD_SOCK) return net_sock_io((int)fd, f->sock, (void *)buf, (size_t)n, true);
     if (f->append) { LARGE_INTEGER z{}; SetFilePointerEx(f->h, z, nullptr, FILE_END); }
     DWORD w = 0;
@@ -214,7 +233,7 @@ static A hc_write(A fd, A buf, A n, A, A, A) {
 }
 static A hc_read(A fd, A buf, A n, A, A, A) {
     buf = G(buf);
-    Fd *f = fd_get(fd); if (!f) return -D_EBADF;
+    auto f = fd_get(fd); if (!f) return -D_EBADF;
     if (f->kind == FD_DIR) return -D_EISDIR;
     if (f->kind == FD_SOCK) return net_sock_io((int)fd, f->sock, (void *)buf, (size_t)n, false);
     if (f->dev == 1) { memset((void *)buf, 0, n); return n; }
@@ -225,7 +244,7 @@ static A hc_read(A fd, A buf, A n, A, A, A) {
 }
 static A hc_pread(A fd, A buf, A n, A off, A, A) {
     buf = G(buf);
-    Fd *f = fd_get(fd); if (!f || f->kind != FD_FILE) return -D_EBADF;
+    auto f = fd_get(fd); if (!f || f->kind != FD_FILE) return -D_EBADF;
     LARGE_INTEGER cur{}, z{}; SetFilePointerEx(f->h, z, &cur, FILE_CURRENT);
     OVERLAPPED ov{}; ov.Offset = (DWORD)off; ov.OffsetHigh = (DWORD)(off >> 32);
     DWORD r = 0; BOOL ok = ReadFile(f->h, (void *)buf, (DWORD)n, &r, &ov);
@@ -269,21 +288,17 @@ static A hc_open(A dirfd, A path, A flags, A mode, A, A) {
     return fd_alloc(std::move(f));
 }
 static A hc_close(A fd, A, A, A, A, A) {
-    std::shared_ptr<void> sock;   /* closed (the last reference) outside the table's lock */
+    std::shared_ptr<Fd> old;   /* handles/socket released outside g_fdmu once concurrent users finish */
     {
         std::lock_guard<std::mutex> l(g_fdmu);
-        if (fd < 0 || fd >= (A)g_fds.size() || g_fds[fd].kind == FD_FREE) return -D_EBADF;
-        Fd &f = g_fds[fd];
-        if (f.find != INVALID_HANDLE_VALUE) FindClose(f.find);
-        if (f.h != INVALID_HANDLE_VALUE && fd > 2) CloseHandle(f.h);
-        sock = std::move(f.sock_owner);
-        f = Fd();
+        if (fd < 0 || fd >= (A)g_fds.size() || !g_fds[fd] || g_fds[fd]->kind == FD_FREE) return -D_EBADF;
+        old = std::move(g_fds[fd]);
     }
     net_fd_closed((int)fd);
     return 0;
 }
 static A hc_lseek(A fd, A off, A whence, A, A, A) {
-    Fd *f = fd_get(fd); if (!f) return -D_EBADF;
+    auto f = fd_get(fd); if (!f) return -D_EBADF;
     if (GetFileType(f->h) != FILE_TYPE_DISK) return -D_ESPIPE;
     LARGE_INTEGER d; d.QuadPart = off; LARGE_INTEGER out;
     if (!SetFilePointerEx(f->h, d, &out, whence == 0 ? FILE_BEGIN : whence == 1 ? FILE_CURRENT : FILE_END)) return err_from_win();
@@ -292,7 +307,7 @@ static A hc_lseek(A fd, A off, A whence, A, A, A) {
 static A hc_stat(A dirfd, A path, A stp, A flags, A, A) {
     struct dstat *st = (struct dstat *)stp;
     if (!path) { /* fstat */
-        Fd *f = fd_get(dirfd); if (!f) return -D_EBADF;
+        auto f = fd_get(dirfd); if (!f) return -D_EBADF;
         if (f->kind == FD_SOCK || f->kind == FD_KQ) {
             memset(st, 0, sizeof *st); st->mode = (f->kind == FD_SOCK ? D_S_IFSOCK : 0) | 0666; st->nlink = 1; st->blksize = 4096;
             return 0;
@@ -317,9 +332,15 @@ static A hc_stat(A dirfd, A path, A stp, A flags, A, A) {
     return 0;
 }
 static A hc_dup(A fd, A want, A, A, A, A) {
-    Fd *f = fd_get(fd); if (!f) return -D_EBADF;
-    Fd n = *f; n.find = INVALID_HANDLE_VALUE;
+    auto f = fd_get(fd); if (!f) return -D_EBADF;
     if (f->kind == FD_KQ) return -D_EBADF;   /* ponytail: kqueue state is per descriptor (net.cpp) */
+    Fd n;
+    n.kind = f->kind;
+    n.path = f->path;
+    n.append = f->append;
+    n.dev = f->dev;
+    n.sock = f->sock;
+    n.sock_owner = f->sock_owner;
     if (f->kind != FD_SOCK && !DuplicateHandle(GetCurrentProcess(), f->h, GetCurrentProcess(), &n.h, 0, FALSE, DUPLICATE_SAME_ACCESS)) return err_from_win();
     if (want >= 0) hc_close(want, 0, 0, 0, 0, 0);
     return fd_alloc(std::move(n), (int)want);
@@ -356,7 +377,8 @@ static A hc_unlink(A path, A isdir, A dirfd, A, A, A) {
     return (isdir ? RemoveDirectoryW(w.c_str()) : DeleteFileW(w.c_str())) ? 0 : err_from_win();
 }
 static A hc_readdir(A fd, A ent, A, A, A, A) {
-    Fd *f = fd_get(fd); if (!f || f->kind != FD_DIR) return -D_EBADF;
+    auto f = fd_get(fd); if (!f || f->kind != FD_DIR) return -D_EBADF;
+    std::lock_guard<std::mutex> dl(f->dir_mu);
     struct ddirent *d = (struct ddirent *)ent;
     for (;;) {
         if (f->find_done) return 0;
@@ -375,7 +397,7 @@ static A hc_readdir(A fd, A ent, A, A, A, A) {
         return 1;
     }
 }
-static A hc_isatty(A fd, A, A, A, A, A) { Fd *f = fd_get(fd); DWORD m; return f && GetFileType(f->h) == FILE_TYPE_CHAR && GetConsoleMode(f->h, &m); }
+static A hc_isatty(A fd, A, A, A, A, A) { auto f = fd_get(fd); DWORD m; return f && GetFileType(f->h) == FILE_TYPE_CHAR && GetConsoleMode(f->h, &m); }
 
 /* walk [a, a+n) region by region (VirtualQuery) so one call may span several allocations */
 template <class F> static bool each_region(uint64_t a, uint64_t n, F fn) {
@@ -417,7 +439,11 @@ static A hc_mmap(A addr, A len, A prot, A flags, A fd, A off) {
         if (!p) return -D_ENOMEM;
     }
     if (fd >= 0 && !(flags & D_MAP_ANON)) { /* ponytail: private copy of the file, no shared mappings */
-        Fd *f = fd_get(fd); if (!f) return -D_EBADF;
+        auto f = fd_get(fd);
+        if (!f) {
+            if (!(flags & D_MAP_FIXED)) VirtualFree(p, 0, MEM_RELEASE);
+            return -D_EBADF;
+        }
         DWORD prev; VirtualProtect(p, n, PAGE_READWRITE, &prev);
         hc_pread(fd, (A)p, len, off, 0, 0);
         VirtualProtect(p, n, wp, &prev);
@@ -513,6 +539,13 @@ static A hc_log(A msg, A fp, A, A, A, A) { fprintf(stderr, "[scion] %s\n", (cons
 /* ---------- signals ---------- */
 struct dsigaction g_sig[64];
 static std::mutex g_sigmu;
+struct dsigaction host_sig_read(int sig, bool reset_hand) {
+    if (sig <= 0 || sig >= 64) return dsigaction{};
+    std::lock_guard<std::mutex> l(g_sigmu);
+    struct dsigaction a = g_sig[sig];
+    if (reset_hand && (a.flags & D_SA_RESETHAND)) g_sig[sig].handler = 0;
+    return a;
+}
 struct gthread *cur_gthread() { return (struct gthread *)TlsGetValue(g_tls_self); }
 static A hc_sigaction(A sig, A act, A old, A, A, A) {
     if (sig <= 0 || sig >= 64) return -D_EINVAL;
@@ -805,7 +838,7 @@ static A hc_xattr(A op, A fd, A path, A name, A buf, A size) {
     HANDLE h = INVALID_HANDLE_VALUE; bool own = false;
     std::wstring p;
     if (path) p = darwin_to_win((const char *)path, -1);
-    else { Fd *f = fd_get(fd); if (!f) return -D_EBADF; if (f->kind == FD_DIR || f->h == INVALID_HANDLE_VALUE) p = f->path; else h = f->h; }
+    else { auto f = fd_get(fd); if (!f) return -D_EBADF; if (f->kind == FD_DIR || f->h == INVALID_HANDLE_VALUE) p = f->path; else h = f->h; }
     if (h == INVALID_HANDLE_VALUE) {
         h = CreateFileW(p.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
         if (h == INVALID_HANDLE_VALUE) return err_from_win();
@@ -1251,7 +1284,7 @@ static A hc_join(A tp, A op, A out_ret, A, A, A) {
 }
 static A hc_chdir(A path, A, A, A, A, A) { return SetCurrentDirectoryW(darwin_to_win((const char *)path, -1).c_str()) ? 0 : err_from_win(); }
 static A hc_ftruncate(A fd, A len, A, A, A, A) {
-    Fd *f = fd_get(fd); if (!f || f->kind != FD_FILE) return -D_EBADF;
+    auto f = fd_get(fd); if (!f || f->kind != FD_FILE) return -D_EBADF;
     LARGE_INTEGER cur{}, z{}, l; l.QuadPart = len;
     SetFilePointerEx(f->h, z, &cur, FILE_CURRENT);
     BOOL ok = SetFilePointerEx(f->h, l, nullptr, FILE_BEGIN) && SetEndOfFile(f->h);
@@ -1263,7 +1296,7 @@ static A hc_rename(A a, A b, A, A, A, A) {
 }
 static A hc_realpath(A path, A out, A fd, A, A, A) {   /* path == 0: the path of open descriptor fd (F_GETPATH) */
     std::wstring w;
-    if (!path) { if (fd < 0 || fd >= (A)g_fds.size() || g_fds[fd].path.empty()) return -D_EBADF; w = g_fds[fd].path; }
+    if (!path) { auto f = fd_get(fd); if (!f || f->path.empty()) return -D_EBADF; w = f->path; }
     else w = darwin_to_win((const char *)path, -1);
     if (GetFileAttributesW(w.c_str()) == INVALID_FILE_ATTRIBUTES) return err_from_win();
     wchar_t full[32768]; GetFullPathNameW(w.c_str(), 32768, full, nullptr);
@@ -1480,7 +1513,11 @@ int wmain(int wargc, wchar_t **wargv) {
     CreateDirectoryA(g_root.c_str(), nullptr);
     g_fds.resize(3);
     DWORD stdh[3] = {STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE};
-    for (int i = 0; i < 3; i++) { g_fds[i].kind = FD_FILE; g_fds[i].h = GetStdHandle(stdh[i]); }
+    for (int i = 0; i < 3; i++) {
+        auto f = std::make_shared<Fd>();
+        f->kind = FD_FILE; f->h = GetStdHandle(stdh[i]); f->keep_handle = true;
+        g_fds[i] = std::move(f);
+    }
     /* macOS tools write UTF-8 and ANSI colors */
     SetConsoleOutputCP(CP_UTF8);
     /* Sleep() and timed waits round up to the system timer tick (15.6 ms by default), so a program pacing its threads
@@ -1489,7 +1526,7 @@ int wmain(int wargc, wchar_t **wargv) {
     timeBeginPeriod(1);
     { PROCESS_POWER_THROTTLING_STATE pt = {PROCESS_POWER_THROTTLING_CURRENT_VERSION, 4 /* IGNORE_TIMER_RESOLUTION */, 0};
       SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &pt, sizeof pt); }
-    for (int i = 1; i < 3; i++) { DWORD m; if (GetConsoleMode(g_fds[i].h, &m)) SetConsoleMode(g_fds[i].h, m | 0x4 /* VIRTUAL_TERMINAL_PROCESSING */); }
+    for (int i = 1; i < 3; i++) { DWORD m; if (GetConsoleMode(g_fds[i]->h, &m)) SetConsoleMode(g_fds[i]->h, m | 0x4 /* VIRTUAL_TERMINAL_PROCESSING */); }
 
     std::string mainpath = from_unix(narrow(wargv[1]));
     { std::string exe = mw_bundle_executable(mainpath); if (!exe.empty()) mainpath = exe; } /* App.app: its Contents/MacOS executable */

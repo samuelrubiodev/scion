@@ -145,13 +145,17 @@ struct ArmEnv final : Dynarmic::A64::UserCallbacks {
      * and becomes SIGSEGV/SIGBUS for the guest. Fastmem accesses fault in JIT code and land here too. */
     uint64_t gen_seen = 0;
     bool valid(uint64_t a, size_t n, bool w) {
+        if (n == 0) return true;
+        if (a < 0x10000 || n > UINT64_MAX - a) return false;
         if (uint64_t g = g_mem_gen.load(std::memory_order_relaxed); g != gen_seen) { gen_seen = g; invalidate_ok(); }
         if (w ? (a >= okw_lo && a + n <= okw_hi) : (a >= ok_lo && a + n <= ok_hi)) return true;
-        if (a < 0x10000) return false;
         uint64_t lo, hi; int prot;
         if (!host_mem_query(a, &lo, &hi, &prot) || !(prot & D_PROT_READ)) return false;
         bool wr_ok = prot & D_PROT_WRITE;
-        if (a + n > hi) return valid(a, hi - a, w) && valid(hi, a + n - hi, w);
+        if (a + n > hi) {
+            if (hi <= a) return false;
+            return valid(a, hi - a, w) && valid(hi, a + n - hi, w);
+        }
         if (w && !wr_ok) return false;
         if (w) okw_lo = lo, okw_hi = hi; else ok_lo = lo, ok_hi = hi;
         return true;
@@ -411,7 +415,7 @@ struct ArmEnv final : Dynarmic::A64::UserCallbacks {
                 setreg(rs, exp & 0xFFFFFFFF); setreg(rs + 1, exp >> 32);
             } else {
                 uint64_t lo = reg(rs), hi = reg(rs + 1);
-                asm volatile("lock cmpxchg16b %0" : "+m"(*(volatile unsigned __int128 *)a), "+a"(lo), "+d"(hi) : "b"(reg(rt)), "c"(reg(rt + 1)) : "memory");
+                asm volatile("lock cmpxchg16b %0" : "+m"(*(volatile unsigned __int128 *)a), "+a"(lo), "+d"(hi) : "b"(reg(rt)), "c"(reg(rt + 1)) : "memory", "cc");
                 setreg(rs, lo); setreg(rs + 1, hi);
             }
             return true;
@@ -428,6 +432,8 @@ struct ArmEnv final : Dynarmic::A64::UserCallbacks {
      * blocked inside a hostcall) and publishes its registers in `snap` */
     std::atomic<int> suspend_count{0};
     std::atomic<bool> parked{false}, in_hostcall{false}, active{false};
+    std::atomic<struct gthread *> owner_gt{nullptr};
+    std::atomic<uint32_t> pin_count{0};
     struct Event {   /* manual-reset event */
         std::mutex m; std::condition_variable c; bool on = false;
         void set() { std::lock_guard<std::mutex> l(m); on = true; c.notify_all(); }
@@ -480,8 +486,7 @@ struct SigFrameArm {
     struct dmcontext_arm mc;
 };
 void ArmEnv::deliver(int sig, int code, uint64_t addr) {
-    struct dsigaction a = g_sig[sig];
-    if (a.flags & D_SA_RESETHAND) g_sig[sig].handler = 0;
+    struct dsigaction a = host_sig_read(sig, true);
     struct gthread *t = (struct gthread *)tpidrro;
     if (a.handler <= 1) {
         if (dsig_default_ignored(sig) || (a.handler == 1 && sig != D_SIGSEGV && sig != D_SIGBUS)) return;
@@ -527,9 +532,31 @@ void ArmEnv::sigreturn() {
     if (t->in_handler > 0) t->in_handler--;
     deliver_pending();
 }
-void arm64_signal(struct gthread *t, int sig) {
+static std::mutex g_spare_mu;
+static std::vector<ArmEnv *> g_spare;
+
+/* Pin the ArmEnv currently owned by guest thread `t` under g_spare_mu so it cannot be
+ * recycled from g_spare into another thread while arm64_signal/arm64_thread_ctl uses it. */
+static ArmEnv *pin_env_for(struct gthread *t) {
+    if (!t) return nullptr;
+    std::lock_guard<std::mutex> l(g_spare_mu);
     ArmEnv *e = (ArmEnv *)__atomic_load_n(&t->host, __ATOMIC_ACQUIRE);
-    if (!e || !e->jit) return;
+    if (!e || !e->jit || e->owner_gt.load(std::memory_order_acquire) != t) return nullptr;
+    e->pin_count.fetch_add(1, std::memory_order_acq_rel);
+    return e;
+}
+struct EnvPin {
+    ArmEnv *e;
+    explicit EnvPin(struct gthread *t) : e(pin_env_for(t)) {}
+    ~EnvPin() { if (e) e->pin_count.fetch_sub(1, std::memory_order_release); }
+    EnvPin(const EnvPin &) = delete;
+    EnvPin &operator=(const EnvPin &) = delete;
+};
+
+void arm64_signal(struct gthread *t, int sig) {
+    EnvPin pin(t);
+    ArmEnv *e = pin.e;
+    if (!e || e->owner_gt.load(std::memory_order_acquire) != t) return;
     e->pending.fetch_or(1ull << sig);
     e->jit->HaltExecution(Dynarmic::HaltReason::UserDefined2);
 }
@@ -542,8 +569,6 @@ void arm64_signal(struct gthread *t, int sig) {
  * compiled code included. */
 static thread_local std::vector<ArmEnv *> *t_pool;
 #define t_idle_envs (*(t_pool ? t_pool : (t_pool = new std::vector<ArmEnv *>)))
-static std::mutex g_spare_mu;
-static std::vector<ArmEnv *> g_spare;
 static std::mutex g_all_envs_mu;
 static std::vector<ArmEnv *> g_all_envs;
 static std::atomic<uint64_t> g_jit_cfg_bytes{0};
@@ -578,8 +603,11 @@ void arm64_thread_end() {
 static ArmEnv *new_env(struct gthread *t) {
     {
         std::lock_guard<std::mutex> l(g_spare_mu);
-        if (!g_spare.empty()) { /* a dead thread's JIT: reset all per-thread & exclusive-monitor state */
-            ArmEnv *e = g_spare.back();
+        for (size_t idx = g_spare.size(); idx-- > 0;) {
+            if (g_spare[idx]->pin_count.load(std::memory_order_acquire) != 0) continue;
+            /* a dead thread's unpinned JIT: reset all per-thread & exclusive-monitor state */
+            ArmEnv *e = g_spare[idx];
+            g_spare[idx] = g_spare.back();
             g_spare.pop_back();
             if (g_monitor) g_monitor->ClearProcessor(e->cfg.processor_id);
             e->tpidrro = 0; e->tpidr = 0; e->pending = 0; e->suspend_count = 0;
@@ -631,8 +659,14 @@ uint64_t run_arm64(uint64_t pc, const uint64_t *args, int nargs, uint64_t sp, st
     for (int i = 0; i < nargs; i++) jit.SetRegister(i, args[i]);
     jit.SetRegister(30, (uint64_t)(g_arm_thunks + 2 * HC_COUNT)); /* LR -> trap */
     jit.SetPC(pc);
-    env.active.store(true, std::memory_order_release);
-    uint64_t prev = __atomic_load_n(&t->host, __ATOMIC_RELAXED); __atomic_store_n(&t->host, (uint64_t)&env, __ATOMIC_RELEASE);
+    uint64_t prev = 0;
+    {
+        std::lock_guard<std::mutex> l(g_spare_mu);
+        env.owner_gt.store(t, std::memory_order_release);
+        env.active.store(true, std::memory_order_release);
+        prev = __atomic_load_n(&t->host, __ATOMIC_RELAXED);
+        __atomic_store_n(&t->host, (uint64_t)&env, __ATOMIC_RELEASE);
+    }
     for (;;) {
         Dynarmic::HaltReason hr = jit.Run();
         if (Dynarmic::Has(hr, Dynarmic::HaltReason::MemoryAbort)) {
@@ -658,10 +692,14 @@ uint64_t run_arm64(uint64_t pc, const uint64_t *args, int nargs, uint64_t sp, st
         if (Dynarmic::Has(hr, Dynarmic::HaltReason::CacheInvalidation) && !Dynarmic::Has(hr, Dynarmic::HaltReason::UserDefined1)) continue;
         break; /* UserDefined1: return-from-entry trap */
     }
-    env.active.store(false, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> l(g_spare_mu);
+        env.active.store(false, std::memory_order_release);
+        env.owner_gt.store(nullptr, std::memory_order_release);
+        __atomic_store_n(&t->host, prev, __ATOMIC_RELEASE);
+    }
     env.park_ev.set(); /* wake any concurrent arm64_thread_ctl(SUSPEND) waiter */
     if (g_monitor) g_monitor->ClearProcessor(env.cfg.processor_id);
-    __atomic_store_n(&t->host, prev, __ATOMIC_RELEASE);
     uint64_t r = jit.GetRegister(0);
     t_idle_envs.push_back(ep);
     return r;
@@ -679,8 +717,9 @@ int arm64_thread_ctl(struct gthread *t, int op, int flavor, void *state);
 /* SCION_THREAD_DUMP / SCION_SAMPLE: registers of a guest thread (stopped for the copy), whether it is blocked in a
  * host call, and its counters */
 bool arm64_thread_peek(struct gthread *t, struct darm_state *st, bool *hostcall, uint64_t *callbacks, uint64_t *code_reads) {
-    ArmEnv *e = (ArmEnv *)__atomic_load_n(&t->host, __ATOMIC_ACQUIRE);
-    if (!e || !e->jit || !e->active.load(std::memory_order_acquire)) return false;
+    EnvPin pin(t);
+    ArmEnv *e = pin.e;
+    if (!e || !e->active.load(std::memory_order_acquire)) return false;
     if (arm64_thread_ctl(t, D_THREAD_SUSPEND, 0, nullptr) != 0) return false;
     if (!e->parked) e->take_snapshot();
     *st = e->snap; *hostcall = e->in_hostcall && !e->parked;
@@ -689,8 +728,9 @@ bool arm64_thread_peek(struct gthread *t, struct darm_state *st, bool *hostcall,
     return true;
 }
 int arm64_thread_ctl(struct gthread *t, int op, int flavor, void *state) {
-    ArmEnv *e = (ArmEnv *)__atomic_load_n(&t->host, __ATOMIC_ACQUIRE);
-    if (!e || !e->jit) return -1;
+    EnvPin pin(t);
+    ArmEnv *e = pin.e;
+    if (!e) return -1;
     switch (op) {
     case D_THREAD_SUSPEND:
         if (!e->active.load(std::memory_order_acquire)) return -1;

@@ -10,6 +10,37 @@
 #include <mach/mach_vm.h>
 static int fails;
 #define CHECK(c) do { if (c) printf("ok   %s\n", #c); else { printf("FAIL %s (line %d)\n", #c, __LINE__); fails++; } } while (0)
+static int count_proc_maps_lines(void) {
+    int fd = open("/proc/self/maps", O_RDONLY);
+    if (fd < 0) return -1;
+    char buf[4096];
+    int lines = 0;
+    ssize_t n;
+    while ((n = read(fd, buf, sizeof(buf))) > 0) {
+        for (ssize_t i = 0; i < n; i++) if (buf[i] == '\n') lines++;
+    }
+    close(fd);
+    return lines;
+}
+
+static void test_mmap_vma_leak_4k(void) {
+    int before = count_proc_maps_lines();
+    int bad = 0;
+    for (int i = 0; i < 5000; i++) {
+        void *p = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        if (p == MAP_FAILED) { bad++; break; }
+        *(volatile char *)p = (char)i;
+        if (munmap(p, 4096) != 0) { bad++; break; }
+    }
+    CHECK(bad == 0);
+    int after = count_proc_maps_lines();
+    if (before >= 0 && after >= 0) {
+        /* Without the AUD2-05 fix, 5000 4KB cycles leave ~5000 orphaned 60KB VMAs. */
+        int growth = after - before;
+        CHECK(growth < 256);
+    }
+}
+
 int main(void) {
     size_t n = 0x40000;
     char *src = mmap(NULL, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
@@ -45,6 +76,23 @@ int main(void) {
     CHECK(pthread_mutex_lock(m) == 0 && pthread_mutex_trylock(m) != 0 && pthread_mutex_unlock(m) == 0);
     CHECK(munmap(virt, 0x10000) == 0 && strcmp(src + 0x4000, "origin") == 0);
 #endif
+    test_mmap_vma_leak_4k();
+    /* B3-H1: high-precision integer and float snprintf must not overflow vformat stack buffers */
+    {
+        char out_d[128];
+        int nd = snprintf(out_d, sizeof(out_d), "%.100d", 42);
+        int zeros_ok = (nd == 100 && strlen(out_d) == 100 && out_d[98] == '4' && out_d[99] == '2');
+        for (int i = 0; i < 98 && zeros_ok; i++) if (out_d[i] != '0') zeros_ok = 0;
+        CHECK(zeros_ok);
+
+        char out_x[128];
+        int nx = snprintf(out_x, sizeof(out_x), "%#.64x", 0xab);
+        CHECK(nx == 66 && out_x[0] == '0' && out_x[1] == 'x' && out_x[64] == 'a' && out_x[65] == 'b');
+
+        char out_f[600];
+        int nf = snprintf(out_f, sizeof(out_f), "%.500f", 1.5);
+        CHECK(nf > 0 && strncmp(out_f, "1.500000", 8) == 0);
+    }
     printf(fails ? "REMAP: %d FAILURES\n" : "REMAP OK\n", fails);
     return fails;
 }

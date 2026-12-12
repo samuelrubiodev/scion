@@ -1,5 +1,7 @@
 /* dyld.cpp — dyld-lite: maps Mach-O images, rebases, binds, exports, TLV, initializers. */
 #include "scion.h"
+#include <atomic>
+static void publish_image_ranges();
 
 /* ======================================================================= Mach-O */
 #define MH_MAGIC_64 0xfeedfacfu
@@ -185,6 +187,7 @@ Image *map_image(const std::string &path, uint32_t want) {
     im->slide = (int64_t)((uint64_t)im->base - lo);
     im->size = len;
     g_images.push_back(im);
+    publish_image_ranges();
     /* segments: whole pages mapped from the file (copy-on-write, loaded on first touch), the rest copied */
     for (seg64 *s : im->segs) {
         if (!s->filesize || !s->maxprot) continue;
@@ -206,8 +209,27 @@ Image *g_libsys;
 std::vector<Image *> g_images;
 std::string g_lib_dir;
 Image *g_main;
+struct ImageRange { uint64_t lo, hi; };
+struct ImageRangeTable { size_t count; ImageRange ranges[512]; };
+static ImageRangeTable g_image_range_bufs[2];
+static std::atomic<int> g_image_range_cur{0};
+/* Lock-free, heap-free range table published on every image load so signal handlers can check
+ * guest_pc() without racing std::vector<Image *> g_images reallocations. */
+static void publish_image_ranges() {
+    int next = 1 - g_image_range_cur.load(std::memory_order_relaxed);
+    size_t n = g_images.size();
+    if (n > 512) n = 512;
+    g_image_range_bufs[next].count = n;
+    for (size_t i = 0; i < n; i++) {
+        uint64_t lo = (uint64_t)g_images[i]->base;
+        g_image_range_bufs[next].ranges[i] = {lo, lo + g_images[i]->size};
+    }
+    g_image_range_cur.store(next, std::memory_order_release);
+}
 bool guest_pc(uint64_t pc) {
-    for (Image *i : g_images) if (pc >= (uint64_t)i->base && pc < (uint64_t)i->base + i->size) return true;
+    const ImageRangeTable &tab = g_image_range_bufs[g_image_range_cur.load(std::memory_order_acquire)];
+    for (size_t i = 0; i < tab.count; i++)
+        if (pc >= tab.ranges[i].lo && pc < tab.ranges[i].hi) return true;
     return false;
 }
 uint64_t g_missing_stub; /* address that reports an unimplemented import if called */

@@ -93,6 +93,7 @@ Lnil:
 _objc_msgSendSuper:
     ldr x16, [x0, #8]
     ldr x0, [x0]
+    cbz x0, Lnil
     LOOKUP
 
     .globl _objc_msgSendSuper2
@@ -101,6 +102,7 @@ _objc_msgSendSuper2:
     ldr x16, [x0, #8]
     ldr x16, [x16, #8]
     ldr x0, [x0]
+    cbz x0, Lnil
     LOOKUP
 
     .globl __objc_msgForward

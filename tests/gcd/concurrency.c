@@ -453,6 +453,20 @@ static void test_overcommit_and_retirement(void) {
     CHECK(after2_th <= base_limit, "second normal burst grew past base_limit (%d > %d)", after2_th, base_limit);
 }
 
+static void apply_noop(void *ctx, size_t idx) {
+    (void)idx;
+    atomic_fetch_add_explicit((atomic_int *)ctx, 1, memory_order_relaxed);
+}
+
+static void test_apply_stack_uaf_stress(void) {
+    dispatch_queue_t gq = dispatch_get_global_queue(0, 0);
+    for (int round = 0; round < 300; round++) {
+        atomic_int count = 0;
+        dispatch_apply_f(8, gq, &count, apply_noop);
+        CHECK(atomic_load(&count) == 8, "dispatch_apply_f rapid round=%d count=%d", round, atomic_load(&count));
+    }
+}
+
 int main(void) {
     test_initial_idle();
     test_serial_and_target();
@@ -461,6 +475,7 @@ int main(void) {
     test_semaphore_lifecycle();
     test_lifecycle_and_leaks();
     test_overcommit_and_retirement();
+    test_apply_stack_uaf_stress();
 
     if (atomic_load(&g_fail)) {
         fprintf(stderr, "GCD CONCURRENCY FAIL (%d)\n", atomic_load(&g_fail));

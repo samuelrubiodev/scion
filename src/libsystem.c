@@ -566,6 +566,7 @@ static uint64_t malloc_lock;
 static char *arena, *arena_end;
 struct mhdr { uint64_t size, cls; };
 void *malloc(size_t n) {
+    if (n > SIZE_MAX - sizeof(struct mhdr)) { *__error() = D_ENOMEM; return 0; }
     size_t need = n + sizeof(struct mhdr);
     if (need > (16u << (NCLS - 1))) {
         struct mhdr *h = mmap(0, need, 3, D_MAP_ANON | D_MAP_PRIVATE, -1, 0);
@@ -598,7 +599,13 @@ void free(void *p) {
     *(void **)h = freelist[h->cls]; freelist[h->cls] = h;
     H(lock, &malloc_lock, 1);
 }
-void *calloc(size_t a, size_t b) { void *p = malloc(a * b); if (p) memset(p, 0, a * b); return p; }
+void *calloc(size_t a, size_t b) {
+    size_t total;
+    if (__builtin_mul_overflow(a, b, &total)) { *__error() = D_ENOMEM; return 0; }
+    void *p = malloc(total);
+    if (p) memset(p, 0, total);
+    return p;
+}
 void *realloc(void *p, size_t n) {
     if (!p) return malloc(n);
     struct mhdr *h = (struct mhdr *)p - 1;
@@ -980,41 +987,60 @@ void os_unfair_lock_unlock(uint32_t *l) { __atomic_store_n(l, 0, __ATOMIC_RELEAS
 void *dispatch_semaphore_create(long v);
 long dispatch_semaphore_signal(void *s);
 long dispatch_semaphore_wait(void *s, uint64_t timeout);
+void dispatch_retain(void *o);
 void dispatch_release(void *o);
 
 /* Mach semaphores: the port name indexes a table of dispatch semaphores. ponytail: 1024 live semaphores */
 static void *msema[1024];
+static uint64_t msema_lock;
 int semaphore_create(unsigned task, unsigned *s, int policy, int value) {
     (void)task; (void)policy;
-    for (unsigned i = 1; i < 1024; i++) if (!__atomic_load_n(&msema[i], __ATOMIC_ACQUIRE)) {
-        void *d = dispatch_semaphore_create(value);
-        if (!d) break;
-        void *z = 0;
-        if (__atomic_compare_exchange_n(&msema[i], &z, d, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) { *s = i; return 0; }
-        dispatch_release(d);
+    void *d = dispatch_semaphore_create(value);
+    if (!d) return 6; /* KERN_RESOURCE_SHORTAGE */
+    H(lock, &msema_lock, 0);
+    for (unsigned i = 1; i < 1024; i++) {
+        if (!msema[i]) {
+            msema[i] = d;
+            H(lock, &msema_lock, 1);
+            *s = i;
+            return 0;
+        }
     }
+    H(lock, &msema_lock, 1);
+    dispatch_release(d);
     return 6; /* KERN_RESOURCE_SHORTAGE */
 }
 int semaphore_destroy(unsigned task, unsigned s) {
     (void)task;
-    if (s >= 1024) return 4;
-    void *d = __atomic_exchange_n(&msema[s], 0, __ATOMIC_ACQ_REL);
+    if (s == 0 || s >= 1024) return 4;
+    H(lock, &msema_lock, 0);
+    void *d = msema[s];
+    msema[s] = 0;
+    H(lock, &msema_lock, 1);
     if (!d) return 4;
     dispatch_release(d);
     return 0;
 }
 int semaphore_signal(unsigned s) {
-    if (s >= 1024) return 4;
-    void *d = __atomic_load_n(&msema[s], __ATOMIC_ACQUIRE);
+    if (s == 0 || s >= 1024) return 4;
+    H(lock, &msema_lock, 0);
+    void *d = msema[s];
+    if (d) dispatch_retain(d);
+    H(lock, &msema_lock, 1);
     if (!d) return 4;
     dispatch_semaphore_signal(d);
+    dispatch_release(d);
     return 0;
 }
 int semaphore_wait(unsigned s) {
-    if (s >= 1024) return 4;
-    void *d = __atomic_load_n(&msema[s], __ATOMIC_ACQUIRE);
+    if (s == 0 || s >= 1024) return 4;
+    H(lock, &msema_lock, 0);
+    void *d = msema[s];
+    if (d) dispatch_retain(d);
+    H(lock, &msema_lock, 1);
     if (!d) return 4;
     dispatch_semaphore_wait(d, ~0ull);
+    dispatch_release(d);
     return 0;
 }
 

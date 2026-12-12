@@ -2,7 +2,7 @@
 # entries of 32 bytes at table+32: {isa, sel, imp, pad}. Only r10/r11 are free, rax (AL = vector count
 # for variadic calls) is saved around the probe.
     .text
-.macro LOOKUP selfreg, selreg
+.macro LOOKUP selfreg, selreg, stret=0
     pushq %rax
     pushq %rcx
     movq __scion_objc_tsd_off(%rip), %r11
@@ -70,6 +70,13 @@
     movq \selreg, %rsi
     movq %r10, %rdx
     call __scion_objc_lookup
+    .if \stret
+    leaq __objc_msgForward(%rip), %r11
+    cmpq %r11, %rax
+    jne 9f
+    leaq __objc_msgForward_stret(%rip), %rax
+9:
+    .endif
     movq %rax, %r11
     movq 0(%rsp), %rdi
     movq 8(%rsp), %rsi
@@ -109,6 +116,8 @@ Lnil:
 _objc_msgSendSuper:            # rdi = struct objc_super {receiver, class}
     movq 8(%rdi), %r10
     movq (%rdi), %rdi
+    testq %rdi, %rdi
+    jz Lnil
     LOOKUP %rdi, %rsi
 
     .globl _objc_msgSendSuper2
@@ -117,6 +126,8 @@ _objc_msgSendSuper2:           # {receiver, current class}: start at current->su
     movq 8(%rdi), %r10
     movq 8(%r10), %r10
     movq (%rdi), %rdi
+    testq %rdi, %rdi
+    jz Lnil
     LOOKUP %rdi, %rsi
 
     .globl _objc_msgSend_stret
@@ -125,7 +136,7 @@ _objc_msgSend_stret:           # rdi = result, rsi = self, rdx = sel
     testq %rsi, %rsi
     jz Lnil_stret
     movq (%rsi), %r10
-    LOOKUP %rsi, %rdx
+    LOOKUP %rsi, %rdx, 1
 Lnil_stret:
     movq %rdi, %rax
     ret
@@ -136,14 +147,18 @@ _objc_msgSendSuper2_stret:
     movq 8(%rsi), %r10
     movq 8(%r10), %r10
     movq (%rsi), %rsi
-    LOOKUP %rsi, %rdx
+    testq %rsi, %rsi
+    jz Lnil_stret
+    LOOKUP %rsi, %rdx, 1
 
     .globl _objc_msgSendSuper_stret
     .p2align 4
 _objc_msgSendSuper_stret:
     movq 8(%rsi), %r10
     movq (%rsi), %rsi
-    LOOKUP %rsi, %rdx
+    testq %rsi, %rsi
+    jz Lnil_stret
+    LOOKUP %rsi, %rdx, 1
 
     .globl _objc_msgSend_fpret
     .p2align 4
@@ -278,5 +293,56 @@ __scion_objc_invoke:
     .cfi_endproc
 
     .globl __objc_msgForward_stret
-__objc_msgForward_stret:
-    ud2
+    .p2align 4
+__objc_msgForward_stret:       # rdi = sret, rsi = self, rdx = sel
+    .cfi_startproc
+    pushq %rax
+    .cfi_adjust_cfa_offset 8
+    subq $192, %rsp
+    .cfi_adjust_cfa_offset 192
+    movq %rdi, 0(%rsp)
+    movq %rsi, 8(%rsp)
+    movq %rdx, 16(%rsp)
+    movq %rcx, 24(%rsp)
+    movq %r8, 32(%rsp)
+    movq %r9, 40(%rsp)
+    movdqa %xmm0, 48(%rsp)
+    movdqa %xmm1, 64(%rsp)
+    movdqa %xmm2, 80(%rsp)
+    movdqa %xmm3, 96(%rsp)
+    movdqa %xmm4, 112(%rsp)
+    movdqa %xmm5, 128(%rsp)
+    movdqa %xmm6, 144(%rsp)
+    movdqa %xmm7, 160(%rsp)
+    movq %rsi, %rdi
+    movq %rdx, %rsi
+    movq %rsp, %rdx
+    call __scion_objc_forward_target
+    testq %rax, %rax
+    jz Lfwd_stret_done
+    movq 0(%rsp), %rdi
+    movq %rax, %rsi
+    movq 16(%rsp), %rdx
+    movq 24(%rsp), %rcx
+    movq 32(%rsp), %r8
+    movq 40(%rsp), %r9
+    movdqa 48(%rsp), %xmm0
+    movdqa 64(%rsp), %xmm1
+    movdqa 80(%rsp), %xmm2
+    movdqa 96(%rsp), %xmm3
+    movdqa 112(%rsp), %xmm4
+    movdqa 128(%rsp), %xmm5
+    movdqa 144(%rsp), %xmm6
+    movdqa 160(%rsp), %xmm7
+    addq $192, %rsp
+    .cfi_adjust_cfa_offset -192
+    popq %rax
+    .cfi_adjust_cfa_offset -8
+    jmp _objc_msgSend_stret
+Lfwd_stret_done:
+    .cfi_adjust_cfa_offset 200
+    movq 0(%rsp), %rax
+    addq $200, %rsp
+    .cfi_adjust_cfa_offset -200
+    ret
+    .cfi_endproc
