@@ -63,6 +63,7 @@ typedef struct { NSString *cls; mwval *v; NSUInteger nv; id inst; int state; id 
 
 static NSMutableDictionary *class_map; /* +setClass:forClassName: */
 
+static BOOL mw_class_in_allowed(Class c, NSSet *allowed);
 @implementation NSKeyedUnarchiver {
     mwobj *_o; NSUInteger _n;
     NSUInteger *_stack; NSUInteger _depth, _cap;
@@ -144,12 +145,12 @@ static BOOL varint(const uint8_t *b, NSUInteger n, NSUInteger *p, NSUInteger *ou
     NSMutableArray *keys = [NSMutableArray array], *classes = [NSMutableArray array];
     NSUInteger p = okey, len, extra;
     for (NSUInteger i = 0; i < nkey; i++) {
-        if (!varint(b, n, &p, &len) || p + len > n) return NO;
+        if (!varint(b, n, &p, &len) || len > n - p) return NO;
         NSString *k = [[[NSString alloc] initWithBytes:b + p length:len encoding:NSUTF8StringEncoding] autorelease]; [keys addObject:k ? k : @""]; p += len;
     }
     p = ocls;
     for (NSUInteger i = 0; i < ncls; i++) {
-        if (!varint(b, n, &p, &len) || !varint(b, n, &p, &extra) || p + extra * 4 + len > n) return NO;
+        if (!varint(b, n, &p, &len) || !varint(b, n, &p, &extra) || extra > (n - p) / 4 || len > (n - p) - extra * 4) return NO;
         p += extra * 4;
         NSUInteger l = len; while (l && !b[p + l - 1]) l--;
         NSString *c = [[[NSString alloc] initWithBytes:b + p length:l encoding:NSUTF8StringEncoding] autorelease]; [classes addObject:c ? c : @"NSObject"]; p += len;
@@ -159,7 +160,7 @@ static BOOL varint(const uint8_t *b, NSUInteger n, NSUInteger *p, NSUInteger *ou
     for (NSUInteger i = 0; i < nval; i++) {
         NSUInteger ki; if (!varint(b, n, &p, &ki) || ki >= nkey || p >= n) { free(vals); return NO; }
         mwval *v = &vals[i]; v->key = keys[ki]; uint8_t t = b[p++];
-        #define NEED(k) if (p + (k) > n) { free(vals); return NO; }
+        #define NEED(k) if ((NSUInteger)(k) > n - p) { free(vals); return NO; }
         switch (t) {
         case 0: NEED(1); v->type = V_INT; v->i = (int8_t)b[p]; p += 1; break;
         case 1: { NEED(2); int16_t x; memcpy(&x, b + p, 2); v->type = V_INT; v->i = x; p += 2; break; }
@@ -180,7 +181,7 @@ static BOOL varint(const uint8_t *b, NSUInteger n, NSUInteger *p, NSUInteger *ou
     p = oobj;
     for (NSUInteger i = 0; i < nobj; i++) {
         NSUInteger ci, vi, vc;
-        if (!varint(b, n, &p, &ci) || !varint(b, n, &p, &vi) || !varint(b, n, &p, &vc) || ci >= ncls || vi + vc > nval) { free(vals); return NO; }
+        if (!varint(b, n, &p, &ci) || !varint(b, n, &p, &vi) || !varint(b, n, &p, &vc) || ci >= ncls || vi > nval || vc > nval - vi) { free(vals); return NO; }
         _o[i].cls = [classes[ci] copy];
         for (NSUInteger j = 0; j < vc; j++) { mwval v = vals[vi + j]; [v.key retain]; [v.bytes retain]; add_val(&_o[i], v); }
     }
@@ -245,6 +246,64 @@ static mwval *find(mwobj *o, NSString *k) {
     id r = [self decodeObjectForKey:k];
     _allowedClasses = prev;
     return r;
+}
+- (id)decodeArrayOfObjectsOfClasses:(NSSet *)cs forKey:(NSString *)k {
+    if (!cs || ![cs count]) {
+        [self failWithError:[NSError errorWithDomain:NSCocoaErrorDomain code:4864 userInfo:@{NSDebugDescriptionErrorKey: @"allowed element classes must not be empty"}]];
+        return nil;
+    }
+    NSMutableSet *allowed = [NSMutableSet setWithObject:[NSArray class]];
+    [allowed unionSet:cs];
+    id o = [self decodeObjectOfClasses:allowed forKey:k];
+    if (!o || _error) return nil;
+    if (![o isKindOfClass:[NSArray class]]) {
+        [self failWithError:[NSError errorWithDomain:NSCocoaErrorDomain code:4864 userInfo:@{NSDebugDescriptionErrorKey: [NSString stringWithFormat:@"value for key %@ was of unexpected class %@", k, NSStringFromClass([o class])]}]];
+        return nil;
+    }
+    for (id elem in (NSArray *)o) {
+        if (!mw_class_in_allowed([elem class], cs)) {
+            [self failWithError:[NSError errorWithDomain:NSCocoaErrorDomain code:4864 userInfo:@{NSDebugDescriptionErrorKey: [NSString stringWithFormat:@"array element for key %@ was of unexpected class %@", k, NSStringFromClass([elem class])]}]];
+            return nil;
+        }
+    }
+    return o;
+}
+- (id)decodeArrayOfObjectsOfClass:(Class)c forKey:(NSString *)k {
+    if (!c) {
+        [self failWithError:[NSError errorWithDomain:NSCocoaErrorDomain code:4864 userInfo:@{NSDebugDescriptionErrorKey: @"allowed element class is nil"}]];
+        return nil;
+    }
+    return [self decodeArrayOfObjectsOfClasses:[NSSet setWithObject:c] forKey:k];
+}
+- (id)decodeDictionaryWithKeysOfClasses:(NSSet *)ks objectsOfClasses:(NSSet *)vs forKey:(NSString *)k {
+    if (!ks || ![ks count] || !vs || ![vs count]) {
+        [self failWithError:[NSError errorWithDomain:NSCocoaErrorDomain code:4864 userInfo:@{NSDebugDescriptionErrorKey: @"allowed dictionary key/value classes must not be empty"}]];
+        return nil;
+    }
+    NSMutableSet *allowed = [NSMutableSet setWithObject:[NSDictionary class]];
+    [allowed unionSet:ks];
+    [allowed unionSet:vs];
+    id o = [self decodeObjectOfClasses:allowed forKey:k];
+    if (!o || _error) return nil;
+    if (![o isKindOfClass:[NSDictionary class]]) {
+        [self failWithError:[NSError errorWithDomain:NSCocoaErrorDomain code:4864 userInfo:@{NSDebugDescriptionErrorKey: [NSString stringWithFormat:@"value for key %@ was of unexpected class %@", k, NSStringFromClass([o class])]}]];
+        return nil;
+    }
+    for (id dk in (NSDictionary *)o) {
+        id dv = [(NSDictionary *)o objectForKey:dk];
+        if (!mw_class_in_allowed([dk class], ks) || !mw_class_in_allowed([dv class], vs)) {
+            [self failWithError:[NSError errorWithDomain:NSCocoaErrorDomain code:4864 userInfo:@{NSDebugDescriptionErrorKey: [NSString stringWithFormat:@"dictionary entry for key %@ had unexpected class (%@ -> %@)", k, NSStringFromClass([dk class]), NSStringFromClass([dv class])]}]];
+            return nil;
+        }
+    }
+    return o;
+}
+- (id)decodeDictionaryWithKeysOfClass:(Class)kc objectsOfClass:(Class)vc forKey:(NSString *)k {
+    if (!kc || !vc) {
+        [self failWithError:[NSError errorWithDomain:NSCocoaErrorDomain code:4864 userInfo:@{NSDebugDescriptionErrorKey: @"allowed dictionary key or value class is nil"}]];
+        return nil;
+    }
+    return [self decodeDictionaryWithKeysOfClasses:[NSSet setWithObject:kc] objectsOfClasses:[NSSet setWithObject:vc] forKey:k];
 }
 - (id)decodeTopLevelObjectOfClasses:(NSSet *)cs forKey:(NSString *)k error:(NSError **)e {
     id o = [self decodeObjectOfClasses:cs forKey:k];
@@ -347,6 +406,7 @@ static BOOL mw_class_supports_secure_coding(Class c) {
     } else if ([cn isEqualToString:@"NSArray"] || [cn isEqualToString:@"NSMutableArray"] || [cn isEqualToString:@"NSSet"] || [cn isEqualToString:@"NSMutableSet"]
                || [cn isEqualToString:@"NSOrderedSet"] || [cn isEqualToString:@"NSMutableOrderedSet"]) {
         NSArray *items = [self containsValueForKey:@"NS.objects"] ? [self _listOf:ref key:@"NS.objects"] : [self _listOf:ref key:@"UINibEncoderEmptyKey"];
+        if (_secure && _error) { _depth--; o->state = 2; return nil; }
         BOOL set = [cn hasSuffix:@"Set"] && ![cn hasSuffix:@"OrderedSet"], ordered = [cn hasSuffix:@"OrderedSet"];
         if (set) result = mutableKind ? [NSMutableSet setWithArray:items] : [NSSet setWithArray:items];
         else if (ordered) result = mutableKind ? [NSMutableOrderedSet orderedSetWithArray:items] : [NSOrderedSet orderedSetWithArray:items];
@@ -360,6 +420,7 @@ static BOOL mw_class_supports_secure_coding(Class c) {
             NSArray *kv = [self _listOf:ref key:@"UINibEncoderEmptyKey"];
             for (NSUInteger i = 0; i + 1 < [kv count]; i += 2) d[kv[i]] = kv[i + 1];
         }
+        if (_secure && _error) { _depth--; o->state = 2; return nil; }
         result = mutableKind ? d : [NSDictionary dictionaryWithDictionary:d];
     } else if ([cn isEqualToString:@"NSData"] || [cn isEqualToString:@"NSMutableData"]) {
         NSUInteger len; const uint8_t *b = [self decodeBytesForKey:@"NS.bytes" returnedLength:&len];
@@ -424,8 +485,30 @@ static BOOL mw_class_supports_secure_coding(Class c) {
     }
     return [[o retain] autorelease];
 }
-+ (id)unarchivedArrayOfObjectsOfClass:(Class)c fromData:(NSData *)d error:(NSError **)e { return [self unarchivedObjectOfClasses:nil fromData:d error:e]; }
-+ (id)unarchivedDictionaryWithKeysOfClass:(Class)k objectsOfClass:(Class)c fromData:(NSData *)d error:(NSError **)e { return [self unarchivedObjectOfClasses:nil fromData:d error:e]; }
++ (id)unarchivedArrayOfObjectsOfClass:(Class)c fromData:(NSData *)d error:(NSError **)e {
+    if (!c) {
+        if (e) *e = [NSError errorWithDomain:NSCocoaErrorDomain code:4864 userInfo:@{NSDebugDescriptionErrorKey: @"allowed element class is nil"}];
+        return nil;
+    }
+    NSKeyedUnarchiver *u = [[[self alloc] initForReadingFromData:d error:e] autorelease];
+    if (!u) return nil;
+    u.requiresSecureCoding = YES;
+    id o = [u decodeArrayOfObjectsOfClass:c forKey:NSKeyedArchiveRootObjectKey];
+    if ([u error]) { if (e) *e = [u error]; return nil; }
+    return [[o retain] autorelease];
+}
++ (id)unarchivedDictionaryWithKeysOfClass:(Class)k objectsOfClass:(Class)c fromData:(NSData *)d error:(NSError **)e {
+    if (!k || !c) {
+        if (e) *e = [NSError errorWithDomain:NSCocoaErrorDomain code:4864 userInfo:@{NSDebugDescriptionErrorKey: @"allowed dictionary key or value class is nil"}];
+        return nil;
+    }
+    NSKeyedUnarchiver *u = [[[self alloc] initForReadingFromData:d error:e] autorelease];
+    if (!u) return nil;
+    u.requiresSecureCoding = YES;
+    id o = [u decodeDictionaryWithKeysOfClass:k objectsOfClass:c forKey:NSKeyedArchiveRootObjectKey];
+    if ([u error]) { if (e) *e = [u error]; return nil; }
+    return [[o retain] autorelease];
+}
 + (id)unarchiveObjectWithData:(NSData *)d { return [self unarchivedObjectOfClasses:nil fromData:d error:0]; }
 + (id)unarchiveTopLevelObjectWithData:(NSData *)d error:(NSError **)e { return [self unarchivedObjectOfClasses:nil fromData:d error:e]; }
 + (id)unarchiveObjectWithFile:(NSString *)p { NSData *d = [NSData dataWithContentsOfFile:p]; return d ? [self unarchiveObjectWithData:d] : nil; }

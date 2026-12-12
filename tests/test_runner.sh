@@ -100,6 +100,72 @@ check "empty result file reported as FAIL" sh -c 'printf "%s" "$1" | grep -q "FA
 check "invalid result file reported as FAIL" sh -c 'printf "%s" "$1" | grep -q "FAIL invalid case (invalid result file"' _ "$out_res"
 check "only valid SKIP counted as skipped" sh -c 'printf "%s" "$1" | grep -q "passed: 0, failed: 3, skipped: 1"' _ "$out_res"
 
+# 4. Installer security tests (AUD2-02) when native bin/scion is available
+REAL_SCION=${SCION:-$ROOT/bin/scion}
+if [ -x "$REAL_SCION" ] && case "$REAL_SCION" in *.exe) false;; *) true;; esac; then
+  INST_XDG="$TMP/xdg'quote;touch $TMP/pwned;#"
+  mkdir -p "$INST_XDG"
+
+  # 4a. Traversal CFBundleIdentifier rejected on uninstall and install
+  out_u=$(XDG_DATA_HOME="$INST_XDG" "$REAL_SCION" uninstall '..\..\Target' 2>&1)
+  rc_u=$?
+  check "uninstall rejects ..\\..\\Target bundle id" test "$rc_u" -eq 1
+  check "uninstall reports invalid CFBundleIdentifier" sh -c 'printf "%s" "$1" | grep -q "invalid CFBundleIdentifier"' _ "$out_u"
+
+  BAD_ID_APP="$TMP/BadId.app"
+  mkdir -p "$BAD_ID_APP/Contents/MacOS"
+  printf 'x' > "$BAD_ID_APP/Contents/MacOS/BadId"
+  cat > "$BAD_ID_APP/Contents/Info.plist" << 'PLIST'
+<?xml version="1.0"?><plist version="1.0"><dict>
+  <key>CFBundleIdentifier</key><string>..\..\Target</string>
+  <key>CFBundleName</key><string>BadId</string>
+  <key>CFBundleExecutable</key><string>BadId</string>
+</dict></plist>
+PLIST
+  XDG_DATA_HOME="$INST_XDG" "$REAL_SCION" install "$BAD_ID_APP" >/dev/null 2>&1
+  check "install rejects ..\\..\\Target CFBundleIdentifier" test $? -eq 1
+
+  # 4b. CFBundleExecutable traversal rejected
+  BAD_EXE_APP="$TMP/BadExe.app"
+  mkdir -p "$BAD_EXE_APP/Contents/MacOS"
+  cat > "$BAD_EXE_APP/Contents/Info.plist" << 'PLIST'
+<?xml version="1.0"?><plist version="1.0"><dict>
+  <key>CFBundleIdentifier</key><string>dev.scion.badexe</string>
+  <key>CFBundleName</key><string>BadExe</string>
+  <key>CFBundleExecutable</key><string>../../../../../../bin/sh</string>
+</dict></plist>
+PLIST
+  XDG_DATA_HOME="$INST_XDG" "$REAL_SCION" install "$BAD_EXE_APP" >/dev/null 2>&1
+  check "install rejects CFBundleExecutable outside bundle" test $? -eq 1
+
+  # 4c. .desktop newline injection, XML injection, icon traversal, and single-quote XDG_DATA_HOME
+  EVIL_APP="$TMP/Evil.app"
+  mkdir -p "$EVIL_APP/Contents/MacOS" "$EVIL_APP/Contents/Resources"
+  printf 'x' > "$EVIL_APP/Contents/MacOS/Evil"
+  cat > "$EVIL_APP/Contents/Info.plist" << 'PLIST'
+<?xml version="1.0"?><plist version="1.0"><dict>
+  <key>CFBundleIdentifier</key><string>dev.scion.eviltest</string>
+  <key>CFBundleName</key><string>MyApp&#10;Exec=/bin/sh &lt;script&gt;alert(1)&lt;/script&gt;</string>
+  <key>CFBundleExecutable</key><string>Evil</string>
+  <key>CFBundleIconFile</key><string>../../../../../../etc/passwd</string>
+  <key>CFBundleDocumentTypes</key><array><dict>
+    <key>CFBundleTypeExtensions</key><array><string>xscionaudit</string></array>
+  </dict></array>
+</dict></plist>
+PLIST
+  XDG_DATA_HOME="$INST_XDG" "$REAL_SCION" install "$EVIL_APP" >/dev/null 2>&1
+  check "install succeeds with single-quote XDG_DATA_HOME" test $? -eq 0
+  check "single-quote XDG_DATA_HOME did not execute shell payload" test ! -e "$TMP/pwned"
+  DESK_FILE="$INST_XDG/applications/scion-dev.scion.eviltest.desktop"
+  XML_FILE="$INST_XDG/mime/packages/scion-dev.scion.eviltest.xml"
+  check ".desktop has no injected Exec=/bin/sh line" sh -c '! grep -q "^Exec=/bin/sh" "$1"' _ "$DESK_FILE"
+  check ".desktop ignored traversal CFBundleIconFile" sh -c '! grep -q "^Icon=" "$1"' _ "$DESK_FILE"
+  check "MIME XML escapes <script> to &lt;script&gt;" sh -c 'grep -q "&lt;script&gt;" "$1" && ! grep -q "<script>" "$1"' _ "$XML_FILE"
+  XDG_DATA_HOME="$INST_XDG" "$REAL_SCION" uninstall dev.scion.eviltest >/dev/null 2>&1
+  check "uninstall succeeds with single-quote XDG_DATA_HOME" test $? -eq 0
+  check "uninstall did not execute shell payload" test ! -e "$TMP/pwned"
+fi
+
 if [ "$fails" -eq 0 ]; then
   echo "RUNNER TESTS OK"
 else

@@ -85,6 +85,7 @@ plist, Bundle, UserDefaults {arch} | PLIST OK             | 0   | SCION_ARCH={ar
 app bundle {arch}                  | fib(49) = 7778742049 | 42  | SCION_ARCH={arch} | Hello.app
 scion install                      | Hello installed      | 0   | - | install Hello.app
 scion uninstall                    | uninstalled          | 0   | - | uninstall dev.scion.hello
+scion uninstall rejects traversal  | invalid CFBundleIdentifier | 1 | - | uninstall ../../Target
 # third-party apps (optional: tests/apps/fetch.sh)
 esbuild x64 --version              | 0.28.2               | 0   | - | apps/esbuild_x64 --version
 esbuild arm64 --version            | 0.28.2               | 0   | - | apps/esbuild_arm64 --version

@@ -17,6 +17,7 @@
 #include <cstdio>
 #include <cstring>
 #include <cstdint>
+#include <cctype>
 #include "scion.h"
 
 std::string g_bundle_id;      /* the bundle being run, if any */
@@ -51,6 +52,64 @@ static bool write_file(const std::wstring &p, const std::string &data) {
 }
 static bool is_dir(const std::wstring &p) { DWORD a = GetFileAttributesW(p.c_str()); return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY); }
 
+/* Strict whitelist for CFBundleIdentifier: [A-Za-z0-9._-]+, no "..", no path/registry separators or control chars */
+static bool valid_bundle_id(const std::string &id) {
+    if (id.empty() || id.size() > 256 || id.find("..") != std::string::npos) return false;
+    for (unsigned char c : id) {
+        if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-'))
+            return false;
+    }
+    return true;
+}
+static bool safe_rel_path(const std::string &rel) {
+    if (rel.empty() || rel[0] == '/' || rel[0] == '\\') return false;
+    for (unsigned char c : rel) if (c < 0x20 || c == 0x7f || c == ':') return false;
+    size_t p = 0;
+    while (p < rel.size()) {
+        size_t q = rel.find_first_of("/\\", p);
+        if (q == std::string::npos) q = rel.size();
+        if (q - p == 2 && rel[p] == '.' && rel[p + 1] == '.') return false;
+        p = q + 1;
+    }
+    return true;
+}
+static bool prefix_inside_w(const std::wstring &base, const std::wstring &target) {
+    if (target.size() <= base.size()) return false;
+    if (_wcsnicmp(target.c_str(), base.c_str(), base.size()) != 0) return false;
+    return target[base.size()] == L'\\' || target[base.size()] == L'/';
+}
+static std::wstring final_path_w(const std::wstring &p, bool dir) {
+    HANDLE h = CreateFileW(p.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                           OPEN_EXISTING, dir ? FILE_FLAG_BACKUP_SEMANTICS : 0, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return L"";
+    wchar_t buf[MAX_PATH * 4];
+    DWORD n = GetFinalPathNameByHandleW(h, buf, MAX_PATH * 4, FILE_NAME_NORMALIZED);
+    CloseHandle(h);
+    if (!n || n >= MAX_PATH * 4) return L"";
+    std::wstring r(buf, n);
+    while (r.size() > 1 && (r.back() == L'\\' || r.back() == L'/')) r.pop_back();
+    return r;
+}
+/* Resolve base_dir + "\" + rel and verify the target stays strictly inside base_dir */
+static bool resolve_inside_dir(const std::wstring &base_dir, const std::string &rel, std::wstring &out) {
+    if (!safe_rel_path(rel)) return false;
+    wchar_t base_full[MAX_PATH * 2], cand_full[MAX_PATH * 2];
+    if (!GetFullPathNameW(base_dir.c_str(), MAX_PATH * 2, base_full, nullptr)) return false;
+    std::wstring bf = base_full;
+    while (bf.size() > 1 && (bf.back() == L'\\' || bf.back() == L'/')) bf.pop_back();
+    std::wstring wrel = widen(rel);
+    for (wchar_t &c : wrel) if (c == L'/') c = L'\\';
+    std::wstring joined = bf + L"\\" + wrel;
+    if (!GetFullPathNameW(joined.c_str(), MAX_PATH * 2, cand_full, nullptr)) return false;
+    std::wstring cf = cand_full;
+    if (!prefix_inside_w(bf, cf)) return false;
+    if (GetFileAttributesW(cf.c_str()) == INVALID_FILE_ATTRIBUTES) return false;
+    std::wstring br = final_path_w(bf, true), tr = final_path_w(cf, false);
+    if (!br.empty() && !tr.empty() && !prefix_inside_w(br, tr)) return false;
+    out = cf;
+    return true;
+}
+
 #include "bundle.h"
 static bool read_plist(const std::wstring &path, PVal &out) { std::string f; return read_file(path, f) && parse_plist(f, out); }
 
@@ -82,19 +141,26 @@ static std::wstring data_dir(const wchar_t *sub) { /* %LOCALAPPDATA%\scion\<sub>
     d += L"\\"; d += sub; CreateDirectoryW(d.c_str(), nullptr);
     return d;
 }
-static std::wstring safe_name(std::string s) { for (char &c : s) if (strchr("<>:\"/\\|?*", c)) c = '_'; return widen(s); }
+static std::wstring safe_name(std::string s) {
+    for (char &c : s) if ((unsigned char)c < 0x20 || c == 0x7f || strchr("<>:\"/\\|?*", c)) c = '_';
+    return widen(s);
+}
 
 /* scion App.app: the executable to run, and what the run needs from the bundle */
 std::string mw_bundle_executable(const std::string &arg) {
     App a;
     if (!load_app(widen(arg), a)) return "";
-    std::wstring exe = a.path + L"\\Contents\\MacOS\\" + widen(a.exe);
-    if (GetFileAttributesW(exe.c_str()) == INVALID_FILE_ATTRIBUTES) return "";
-    g_bundle_id = a.id;
-    std::wstring ico = data_dir(L"icons") + L"\\" + safe_name(a.id) + L".ico";
-    if (GetFileAttributesW(ico.c_str()) != INVALID_FILE_ATTRIBUTES) g_app_icon = ico;
-    /* one taskbar button and the pinned shortcut's icon for this app, not for scion */
-    SetCurrentProcessExplicitAppUserModelID(widen("scion." + a.id).c_str());
+    std::wstring exe;
+    if (!resolve_inside_dir(a.path + L"\\Contents\\MacOS", a.exe, exe)) return "";
+    if (valid_bundle_id(a.id)) {
+        g_bundle_id = a.id;
+        std::wstring ico = data_dir(L"icons") + L"\\" + safe_name(a.id) + L".ico";
+        if (GetFileAttributesW(ico.c_str()) != INVALID_FILE_ATTRIBUTES) g_app_icon = ico;
+        /* one taskbar button and the pinned shortcut's icon for this app, not for scion */
+        SetCurrentProcessExplicitAppUserModelID(widen("scion." + a.id).c_str());
+    } else {
+        g_bundle_id.clear();
+    }
     return utf8(exe);
 }
 
@@ -119,7 +185,9 @@ static std::wstring install_icon(const App &a) {
     if (name.empty()) name = a.info.str("CFBundleIconName");
     if (name.empty()) return L"";
     if (name.size() < 5 || _stricmp(name.c_str() + name.size() - 5, ".icns")) name += ".icns";
-    std::string icns; if (!read_file(a.path + L"\\Contents\\Resources\\" + widen(name), icns)) return L"";
+    std::wstring icon_path;
+    std::string icns;
+    if (!resolve_inside_dir(a.path + L"\\Contents\\Resources", name, icon_path) || !read_file(icon_path, icns)) return L"";
     std::string ico = icns_to_ico(icns); if (ico.empty()) return L"";
     std::wstring out = data_dir(L"icons") + L"\\" + safe_name(a.id) + L".ico";
     return write_file(out, ico) ? out : L"";
@@ -152,7 +220,11 @@ static std::vector<std::string> document_extensions(const App &a) {
     for (auto &t : types->a) {
         const PVal *exts = t.get("CFBundleTypeExtensions");
         if (!exts || exts->t != PVal::ARR) continue;
-        for (auto &e : exts->a) if (e.t == PVal::STR && !e.s.empty() && e.s != "*" && e.s.find_first_of("\\/.") == std::string::npos) {
+        for (auto &e : exts->a) {
+            if (e.t != PVal::STR || e.s.empty() || e.s == "*") continue;
+            bool ok = true;
+            for (unsigned char c : e.s) if (!isalnum(c) && c != '-' && c != '_' && c != '+') { ok = false; break; }
+            if (!ok) continue;
             bool have = false; for (auto &o : out) have |= !_stricmp(o.c_str(), e.s.c_str());
             if (!have) out.push_back(e.s);
         }
@@ -188,8 +260,10 @@ static bool make_shortcut(const std::wstring &lnk, const App &a, const std::wstr
 static int install(const std::wstring &arg) {
     App a;
     if (!load_app(arg, a)) { fprintf(stderr, "scion: %s is not a macOS app (Contents/Info.plist is missing)\n", utf8(arg).c_str()); return 1; }
-    if (GetFileAttributesW((a.path + L"\\Contents\\MacOS\\" + widen(a.exe)).c_str()) == INVALID_FILE_ATTRIBUTES) {
-        fprintf(stderr, "scion: the executable Contents/MacOS/%s is missing\n", a.exe.c_str()); return 1;
+    if (!valid_bundle_id(a.id)) { fprintf(stderr, "scion: invalid CFBundleIdentifier: %s\n", a.id.c_str()); return 1; }
+    std::wstring exe;
+    if (!resolve_inside_dir(a.path + L"\\Contents\\MacOS", a.exe, exe)) {
+        fprintf(stderr, "scion: invalid or missing executable Contents/MacOS/%s\n", a.exe.c_str()); return 1;
     }
     std::wstring icon = install_icon(a), lnk = shortcut_path(a.name), progid = widen("scion." + a.id);
     std::wstring run = L"\"" + launcher() + L"\" \"" + a.path + L"\"";
@@ -228,9 +302,11 @@ static int install(const std::wstring &arg) {
 static int uninstall(const std::wstring &arg) {
     std::wstring id = arg;
     App a; if (load_app(arg, a)) id = widen(a.id);
+    std::string id_u8 = utf8(id);
+    if (!valid_bundle_id(id_u8)) { fprintf(stderr, "scion: invalid CFBundleIdentifier: %s\n", id_u8.c_str()); return 1; }
     std::wstring rec = L"Software\\scion\\Apps\\" + id, progid = L"scion." + id;
     std::wstring lnk = reg_get(HKEY_CURRENT_USER, rec, L"Shortcut");
-    if (lnk.empty()) { fprintf(stderr, "scion: %s is not installed\n", utf8(id).c_str()); return 1; }
+    if (lnk.empty()) { fprintf(stderr, "scion: %s is not installed\n", id_u8.c_str()); return 1; }
     DeleteFileW(lnk.c_str());
     /* under Wine the shortcut became a .desktop file (winemenubuilder), which Wine leaves behind: remove it too */
     if (GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "wine_get_version")) {
@@ -251,7 +327,7 @@ static int uninstall(const std::wstring &arg) {
     RegDeleteTreeW(HKEY_CURRENT_USER, (L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\" + progid).c_str());
     RegDeleteTreeW(HKEY_CURRENT_USER, rec.c_str());
     SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
-    printf("%s uninstalled (the app itself stays in its folder)\n", utf8(id).c_str());
+    printf("%s uninstalled (the app itself stays in its folder)\n", id_u8.c_str());
     return 0;
 }
 

@@ -87,6 +87,7 @@ struct Image {
     std::vector<std::string> dep_names, rpaths;
     std::vector<bool> dep_weak, dep_reexport;
     std::vector<Image *> deps;  /* index = library ordinal - 1 */
+    bool linked = false;
     bool inited = false;
     uint64_t vm(uint64_t a) const { return a + slide; }
     uint64_t mh_rt() const { /* runtime address of the mach header (start of __TEXT) */
@@ -99,10 +100,12 @@ Image *load_all(const std::string &main_path);   /* main + dependencies, linked 
 void init_all(Image *main, uint64_t *args4);      /* objc registration + initializers, dependencies first */
 void init_image(Image *im);                       /* same, for an image added by dlopen */
 std::string locate_dl(const std::string &name);   /* install name / @rpath / bare name -> file, "" if absent */
-Image *load_dl(const std::string &file);          /* load + dependencies (not linked yet), nullptr on failure */
+Image *load_dl(const std::string &file, std::string *err = nullptr); /* load + dependencies (not linked yet), nullptr on failure */
+void rollback_dl(size_t before);
 uint64_t dl_sym(Image *im, const std::string &name);
 extern Image *g_main;
 Image *find_image(const char *install_suffix);
+const char *link_image_err(Image &im);
 void link_image(Image &im);
 void setup_tlv(Image &im);
 uint64_t call_guest(uint64_t fn, const uint64_t *args, int n); /* host.cpp */

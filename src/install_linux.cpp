@@ -7,9 +7,12 @@
  * for extensions no installed MIME type knows, $XDG_DATA_HOME/mime/packages/scion-<id>.xml. */
 #include "scion.h"
 #include "bundle.h"
+#include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <stdlib.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <map>
 
 std::string g_bundle_id;   /* the bundle being run, if any */
@@ -28,6 +31,60 @@ static bool write_file(const std::string &p, const std::string &data) {
 }
 static void mkdirs(const std::string &d) { for (size_t i = 1; i <= d.size(); i++) if (i == d.size() || d[i] == '/') mkdir(d.substr(0, i).c_str(), 0755); }
 static bool exists(const std::string &p) { struct stat st; return !stat(p.c_str(), &st); }
+
+/* Strict whitelist for CFBundleIdentifier: [A-Za-z0-9._-]+, no "..", no path separators or control chars */
+static bool valid_bundle_id(const std::string &id) {
+    if (id.empty() || id.size() > 256 || id.find("..") != std::string::npos) return false;
+    for (unsigned char c : id) {
+        if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-'))
+            return false;
+    }
+    return true;
+}
+static bool safe_rel_path(const std::string &rel) {
+    if (rel.empty() || rel[0] == '/' || rel[0] == '\\') return false;
+    for (unsigned char c : rel) if (c < 0x20 || c == 0x7f || c == '\\') return false;
+    size_t p = 0;
+    while (p < rel.size()) {
+        size_t q = rel.find('/', p);
+        if (q == std::string::npos) q = rel.size();
+        if (q - p == 2 && rel[p] == '.' && rel[p + 1] == '.') return false;
+        p = q + 1;
+    }
+    return true;
+}
+/* Resolve base_dir + "/" + rel and verify the canonical path stays strictly inside canonical base_dir */
+static bool resolve_inside_dir(const std::string &base_dir, const std::string &rel, std::string &out) {
+    if (!safe_rel_path(rel)) return false;
+    char base_real[PATH_MAX], target_real[PATH_MAX];
+    if (!realpath(base_dir.c_str(), base_real)) return false;
+    std::string cand = std::string(base_real) + "/" + rel;
+    if (!realpath(cand.c_str(), target_real)) return false;
+    std::string br = base_real, tr = target_real;
+    if (tr.size() <= br.size() || tr.compare(0, br.size(), br) != 0 || tr[br.size()] != '/') return false;
+    out = tr;
+    return true;
+}
+/* Strip CR, LF and control characters from .desktop values to prevent key injection */
+static std::string desktop_sanitize(const std::string &s) {
+    std::string r; r.reserve(s.size());
+    for (unsigned char c : s) r += (c < 0x20 || c == 0x7f) ? ' ' : (char)c;
+    return r;
+}
+static std::string xml_escape(const std::string &s) {
+    std::string r; r.reserve(s.size());
+    for (unsigned char c : s) {
+        switch (c) {
+        case '&': r += "&amp;"; break;
+        case '<': r += "&lt;"; break;
+        case '>': r += "&gt;"; break;
+        case '"': r += "&quot;"; break;
+        case '\'': r += "&apos;"; break;
+        default: if (c >= 0x20 && c != 0x7f) r += (char)c; break;
+        }
+    }
+    return r;
+}
 
 /* ======================================================================= the bundle */
 struct App { std::string path; PVal info; std::string id, name, exe, version; };
@@ -51,9 +108,9 @@ std::string mw_bundle_executable(const std::string &arg) {
     if (a0.size() < 4 || strcasecmp(a0.c_str() + a0.size() - 4, ".app")) return "";
     App a;
     if (!load_app(a0, a)) return "";
-    std::string exe = a.path + "/Contents/MacOS/" + a.exe;
-    if (!exists(exe)) return "";
-    g_bundle_id = a.id;
+    std::string exe;
+    if (!resolve_inside_dir(a.path + "/Contents/MacOS", a.exe, exe) || !exists(exe)) return "";
+    g_bundle_id = valid_bundle_id(a.id) ? a.id : "";
     return exe;
 }
 
@@ -63,16 +120,38 @@ static std::string data_home() {
     const char *h = getenv("HOME");
     return std::string(h ? h : "/tmp") + "/.local/share";
 }
-static std::string safe_id(std::string s) { for (char &c : s) if (!isalnum((unsigned char)c) && c != '.' && c != '-' && c != '_') c = '_'; return s; }
-static std::string desktop_path(const std::string &id) { return data_home() + "/applications/scion-" + safe_id(id) + ".desktop"; }
+static std::string desktop_path(const std::string &id) { return data_home() + "/applications/scion-" + id + ".desktop"; }
 static std::string exe_path() { char b[PATH_MAX]; ssize_t n = readlink("/proc/self/exe", b, sizeof b - 1); return n > 0 ? std::string(b, (size_t)n) : "scion"; }
-/* a value in a .desktop Exec line: quoted, with ", `, $ and \ escaped */
+/* a value in a .desktop Exec line: quoted, with ", `, $ and \ escaped and control chars stripped */
 static std::string exec_arg(const std::string &s) {
     std::string r = "\"";
-    for (char c : s) { if (c == '"' || c == '`' || c == '$' || c == '\\') r += '\\'; if (c == '%') r += '%'; r += c; }
+    for (unsigned char uc : s) {
+        if (uc < 0x20 || uc == 0x7f) continue;
+        char c = (char)uc;
+        if (c == '"' || c == '`' || c == '$' || c == '\\') r += '\\';
+        if (c == '%') r += '%';
+        r += c;
+    }
     return r + "\"";
 }
-static void run_quiet(const std::string &cmd) { if (system((cmd + " >/dev/null 2>&1").c_str())) {} }
+/* Execute helper tool directly via fork/execvp without invoking a shell */
+static void run_quiet(const std::vector<std::string> &args) {
+    if (args.empty()) return;
+    pid_t pid = fork();
+    if (pid < 0) return;
+    if (pid == 0) {
+        int fd = open("/dev/null", O_RDWR);
+        if (fd >= 0) { dup2(fd, 0); dup2(fd, 1); dup2(fd, 2); if (fd > 2) close(fd); }
+        std::vector<char *> argv;
+        argv.reserve(args.size() + 1);
+        for (const auto &s : args) argv.push_back(const_cast<char *>(s.c_str()));
+        argv.push_back(nullptr);
+        execvp(argv[0], argv.data());
+        _exit(127);
+    }
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+}
 
 /* extension -> MIME type, from the shared MIME database's globs (system and user) */
 static std::map<std::string, std::string> known_globs() {
@@ -102,7 +181,11 @@ static std::vector<std::string> document_extensions(const App &a) {
     for (auto &t : types->a) {
         const PVal *exts = t.get("CFBundleTypeExtensions");
         if (!exts || exts->t != PVal::ARR) continue;
-        for (auto &e : exts->a) if (e.t == PVal::STR && !e.s.empty() && e.s != "*" && e.s.find_first_of("\\/.<>&\"'") == std::string::npos) {
+        for (auto &e : exts->a) {
+            if (e.t != PVal::STR || e.s.empty() || e.s == "*") continue;
+            bool ok = true;
+            for (unsigned char c : e.s) if (!isalnum(c) && c != '-' && c != '_' && c != '+') { ok = false; break; }
+            if (!ok) continue;
             std::string x = e.s; for (char &c : x) c = (char)tolower((unsigned char)c);
             if (std::find(out.begin(), out.end(), x) == out.end()) out.push_back(x);
         }
@@ -119,15 +202,19 @@ static std::string desktop_value(const std::string &file, const char *key) {
 static int install(const std::string &arg) {
     App a;
     if (!load_app(arg, a)) { fprintf(stderr, "scion: %s is not a macOS app (Contents/Info.plist is missing)\n", arg.c_str()); return 1; }
-    if (!exists(a.path + "/Contents/MacOS/" + a.exe)) { fprintf(stderr, "scion: the executable Contents/MacOS/%s is missing\n", a.exe.c_str()); return 1; }
-    std::string id = safe_id(a.id), home = data_home();
+    if (!valid_bundle_id(a.id)) { fprintf(stderr, "scion: invalid CFBundleIdentifier: %s\n", desktop_sanitize(a.id).c_str()); return 1; }
+    std::string exe;
+    if (!resolve_inside_dir(a.path + "/Contents/MacOS", a.exe, exe) || !exists(exe)) {
+        fprintf(stderr, "scion: invalid or missing executable Contents/MacOS/%s\n", desktop_sanitize(a.exe).c_str()); return 1;
+    }
+    std::string id = a.id, home = data_home();
     /* icon: every PNG of the .icns, into the hicolor theme */
     std::vector<std::string> icons;
     std::string iname = a.info.str("CFBundleIconFile"); if (iname.empty()) iname = a.info.str("CFBundleIconName");
     if (!iname.empty()) {
         if (iname.size() < 5 || strcasecmp(iname.c_str() + iname.size() - 5, ".icns")) iname += ".icns";
-        std::string icns;
-        if (read_file(a.path + "/Contents/Resources/" + iname, icns))
+        std::string icon_path, icns;
+        if (resolve_inside_dir(a.path + "/Contents/Resources", iname, icon_path) && read_file(icon_path, icns))
             for (auto &i : icns_pngs(icns)) {
                 std::string dir = home + "/icons/hicolor/" + std::to_string(i.w) + "x" + std::to_string(i.w) + "/apps";
                 mkdirs(dir);
@@ -140,32 +227,35 @@ static int install(const std::string &arg) {
     std::string pkg;
     for (auto &e : exts) {
         auto it = known.find(e);
-        std::string m = it != known.end() ? it->second : "application/x-scion-" + id + "-" + e;
+        std::string m = it != known.end() ? desktop_sanitize(it->second) : "application/x-scion-" + id + "-" + e;
         if (it == known.end())
-            pkg += "  <mime-type type=\"" + m + "\">\n    <comment>" + a.name + " document (." + e + ")</comment>\n    <glob pattern=\"*." + e + "\"/>\n  </mime-type>\n";
+            pkg += "  <mime-type type=\"" + xml_escape(m) + "\">\n    <comment>" + xml_escape(a.name) + " document (." + xml_escape(e) + ")</comment>\n    <glob pattern=\"*." + xml_escape(e) + "\"/>\n  </mime-type>\n";
         if (std::find(mimes.begin(), mimes.end(), m) == mimes.end()) mimes.push_back(m);
     }
     std::string pkgfile = home + "/mime/packages/scion-" + id + ".xml";
     if (!pkg.empty()) {
         mkdirs(home + "/mime/packages");
         write_file(pkgfile, "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<mime-info xmlns=\"http://www.freedesktop.org/standards/shared-mime-info\">\n" + pkg + "</mime-info>\n");
-        run_quiet("update-mime-database '" + home + "/mime'");
+        run_quiet({"update-mime-database", home + "/mime"});
     }
     /* the .desktop entry */
-    std::string desk = "[Desktop Entry]\nType=Application\nName=" + a.name + "\nComment=macOS app, run by Scion\n"
+    std::string sname = desktop_sanitize(a.name);
+    std::string spath = desktop_sanitize(a.path);
+    std::string sparent = desktop_sanitize(a.path.substr(0, a.path.find_last_of('/')));
+    std::string desk = "[Desktop Entry]\nType=Application\nName=" + sname + "\nComment=macOS app, run by Scion\n"
                        "Exec=" + exec_arg(exe_path()) + " " + exec_arg(a.path) + " %F\n"
-                       "Path=" + a.path.substr(0, a.path.find_last_of('/')) + "\nTerminal=false\nCategories=Utility;\n";
+                       "Path=" + sparent + "\nTerminal=false\nCategories=Utility;\n";
     if (!icons.empty()) desk += "Icon=scion-" + id + "\n";
-    if (!mimes.empty()) { desk += "MimeType="; for (auto &m : mimes) desk += m + ";"; desk += "\n"; }
-    desk += "X-Scion-Bundle=" + a.id + "\nX-Scion-Path=" + a.path + "\n";
-    if (!a.version.empty()) desk += "X-Scion-Version=" + a.version + "\n";
+    if (!mimes.empty()) { desk += "MimeType="; for (auto &m : mimes) desk += desktop_sanitize(m) + ";"; desk += "\n"; }
+    desk += "X-Scion-Bundle=" + id + "\nX-Scion-Path=" + spath + "\n";
+    if (!a.version.empty()) desk += "X-Scion-Version=" + desktop_sanitize(a.version) + "\n";
     mkdirs(home + "/applications");
-    std::string df = desktop_path(a.id);
+    std::string df = desktop_path(id);
     if (!write_file(df, desk)) { fprintf(stderr, "scion: could not write %s\n", df.c_str()); return 1; }
     chmod(df.c_str(), 0755);
-    run_quiet("update-desktop-database '" + home + "/applications'");
-    run_quiet("gtk-update-icon-cache -q -t '" + home + "/icons/hicolor'");
-    printf("%s installed (%s)\n  menu entry: %s\n  icon: %s\n", a.name.c_str(), a.id.c_str(), df.c_str(),
+    run_quiet({"update-desktop-database", home + "/applications"});
+    run_quiet({"gtk-update-icon-cache", "-q", "-t", home + "/icons/hicolor"});
+    printf("%s installed (%s)\n  menu entry: %s\n  icon: %s\n", sname.c_str(), id.c_str(), df.c_str(),
            icons.empty() ? "(no .icns with PNG images)" : ("scion-" + id + " (" + std::to_string(icons.size()) + " sizes)").c_str());
     if (!exts.empty()) { printf("  opens: "); for (auto &e : exts) printf(".%s ", e.c_str()); printf("\n"); }
     return 0;
@@ -173,17 +263,18 @@ static int install(const std::string &arg) {
 static int uninstall(const std::string &arg) {
     std::string id = arg;
     App a; if (load_app(arg, a)) id = a.id;
-    std::string df = desktop_path(id), home = data_home(), sid = safe_id(id);
+    if (!valid_bundle_id(id)) { fprintf(stderr, "scion: invalid CFBundleIdentifier: %s\n", desktop_sanitize(id).c_str()); return 1; }
+    std::string df = desktop_path(id), home = data_home();
     if (!exists(df) || desktop_value(df, "X-Scion-Bundle").empty()) { fprintf(stderr, "scion: %s is not installed\n", id.c_str()); return 1; }
     unlink(df.c_str());
     for (int s : {16, 24, 32, 48, 64, 128, 256, 512, 1024}) {
-        std::string p = home + "/icons/hicolor/" + std::to_string(s) + "x" + std::to_string(s) + "/apps/scion-" + sid + ".png";
+        std::string p = home + "/icons/hicolor/" + std::to_string(s) + "x" + std::to_string(s) + "/apps/scion-" + id + ".png";
         unlink(p.c_str());
     }
-    std::string pkg = home + "/mime/packages/scion-" + sid + ".xml";
-    if (exists(pkg)) { unlink(pkg.c_str()); run_quiet("update-mime-database '" + home + "/mime'"); }
-    run_quiet("update-desktop-database '" + home + "/applications'");
-    run_quiet("gtk-update-icon-cache -q -t '" + home + "/icons/hicolor'");
+    std::string pkg = home + "/mime/packages/scion-" + id + ".xml";
+    if (exists(pkg)) { unlink(pkg.c_str()); run_quiet({"update-mime-database", home + "/mime"}); }
+    run_quiet({"update-desktop-database", home + "/applications"});
+    run_quiet({"gtk-update-icon-cache", "-q", "-t", home + "/icons/hicolor"});
     printf("%s uninstalled (the app itself stays in its folder)\n", id.c_str());
     return 0;
 }
