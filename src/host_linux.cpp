@@ -848,13 +848,52 @@ HC hc_join(A tp, A op, A out_ret, A, A, A) {
 
 /* ======================================================================= signals (x86_64 guests) */
 struct dsigaction g_sig[64];
+static std::atomic<uint64_t> g_sig_seq[64];
 static std::mutex g_sigmu;
 static const int SIG_GUEST = SIGRTMIN + 1, SIG_SUSPEND = SIGRTMIN + 2;   /* async guest signals, thread_suspend */
+/* Async-signal-safe read of g_sig[sig] via per-slot seqlock (writers block SIG_GUEST so
+ * a signal handler on the mutating thread cannot observe an odd sequence). */
+struct dsigaction host_sig_read(int sig, bool reset_hand) {
+    if (sig <= 0 || sig >= 64) return dsigaction{};
+    struct dsigaction a{};
+    for (;;) {
+        uint64_t s1 = g_sig_seq[sig].load(std::memory_order_acquire);
+        if (s1 & 1) continue;
+        a.handler = __atomic_load_n(&g_sig[sig].handler, __ATOMIC_RELAXED);
+        a.mask = __atomic_load_n(&g_sig[sig].mask, __ATOMIC_RELAXED);
+        a.flags = __atomic_load_n(&g_sig[sig].flags, __ATOMIC_RELAXED);
+        std::atomic_thread_fence(std::memory_order_acquire);
+        uint64_t s2 = g_sig_seq[sig].load(std::memory_order_relaxed);
+        if (s1 == s2) break;
+    }
+    if (reset_hand && (a.flags & D_SA_RESETHAND) && a.handler) {
+        uint64_t expected = a.handler;
+        __atomic_compare_exchange_n(&g_sig[sig].handler, &expected, (uint64_t)0, false,
+                                    __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+    }
+    return a;
+}
 HC hc_sigaction(A sig, A act, A old, A, A, A) {
     if (sig <= 0 || sig >= 64) return -D_EINVAL;
-    std::lock_guard<std::mutex> l(g_sigmu);
-    if (old) *(struct dsigaction *)old = g_sig[sig];
-    if (act) g_sig[sig] = *(const struct dsigaction *)act;
+    sigset_t blk, prev;
+    sigemptyset(&blk);
+    sigaddset(&blk, SIG_GUEST);
+    pthread_sigmask(SIG_BLOCK, &blk, &prev);
+    {
+        std::lock_guard<std::mutex> l(g_sigmu);
+        if (old) *(struct dsigaction *)old = g_sig[sig];
+        if (act) {
+            const struct dsigaction *na = (const struct dsigaction *)act;
+            uint64_t s = g_sig_seq[sig].load(std::memory_order_relaxed);
+            g_sig_seq[sig].store(s + 1, std::memory_order_release);
+            std::atomic_thread_fence(std::memory_order_release);
+            __atomic_store_n(&g_sig[sig].handler, na->handler, __ATOMIC_RELAXED);
+            __atomic_store_n(&g_sig[sig].mask, na->mask, __ATOMIC_RELAXED);
+            __atomic_store_n(&g_sig[sig].flags, na->flags, __ATOMIC_RELAXED);
+            g_sig_seq[sig].store(s + 2, std::memory_order_release);
+        }
+    }
+    pthread_sigmask(SIG_SETMASK, &prev, nullptr);
     return 0;
 }
 HC hc_sigaltstack(A ss, A old, A, A, A, A) {
@@ -908,7 +947,7 @@ asm(".globl sigtramp_x86\nsigtramp_x86:\n"
     " call hc_sigreturn_entry\n ud2\n");
 static bool redirect_x86(ucontext_t *uc, int sig, int code, uint64_t addr, struct gthread *t) {
     greg_t *g = uc->uc_mcontext.gregs;
-    struct dsigaction a; { std::lock_guard<std::mutex> l(g_sigmu); a = g_sig[sig]; if (a.flags & D_SA_RESETHAND) g_sig[sig].handler = 0; }
+    struct dsigaction a = host_sig_read(sig, true);
     if (a.handler == 1 && sig != D_SIGSEGV && sig != D_SIGBUS && sig != D_SIGILL && sig != D_SIGFPE) return false;   /* SIG_IGN */
     if (a.handler <= 1) {   /* SIG_DFL */
         if (dsig_default_ignored(sig)) return false;

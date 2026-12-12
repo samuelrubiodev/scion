@@ -12,6 +12,7 @@ int mach_vm_write(u32, u64, u64, u32); int mach_vm_read_overwrite(u32, u64, u64,
 extern u32 mach_task_self_;
 typedef void *pthread_t;
 int pthread_create(pthread_t *, void *, void *(*)(void *), void *); int pthread_join(pthread_t, void **);
+int pthread_kill(pthread_t, int); int usleep(u32); pthread_t pthread_self(void);
 u32 pthread_mach_thread_np(pthread_t); int thread_suspend(u32); int thread_resume(u32);
 int thread_get_state(u32, int, u32 *, u32 *);
 
@@ -21,6 +22,17 @@ static int jb[64]; static volatile u64 fault_addr; static volatile int failures;
 static void handler(int sig, void **info, void *uc) { fault_addr = (u64)info[3]; siglongjmp(jb, sig); }
 static volatile int stop; static volatile u64 counter;
 static void *spin(void *a) { while (!stop) counter++; return 0; }
+static volatile int usr1_hits;
+static volatile int sig_race_stop;
+static void usr1_handler(int sig, void **info, void *uc) { (void)sig; (void)info; (void)uc; __atomic_fetch_add(&usr1_hits, 1, __ATOMIC_RELAXED); }
+static void *sig_sender_thread(void *arg) {
+    pthread_t target = (pthread_t)arg;
+    while (!__atomic_load_n(&sig_race_stop, __ATOMIC_ACQUIRE)) {
+        pthread_kill(target, 30 /* SIGUSR1 */);
+        usleep(200);
+    }
+    return 0;
+}
 
 int main(void) {
     struct stk ss = {malloc(65536), 65536, 0};
@@ -62,6 +74,19 @@ int main(void) {
     num("thread_get_state pc!=0 (1)=", kg == 0 && pc != 0);
     stop = 1; pthread_join(th, 0);
     if (ks || c1 != c2 || kg || !pc) { out("FAIL thread_suspend/get_state\n"); failures++; }
+    /* AUD2-06: sigaction() loop while another thread sends SIGUSR1 intensively (must not deadlock on g_sigmu) */
+    struct sigact usr_sa = {(void *)usr1_handler, 0, 0x40 /* SA_SIGINFO */};
+    sigaction(30 /* SIGUSR1 */, &usr_sa, 0);
+    pthread_t sender;
+    pthread_t self_th = pthread_self();
+    pthread_create(&sender, 0, sig_sender_thread, (void *)self_th);
+    for (int i = 0; i < 4000; i++) {
+        struct sigact prev_sa;
+        sigaction(30 /* SIGUSR1 */, &usr_sa, &prev_sa);
+    }
+    __atomic_store_n(&sig_race_stop, 1, __ATOMIC_RELEASE);
+    pthread_join(sender, 0);
+    num("sigaction+SIGUSR1 race hits=", (u64)__atomic_load_n(&usr1_hits, __ATOMIC_ACQUIRE));
     num("failures=", failures);
     return failures;
 }

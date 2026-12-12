@@ -1,5 +1,7 @@
 /* dyld.cpp — dyld-lite: maps Mach-O images, rebases, binds, exports, TLV, initializers. */
 #include "scion.h"
+#include <atomic>
+static void publish_image_ranges();
 
 /* ======================================================================= Mach-O */
 #define MH_MAGIC_64 0xfeedfacfu
@@ -185,6 +187,7 @@ Image *map_image(const std::string &path, uint32_t want) {
     im->slide = (int64_t)((uint64_t)im->base - lo);
     im->size = len;
     g_images.push_back(im);
+    publish_image_ranges();
     /* segments: whole pages mapped from the file (copy-on-write, loaded on first touch), the rest copied */
     for (seg64 *s : im->segs) {
         if (!s->filesize || !s->maxprot) continue;
@@ -206,8 +209,27 @@ Image *g_libsys;
 std::vector<Image *> g_images;
 std::string g_lib_dir;
 Image *g_main;
+struct ImageRange { uint64_t lo, hi; };
+struct ImageRangeSnap { size_t count; ImageRange ranges[]; };
+static std::atomic<const ImageRangeSnap *> g_image_ranges{nullptr};
+/* Immutable range table published on every image load so signal handlers can check guest_pc()
+ * lock-free without racing std::vector<Image *> g_images reallocations. */
+static void publish_image_ranges() {
+    size_t n = g_images.size();
+    auto *snap = (ImageRangeSnap *)malloc(sizeof(ImageRangeSnap) + n * sizeof(ImageRange));
+    if (!snap) return;
+    snap->count = n;
+    for (size_t i = 0; i < n; i++) {
+        uint64_t lo = (uint64_t)g_images[i]->base;
+        snap->ranges[i] = {lo, lo + g_images[i]->size};
+    }
+    g_image_ranges.store(snap, std::memory_order_release);
+}
 bool guest_pc(uint64_t pc) {
-    for (Image *i : g_images) if (pc >= (uint64_t)i->base && pc < (uint64_t)i->base + i->size) return true;
+    const ImageRangeSnap *snap = g_image_ranges.load(std::memory_order_acquire);
+    if (!snap) return false;
+    for (size_t i = 0; i < snap->count; i++)
+        if (pc >= snap->ranges[i].lo && pc < snap->ranges[i].hi) return true;
     return false;
 }
 uint64_t g_missing_stub; /* address that reports an unimplemented import if called */
