@@ -18,6 +18,8 @@ int strcmp(const char *, const char *); int strncmp(const char *, const char *, 
 long write(int, const void *, size_t); void abort(void);
 typedef uint64_t pthread_mutex_t[8];
 int pthread_mutex_init(void *, const void *); int pthread_mutex_destroy(void *); int pthread_mutex_lock(void *); int pthread_mutex_unlock(void *);
+typedef uint64_t pthread_cond_t[6];
+int pthread_cond_wait(void *, void *); int pthread_cond_broadcast(void *);
 void *pthread_self(void);
 int pthread_key_create(unsigned long *, void (*)(void *)); int pthread_setspecific(unsigned long, const void *); void *pthread_getspecific(unsigned long);
 void *_Block_copy(const void *); void _Block_release(const void *);
@@ -75,8 +77,21 @@ void *_objc_empty_vtable[2];
 /* ===================================================================== locks */
 static pthread_mutex_t rtlock;                /* runtime lock, recursive (realize/initialize may nest) */
 static void *rt_owner; static int rt_depth;
-static void lock_rt(void) { void *me = pthread_self(); if (rt_owner == me) { rt_depth++; return; } pthread_mutex_lock(&rtlock); rt_owner = me; rt_depth = 1; }
-static void unlock_rt(void) { if (--rt_depth == 0) { rt_owner = 0; pthread_mutex_unlock(&rtlock); } }
+static void lock_rt(void) {
+    void *me = pthread_self();
+    if (__atomic_load_n(&rt_owner, __ATOMIC_ACQUIRE) == me) { rt_depth++; return; }
+    pthread_mutex_lock(&rtlock);
+    __atomic_store_n(&rt_owner, me, __ATOMIC_RELEASE);
+    rt_depth = 1;
+}
+static void unlock_rt(void) {
+    if (--rt_depth == 0) {
+        __atomic_store_n(&rt_owner, (void *)0, __ATOMIC_RELEASE);
+        pthread_mutex_unlock(&rtlock);
+    }
+}
+static pthread_mutex_t initlock;
+static pthread_cond_t initcond;
 
 /* ===================================================================== hash maps */
 static uint64_t hstr(const char *s) { uint64_t h = 1469598103934665603ull; while (*s) h = (h ^ (unsigned char)*s++) * 1099511628211ull; return h; }
@@ -245,14 +260,18 @@ static void realize(Class c) {
 
 /* own (not inherited) method lookup */
 static IMP find_in_class(Class c, SEL sel, const char **types) {
+    lock_rt();
+    IMP res = 0;
     for (int k = 0; k < c->rw->nmlists; k++) {
         struct method_list_t *ml = c->rw->mlists[k];
         for (uint32_t i = 0; i < ml->count; i++) {
             SEL n; const char *t; IMP imp; ml_get(ml, i, &n, &t, &imp, 0);
-            if (n == sel) { if (types) *types = t; return imp; }
+            if (n == sel) { if (types) *types = t; res = imp; goto out; }
         }
     }
-    return 0;
+out:
+    unlock_rt();
+    return res;
 }
 static IMP find_method(Class c, SEL sel) {
     for (; c; c = c->superclass) { realize(c); IMP i = find_in_class(c, sel, 0); if (i) return i; }
@@ -262,15 +281,27 @@ static IMP find_method(Class c, SEL sel) {
 id objc_msgSend(id, SEL, ...);
 static void initialize_class(Class c) {
     Class cls = IS_META(c) ? c->rw->nonmeta : c;
-    if (!cls || cls->rw->initialized) return;
+    if (!cls || __atomic_load_n(&cls->rw->initialized, __ATOMIC_ACQUIRE)) return;
     if (cls->superclass) { realize(cls->superclass); initialize_class(cls->superclass); }
-    lock_rt();
-    if (cls->rw->initialized || (cls->rw->initializing && cls->rw->init_thread == pthread_self())) { unlock_rt(); return; }
-    cls->rw->initializing = 1; cls->rw->init_thread = pthread_self();
-    unlock_rt();
+    void *me = pthread_self();
+    pthread_mutex_lock(&initlock);
+    while (!cls->rw->initialized && cls->rw->initializing && cls->rw->init_thread != me)
+        pthread_cond_wait(&initcond, &initlock);
+    if (cls->rw->initialized || (cls->rw->initializing && cls->rw->init_thread == me)) {
+        pthread_mutex_unlock(&initlock);
+        return;
+    }
+    cls->rw->initializing = 1;
+    cls->rw->init_thread = me;
+    pthread_mutex_unlock(&initlock);
     IMP init = find_method(cls->isa, S("initialize"));
     if (init) ((void (*)(Class, SEL))init)(cls, S("initialize"));
-    cls->rw->initialized = 1;
+    pthread_mutex_lock(&initlock);
+    cls->rw->initializing = 0;
+    cls->rw->init_thread = 0;
+    __atomic_store_n(&cls->rw->initialized, 1, __ATOMIC_RELEASE);
+    pthread_cond_broadcast(&initcond);
+    pthread_mutex_unlock(&initlock);
 }
 
 extern void _objc_msgForward(void);
@@ -487,10 +518,24 @@ id objc_loadWeak(id *loc) { return objc_autorelease(objc_loadWeakRetained(loc));
 /* copying and moving weak references never retain: a retain/release pair could deallocate (again) an object
  * whose deinit is what is moving its weak references around (Swift dictionaries of weak boxes) */
 void objc_copyWeak(id *dst, id *src) {
-    pthread_mutex_lock(&weaklock); id o = *src; pthread_mutex_unlock(&weaklock);
-    *dst = 0; objc_storeWeak(dst, o);
+    pthread_mutex_lock(&weaklock);
+    id o = *src;
+    if (o && deallocating(o)) o = 0;
+    if (o) weak_add(o, dst);
+    *dst = o;
+    pthread_mutex_unlock(&weaklock);
 }
-void objc_moveWeak(id *dst, id *src) { objc_copyWeak(dst, src); objc_destroyWeak(src); }
+void objc_moveWeak(id *dst, id *src) {
+    if (dst == src) return;
+    pthread_mutex_lock(&weaklock);
+    id o = *src;
+    if (o) weak_remove(o, src);
+    *src = 0;
+    if (o && deallocating(o)) o = 0;
+    if (o) weak_add(o, dst);
+    *dst = o;
+    pthread_mutex_unlock(&weaklock);
+}
 static void weak_clear(id o) {
     pthread_mutex_lock(&weaklock);
     uintptr_t *v = pm_slot(&weak_tab, (uintptr_t)o, 0);
