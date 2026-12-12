@@ -413,6 +413,23 @@ static std::mutex g_test_mu;
 static std::string g_test_dialog; static bool g_test_dialog_set;
 static int g_test_popup = -1;
 static std::string g_test_notify;   /* the last notification, "title\nbody" (UI_TEST 9) */
+static std::string g_test_open;     /* the last UI_OPEN, "how target" (UI_TEST 10) */
+static bool g_test_open_dry;        /* tests: UI_OPEN only records */
+/* a program run in the background without invoking a shell, its output discarded; false when it cannot start */
+static bool run_detached(std::vector<std::string> args) {
+    if (args.empty()) return false;
+    std::vector<char *> argv;
+    argv.reserve(args.size() + 1);
+    for (auto &s : args) argv.push_back((char *)s.c_str());
+    argv.push_back(nullptr);
+    posix_spawn_file_actions_t fa; posix_spawn_file_actions_init(&fa);
+    posix_spawn_file_actions_addopen(&fa, 1, "/dev/null", O_WRONLY, 0); posix_spawn_file_actions_addopen(&fa, 2, "/dev/null", O_WRONLY, 0);
+    pid_t pid;
+    bool ok = posix_spawnp(&pid, argv[0], &fa, nullptr, argv.data(), environ) == 0;
+    posix_spawn_file_actions_destroy(&fa);
+    if (ok) std::thread([pid] { waitpid(pid, nullptr, 0); }).detach();
+    return ok;
+}
 static constexpr size_t kMaxUiBridgeStr = 4096;
 static std::string bounded_ui_str(A p, size_t max_len = kMaxUiBridgeStr) {
     if (!p) return "";
@@ -1125,19 +1142,31 @@ HCABI A hc_ui(A op, A a, A b, A c, A d, A e) {
     case UI_NOTIFY: {   /* notify-send (libnotify), when installed; nothing otherwise */
         std::string t = bounded_ui_str(a), m = bounded_ui_str(b), n = bounded_ui_str(c);
         { std::lock_guard<std::mutex> l(g_test_mu); g_test_notify = t + "\n" + m; }
-        std::thread([t, m, n] {
-            const char *argv[] = {"notify-send", "--app-name", n.c_str(), "--", t.c_str(), m.c_str(), nullptr};
-            posix_spawn_file_actions_t fa; posix_spawn_file_actions_init(&fa);
-            posix_spawn_file_actions_addopen(&fa, 1, "/dev/null", O_WRONLY, 0); posix_spawn_file_actions_addopen(&fa, 2, "/dev/null", O_WRONLY, 0);
-            pid_t pid;
-            if (posix_spawnp(&pid, "notify-send", &fa, nullptr, (char *const *)argv, environ) == 0) waitpid(pid, nullptr, 0);
-            posix_spawn_file_actions_destroy(&fa);
-        }).detach();
+        run_detached({"notify-send", "--app-name", n, "--", t, m});
         return 1;
+    }
+    case UI_OPEN: {   /* xdg-open; showing a file opens its folder (ponytail: the FileManager1 D-Bus call would select it) */
+        std::string t = bounded_ui_str(a);
+        int how = (b == 1) ? 1 : 0;
+        {
+            std::lock_guard<std::mutex> l(g_test_mu);
+            g_test_open = std::to_string(how) + " " + t;
+            if (g_test_open_dry) return 1;
+        }
+        if (t.empty()) return 0;
+        if (how == 1) { size_t s = t.find_last_of('/'); t = s == std::string::npos ? "." : s ? t.substr(0, s) : "/"; }
+        return run_detached({"xdg-open", t}) ? 1 : 0;
     }
     case UI_TEST: {
         if (a == 4 || a == 5 || a == 7 || a == 8) return on_ui(UI_TEST, a, b, c);
         std::lock_guard<std::mutex> l(g_test_mu);
+        if (a == 10) {
+            if (!b) { g_test_open_dry = true; return 1; }
+            if (g_test_open.empty() || (int64_t)c <= 0) return 0;
+            size_t cap = std::min<size_t>((size_t)c, kMaxUiBridgeStr);
+            snprintf((char *)b, cap, "%s", g_test_open.c_str());
+            return 1;
+        }
         if (a == 9) {
             if (g_test_notify.empty() || !b || (int64_t)c <= 0) return 0;
             size_t cap = std::min<size_t>((size_t)c, kMaxUiBridgeStr);
