@@ -300,16 +300,26 @@ Image *find_image(const char *suffix) {
     for (Image *i : g_images) if (i->path.size() >= strlen(suffix) && !_stricmp(i->path.c_str() + i->path.size() - strlen(suffix), suffix)) return i;
     return nullptr;
 }
-static Image *load_rec(const std::string &path, uint32_t cpu) {
+static Image *load_rec(const std::string &path, uint32_t cpu, bool fatal = true, std::string *err_out = nullptr) {
     for (Image *i : g_images) if (!_stricmp(i->path.c_str(), path.c_str())) return i;
     Image *im = map_image(path, cpu);
-    if (!im) die((path + ": " + g_load_err).c_str());
+    if (!im) {
+        std::string msg = path + ": " + g_load_err;
+        if (fatal) die(msg.c_str());
+        if (err_out) *err_out = msg;
+        return nullptr;
+    }
     for (size_t k = 0; k < im->dep_names.size(); k++) {
         std::string f = locate(im->dep_names[k], im);
-        Image *d = f.empty() ? nullptr : load_rec(f, cpu);
+        Image *d = nullptr;
+        if (!f.empty()) {
+            d = load_rec(f, cpu, fatal, err_out);
+            if (!d && !fatal && !im->dep_weak[k]) return nullptr;
+        }
         if (!d && !im->dep_weak[k]) {
             TRACE("%s -> %s (not shipped: resolved in libSystem)\n", im->dep_names[k].c_str(), f.c_str());
-            d = g_libsys ? g_libsys : load_rec(g_lib_dir + "/libSystem.B.dylib", cpu);
+            d = g_libsys ? g_libsys : load_rec(g_lib_dir + "/libSystem.B.dylib", cpu, fatal, err_out);
+            if (!d && !fatal) return nullptr;
         }
         im->deps.push_back(d);
     }
@@ -338,22 +348,60 @@ Image *load_all(const std::string &main_path) {
 static uint64_t get64(uint64_t a) { uint64_t v; memcpy(&v, (void *)a, 8); return v; }
 static void put64(uint64_t a, uint64_t v) { memcpy((void *)a, &v, 8); }
 static bool slot_ok(const Image &im, uint64_t a) { return im.size >= 8 && a - ((uint64_t)im.base - im.slide) <= im.size - 8; }
+static bool advance_addr(uint64_t &addr, uint64_t delta) {
+    if (delta > UINT64_MAX - addr) return false;
+    addr += delta;
+    return true;
+}
 static const char *do_rebase(Image &im, Rd r) {
     uint64_t addr = 0;
-    auto fix = [&](uint64_t a) { if (!slot_ok(im, a)) return false; put64(im.vm(a), get64(im.vm(a)) + im.slide); return true; };
+    seg64 *cur_seg = nullptr;
+    auto seg_slot_ok = [&](uint64_t a) {
+        if (!slot_ok(im, a)) return false;
+        if (cur_seg && (a < cur_seg->vmaddr || cur_seg->vmsize < 8 || a - cur_seg->vmaddr > cur_seg->vmsize - 8)) return false;
+        return true;
+    };
+    auto fix = [&](uint64_t a) { if (!seg_slot_ok(a)) return false; put64(im.vm(a), get64(im.vm(a)) + im.slide); return true; };
     while (r.p < r.e) {
         uint8_t op = *r.p & 0xf0, imm = *r.p & 0x0f; r.p++;
-        uint64_t n, skip;
+        uint64_t n, skip, off;
         switch (op) {
         case 0x00: return nullptr;
         case 0x10: break;
-        case 0x20: if (imm >= im.segs.size()) return "bad segment index"; addr = im.segs[imm]->vmaddr + r.uleb(); break;
-        case 0x30: addr += r.uleb(); break;
-        case 0x40: addr += imm * 8; break;
-        case 0x50: for (n = imm; n--; addr += 8) if (!fix(addr)) return "rebase outside the image"; break;
-        case 0x60: for (n = r.uleb(); n-- && !r.bad; addr += 8) if (!fix(addr)) return "rebase outside the image"; break;
-        case 0x70: if (!fix(addr)) return "rebase outside the image"; addr += 8 + r.uleb(); break;
-        case 0x80: n = r.uleb(); skip = r.uleb(); for (; n-- && !r.bad; addr += 8 + skip) if (!fix(addr)) return "rebase outside the image"; break;
+        case 0x20:
+            if (imm >= im.segs.size()) return "bad segment index";
+            cur_seg = im.segs[imm]; off = r.uleb();
+            if (off > UINT64_MAX - cur_seg->vmaddr) return "rebase address overflow";
+            addr = cur_seg->vmaddr + off;
+            break;
+        case 0x30: if (!advance_addr(addr, r.uleb())) return "rebase address overflow"; break;
+        case 0x40: if (!advance_addr(addr, (uint64_t)imm * 8)) return "rebase address overflow"; break;
+        case 0x50:
+            for (n = imm; n--; ) {
+                if (!fix(addr)) return "rebase outside the image";
+                if (!advance_addr(addr, 8)) return "rebase address overflow";
+            }
+            break;
+        case 0x60:
+            for (n = r.uleb(); n-- && !r.bad; ) {
+                if (!fix(addr)) return "rebase outside the image";
+                if (!advance_addr(addr, 8)) return "rebase address overflow";
+            }
+            break;
+        case 0x70:
+            skip = r.uleb(); if (r.bad) break;
+            if (!fix(addr)) return "rebase outside the image";
+            if (skip > UINT64_MAX - 8 || !advance_addr(addr, 8 + skip)) return "rebase address overflow";
+            break;
+        case 0x80:
+            n = r.uleb(); skip = r.uleb(); if (r.bad) break;
+            if (skip > UINT64_MAX - 8) return "rebase skip overflow";
+            for (uint64_t step = 8 + skip; n--; ) {
+                if (!fix(addr)) return "rebase outside the image";
+                uint64_t prev = addr;
+                if (!advance_addr(addr, step) || addr <= prev) return "rebase address overflow";
+            }
+            break;
         default: return "unknown rebase opcode";
         }
         if (r.bad) return "truncated rebase info";
@@ -363,13 +411,15 @@ static const char *do_rebase(Image &im, Rd r) {
 
 static const char *do_bind(Image &im, Rd r, bool lazy) {
     uint64_t addr = 0; int64_t addend = 0; const char *sym = ""; bool weak = false; int ord = 0;
+    seg64 *cur_seg = nullptr;
     auto bind = [&]() {
         if (!slot_ok(im, addr)) return false;
+        if (cur_seg && (addr < cur_seg->vmaddr || cur_seg->vmsize < 8 || addr - cur_seg->vmaddr > cur_seg->vmsize - 8)) return false;
         uint64_t v = resolve(im, ord, sym, weak); put64(im.vm(addr), v ? v + addend : 0); return true;
     };
     while (r.p < r.e) {
         uint8_t op = *r.p & 0xf0, imm = *r.p & 0x0f; r.p++;
-        uint64_t n, skip;
+        uint64_t n, skip, off;
         switch (op) {
         case 0x00: if (!lazy) return nullptr; break;
         case 0x10: ord = imm; break;
@@ -378,12 +428,32 @@ static const char *do_bind(Image &im, Rd r, bool lazy) {
         case 0x50: break;
         case 0x40: weak = imm & 1; sym = r.str(); break;
         case 0x60: addend = r.sleb(); break;
-        case 0x70: if (imm >= im.segs.size()) return "bad segment index"; addr = im.segs[imm]->vmaddr + r.uleb(); break;
-        case 0x80: addr += r.uleb(); break;
-        case 0x90: if (!bind()) return "bind outside the image"; addr += 8; break;
-        case 0xA0: if (!bind()) return "bind outside the image"; addr += 8 + r.uleb(); break;
-        case 0xB0: if (!bind()) return "bind outside the image"; addr += 8 + imm * 8; break;
-        case 0xC0: n = r.uleb(); skip = r.uleb(); for (; n-- && !r.bad; addr += 8 + skip) if (!bind()) return "bind outside the image"; break;
+        case 0x70:
+            if (imm >= im.segs.size()) return "bad segment index";
+            cur_seg = im.segs[imm]; off = r.uleb();
+            if (off > UINT64_MAX - cur_seg->vmaddr) return "bind address overflow";
+            addr = cur_seg->vmaddr + off;
+            break;
+        case 0x80: if (!advance_addr(addr, r.uleb())) return "bind address overflow"; break;
+        case 0x90: if (!bind()) return "bind outside the image"; if (!advance_addr(addr, 8)) return "bind address overflow"; break;
+        case 0xA0:
+            skip = r.uleb(); if (r.bad) break;
+            if (!bind()) return "bind outside the image";
+            if (skip > UINT64_MAX - 8 || !advance_addr(addr, 8 + skip)) return "bind address overflow";
+            break;
+        case 0xB0:
+            if (!bind()) return "bind outside the image";
+            if (!advance_addr(addr, 8 + (uint64_t)imm * 8)) return "bind address overflow";
+            break;
+        case 0xC0:
+            n = r.uleb(); skip = r.uleb(); if (r.bad) break;
+            if (skip > UINT64_MAX - 8) return "bind skip overflow";
+            for (uint64_t step = 8 + skip; n--; ) {
+                if (!bind()) return "bind outside the image";
+                uint64_t prev = addr;
+                if (!advance_addr(addr, step) || addr <= prev) return "bind address overflow";
+            }
+            break;
         default: return "unknown bind opcode";
         }
         if (r.bad) return "truncated bind info";
@@ -419,42 +489,68 @@ static const char *do_chained(Image &im) {
     uint32_t nseg = *(uint32_t *)starts;
     if (!in(starts_off + 4, (uint64_t)nseg * 4, size)) return "bad chained starts";
     uint64_t mh_rt = im.mh_rt(), base = (uint64_t)im.base;
+    auto walk_chain = [&](uint64_t loc, uint16_t fmt) -> const char * {
+        size_t steps = 0, max_steps = im.size / 4 + 1;
+        for (;;) {
+            if (im.size < 8 || loc < base || loc - base > im.size - 8 || (loc & 3)) return "chained fixup outside the image";
+            uint64_t v = get64(loc), next = (v >> 51) & 0xFFF;
+            if (v >> 63) { /* bind */
+                uint32_t ord = v & 0xFFFFFF; int64_t add = (int64_t)((v >> 24) & 0xFF);
+                if (ord >= nimports) return "chained bind to an unknown import";
+                put64(loc, targets[ord] ? targets[ord] + addends[ord] + add : 0);
+            } else {       /* rebase */
+                uint64_t target = v & 0xFFFFFFFFFull, high8 = (v >> 36) & 0xFF;
+                put64(loc, (fmt == 6 ? mh_rt + target : target + im.slide) | high8 << 56);
+            }
+            if (!next) break;
+            if (++steps > max_steps || next * 4 > UINT64_MAX - loc) return "chained fixup loop";
+            loc += next * 4;
+        }
+        return nullptr;
+    };
     for (uint32_t s = 0; s < nseg; s++) {
         uint32_t off = ((uint32_t *)(starts + 4))[s];
         if (!off) continue;
         if (!in((uint64_t)starts_off + off, 22, size) || (off & 3)) return "bad chained segment info";
         const uint8_t *si = starts + off;
+        uint32_t si_size = *(uint32_t *)si;
         uint16_t page_size = *(uint16_t *)(si + 4), fmt = *(uint16_t *)(si + 6);
         uint64_t seg_off; memcpy(&seg_off, si + 8, 8);
         uint16_t npages = *(uint16_t *)(si + 20);
-        if (!in((uint64_t)starts_off + off + 22, (uint64_t)npages * 2, size)) return "bad chained page starts";
+        uint64_t min_si = 22 + (uint64_t)npages * 2;
+        uint64_t max_si = size - ((uint64_t)starts_off + off);
+        if (min_si > max_si) return "bad chained page starts";
+        uint64_t avail_bytes = (si_size >= min_si && si_size <= max_si) ? si_size : min_si;
+        uint64_t avail_u16 = (avail_bytes - 22) / 2;
         const uint16_t *pstart = (const uint16_t *)(si + 22);
         if (fmt != 2 && fmt != 6) return "unsupported chained fixups format (arm64e?)";
         uint64_t seg_base = mh_rt + seg_off; /* segment_offset is relative to the mach header */
         for (uint16_t pg = 0; pg < npages; pg++) {
-            if (pstart[pg] == 0xFFFF) continue;
-            uint64_t loc = seg_base + (uint64_t)pg * page_size + pstart[pg];
-            for (;;) {
-                if (im.size < 8 || loc - base > im.size - 8 || (loc & 3)) return "chained fixup outside the image";
-                uint64_t v = get64(loc), next = (v >> 51) & 0xFFF;
-                if (v >> 63) { /* bind */
-                    uint32_t ord = v & 0xFFFFFF; int64_t add = (int64_t)((v >> 24) & 0xFF);
-                    if (ord >= nimports) return "chained bind to an unknown import";
-                    put64(loc, targets[ord] ? targets[ord] + addends[ord] + add : 0);
-                } else {       /* rebase */
-                    uint64_t target = v & 0xFFFFFFFFFull, high8 = (v >> 36) & 0xFF;
-                    put64(loc, (fmt == 6 ? mh_rt + target : target + im.slide) | high8 << 56);
+            uint16_t ps = pstart[pg];
+            if (ps == 0xFFFF) continue;
+            if (ps & 0x8000) { /* DYLD_CHAINED_PTR_START_MULTI: index into trailing uint16_t subtable */
+                if (si_size < min_si || si_size > max_si) return "bad chained multi start table";
+                uint32_t idx = ps & 0x7FFF;
+                if (idx < npages || idx >= avail_u16) return "bad chained multi start index";
+                bool done = false;
+                for (uint32_t j = idx; j < avail_u16; j++) {
+                    uint16_t entry = pstart[j];
+                    uint16_t page_off = entry & 0x7FFF;
+                    if (page_size && page_off >= page_size) return "bad chained multi start offset";
+                    if (const char *err = walk_chain(seg_base + (uint64_t)pg * page_size + page_off, fmt)) return err;
+                    if (entry & 0x8000) { done = true; break; }
                 }
-                if (!next) break;
-                loc += next * 4;
+                if (!done) return "unterminated chained multi start";
+            } else {
+                if (const char *err = walk_chain(seg_base + (uint64_t)pg * page_size + ps, fmt)) return err;
             }
         }
     }
     return nullptr;
 }
 
-/* a malformed image stops the program with the loader's reason */
-void link_image(Image &im) {
+const char *link_image_err(Image &im) {
+    if (im.linked) return nullptr;
     const char *err = nullptr;
     if (im.chained) err = do_chained(im);
     else if (im.di) {
@@ -464,7 +560,13 @@ void link_image(Image &im) {
         if (!err) err = do_bind(im, Rd{m + d->lazy_off, m + d->lazy_off + d->lazy_size}, true);
         /* weak-definition table: only rebind when libSystem provides a stronger definition */
     }
-    if (err) die((im.path + ": " + err).c_str());
+    if (!err) im.linked = true;
+    return err;
+}
+
+/* a malformed image stops the program with the loader's reason */
+void link_image(Image &im) {
+    if (const char *err = link_image_err(im)) die((im.path + ": " + err).c_str());
 }
 
 /* Darwin x86_64 code may address TSD slots directly through %gs (Go: gs:0x30 holds g).
@@ -555,5 +657,20 @@ void init_image(Image *im) {
     init_rec(im, g_args4, g_objc_hook);
 }
 std::string locate_dl(const std::string &name) { return locate(name, g_main); }
-Image *load_dl(const std::string &file) { return load_rec(file, g_main->arm ? CPU_ARM64 : CPU_X86_64); }
+Image *load_dl(const std::string &file, std::string *err) {
+    size_t before = g_images.size();
+    Image *im = load_rec(file, g_main->arm ? CPU_ARM64 : CPU_X86_64, false, err);
+    if (!im) { rollback_dl(before); return nullptr; }
+    for (size_t k = before; k < g_images.size(); k++) {
+        if (const char *lerr = link_image_err(*g_images[k])) {
+            if (err) *err = g_images[k]->path + ": " + lerr;
+            rollback_dl(before);
+            return nullptr;
+        }
+    }
+    return im;
+}
+void rollback_dl(size_t before) {
+    if (g_images.size() > before) { g_images.resize(before); publish_image_ranges(); }
+}
 uint64_t dl_sym(Image *im, const std::string &name) { return find_export(im, name); }
