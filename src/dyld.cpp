@@ -210,26 +210,26 @@ std::vector<Image *> g_images;
 std::string g_lib_dir;
 Image *g_main;
 struct ImageRange { uint64_t lo, hi; };
-struct ImageRangeSnap { size_t count; ImageRange ranges[]; };
-static std::atomic<const ImageRangeSnap *> g_image_ranges{nullptr};
-/* Immutable range table published on every image load so signal handlers can check guest_pc()
- * lock-free without racing std::vector<Image *> g_images reallocations. */
+struct ImageRangeTable { size_t count; ImageRange ranges[512]; };
+static ImageRangeTable g_image_range_bufs[2];
+static std::atomic<int> g_image_range_cur{0};
+/* Lock-free, heap-free range table published on every image load so signal handlers can check
+ * guest_pc() without racing std::vector<Image *> g_images reallocations. */
 static void publish_image_ranges() {
+    int next = 1 - g_image_range_cur.load(std::memory_order_relaxed);
     size_t n = g_images.size();
-    auto *snap = (ImageRangeSnap *)malloc(sizeof(ImageRangeSnap) + n * sizeof(ImageRange));
-    if (!snap) return;
-    snap->count = n;
+    if (n > 512) n = 512;
+    g_image_range_bufs[next].count = n;
     for (size_t i = 0; i < n; i++) {
         uint64_t lo = (uint64_t)g_images[i]->base;
-        snap->ranges[i] = {lo, lo + g_images[i]->size};
+        g_image_range_bufs[next].ranges[i] = {lo, lo + g_images[i]->size};
     }
-    g_image_ranges.store(snap, std::memory_order_release);
+    g_image_range_cur.store(next, std::memory_order_release);
 }
 bool guest_pc(uint64_t pc) {
-    const ImageRangeSnap *snap = g_image_ranges.load(std::memory_order_acquire);
-    if (!snap) return false;
-    for (size_t i = 0; i < snap->count; i++)
-        if (pc >= snap->ranges[i].lo && pc < snap->ranges[i].hi) return true;
+    const ImageRangeTable &tab = g_image_range_bufs[g_image_range_cur.load(std::memory_order_acquire)];
+    for (size_t i = 0; i < tab.count; i++)
+        if (pc >= tab.ranges[i].lo && pc < tab.ranges[i].hi) return true;
     return false;
 }
 uint64_t g_missing_stub; /* address that reports an unimplemented import if called */
