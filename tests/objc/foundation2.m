@@ -1,5 +1,6 @@
-/* More Foundation (JSON, NSRunLoop/NSTimer, notifications, NSOperationQueue, NSHashTable, NSNumberFormatter). Prints "FOUNDATION2 OK". */
+/* More Foundation (JSON, NSRunLoop/NSTimer, notifications, NSOperationQueue, NSHashTable, NSNumberFormatter, NSSecureCoding/NIBArchive). Prints "FOUNDATION2 OK". */
 #import <Foundation/Foundation.h>
+#include <string.h>
 int printf(const char *, ...);
 static int fails;
 #define CHECK(...) do { if (__VA_ARGS__) printf("ok   %s\n", #__VA_ARGS__); else { printf("FAIL %s (line %d)\n", #__VA_ARGS__, __LINE__); fails++; } } while (0)
@@ -12,7 +13,33 @@ static int fails;
 @interface MyOp : NSOperation @property int *counter; @end
 @implementation MyOp - (void)main { (*self.counter)++; } @end
 
+@interface NSKeyedUnarchiver (ScionSecureCodingTest)
++ (nullable NSArray *)unarchivedArrayOfObjectsOfClass:(Class)cls fromData:(NSData *)data error:(NSError **)error;
++ (nullable NSDictionary *)unarchivedDictionaryWithKeysOfClass:(Class)keyCls objectsOfClass:(Class)valueCls fromData:(NSData *)data error:(NSError **)error;
+@end
+
 static NSString *str(NSData *d) { return [[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding]; }
+
+static void append_nib_varint(NSMutableData *d, uint64_t v) {
+    uint8_t buf[10];
+    int n = 0;
+    do {
+        buf[n++] = (uint8_t)(v & 0x7f);
+        v >>= 7;
+    } while (v && n < 9);
+    buf[n - 1] |= 0x80;
+    [d appendBytes:buf length:(NSUInteger)n];
+}
+
+static NSData *make_nib_archive(uint32_t nobj, uint32_t oobj, uint32_t nkey, uint32_t okey,
+                                uint32_t nval, uint32_t oval, uint32_t ncls, uint32_t ocls,
+                                NSData *body) {
+    NSMutableData *d = [NSMutableData dataWithBytes:"NIBArchive" length:10];
+    uint32_t h[10] = {1, 9, nobj, oobj, nkey, okey, nval, oval, ncls, ocls};
+    [d appendBytes:h length:sizeof(h)];
+    if (body) [d appendData:body];
+    return d;
+}
 
 int main(void) {
     @autoreleasepool {
@@ -121,6 +148,90 @@ int main(void) {
         CHECK([[nf stringFromNumber:@1234567] isEqualToString:@"1,234,567"] && [[nf stringFromNumber:@-1234.5] isEqualToString:@"-1,234.5"]);
         CHECK([[nf stringFromNumber:@0.1234] isEqualToString:@"0.123"] && [[nf numberFromString:@"1,234"] intValue] == 1234);
         CHECK([[NSNumberFormatter localizedStringFromNumber:@0.25 numberStyle:NSNumberFormatterPercentStyle] isEqualToString:@"25%"]);
+
+        /* AUD2-11: NSSecureCoding enforcement on NSArray / NSDictionary unarchiving */
+        NSError *scErr = nil;
+        NSData *goodArrData = [NSKeyedArchiver archivedDataWithRootObject:@[@"alpha", @"beta"] requiringSecureCoding:YES error:&scErr];
+        NSData *badArrData = [NSKeyedArchiver archivedDataWithRootObject:@[@"alpha", @42] requiringSecureCoding:YES error:&scErr];
+        CHECK(goodArrData != nil && badArrData != nil);
+
+        scErr = nil;
+        NSArray *goodArr = [NSKeyedUnarchiver unarchivedArrayOfObjectsOfClass:[NSString class] fromData:goodArrData error:&scErr];
+        CHECK(goodArr != nil && scErr == nil && [goodArr isEqualToArray:@[@"alpha", @"beta"]]);
+
+        scErr = nil;
+        NSArray *badArr = [NSKeyedUnarchiver unarchivedArrayOfObjectsOfClass:[NSString class] fromData:badArrData error:&scErr];
+        CHECK(badArr == nil && scErr != nil);
+
+        NSData *goodDictData = [NSKeyedArchiver archivedDataWithRootObject:@{@"k": @"v"} requiringSecureCoding:YES error:&scErr];
+        NSData *badValDictData = [NSKeyedArchiver archivedDataWithRootObject:@{@"k": @99} requiringSecureCoding:YES error:&scErr];
+        NSData *badKeyDictData = [NSKeyedArchiver archivedDataWithRootObject:@{@1: @"v"} requiringSecureCoding:YES error:&scErr];
+        CHECK(goodDictData != nil && badValDictData != nil && badKeyDictData != nil);
+
+        scErr = nil;
+        NSDictionary *goodDict = [NSKeyedUnarchiver unarchivedDictionaryWithKeysOfClass:[NSString class] objectsOfClass:[NSString class] fromData:goodDictData error:&scErr];
+        CHECK(goodDict != nil && scErr == nil && [goodDict isEqualToDictionary:@{@"k": @"v"}]);
+
+        scErr = nil;
+        NSDictionary *badValDict = [NSKeyedUnarchiver unarchivedDictionaryWithKeysOfClass:[NSString class] objectsOfClass:[NSString class] fromData:badValDictData error:&scErr];
+        CHECK(badValDict == nil && scErr != nil);
+
+        scErr = nil;
+        NSDictionary *badKeyDict = [NSKeyedUnarchiver unarchivedDictionaryWithKeysOfClass:[NSString class] objectsOfClass:[NSString class] fromData:badKeyDictData error:&scErr];
+        CHECK(badKeyDict == nil && scErr != nil);
+
+        /* Direct NSKeyedUnarchiver decodeArrayOfObjectsOfClass / decodeDictionaryWithKeysOfClass */
+        scErr = nil;
+        NSKeyedUnarchiver *u1 = [[NSKeyedUnarchiver alloc] initForReadingFromData:badArrData error:&scErr];
+        u1.requiresSecureCoding = YES;
+        CHECK(u1 != nil && [u1 decodeArrayOfObjectsOfClass:[NSString class] forKey:NSKeyedArchiveRootObjectKey] == nil && u1.error != nil);
+
+        scErr = nil;
+        NSKeyedUnarchiver *u2 = [[NSKeyedUnarchiver alloc] initForReadingFromData:badValDictData error:&scErr];
+        u2.requiresSecureCoding = YES;
+        CHECK(u2 != nil && [u2 decodeDictionaryWithKeysOfClass:[NSString class] objectsOfClass:[NSString class] forKey:NSKeyedArchiveRootObjectKey] == nil && u2.error != nil);
+
+        /* AUD2-11: NIBArchive varint overflow negative tests */
+        /* Case 1: class extra = 0x4000000000000000 (extra * 4 wraps to 0 in uint64_t) */
+        NSMutableData *clsOverflowBody = [NSMutableData data];
+        append_nib_varint(clsOverflowBody, 0);                        /* len = 0 */
+        append_nib_varint(clsOverflowBody, 0x4000000000000000ULL);    /* extra * 4 wraps to 0 */
+        NSData *nibClsOverflow = make_nib_archive(0, 50, 0, 50, 0, 50, 1, 50, clsOverflowBody);
+        scErr = nil;
+        CHECK([[NSKeyedUnarchiver alloc] initForReadingFromData:nibClsOverflow error:&scErr] == nil && scErr != nil);
+
+        /* Case 2: key length = max 63-bit varint (0x7FFFFFFFFFFFFFFF) */
+        NSMutableData *keyOverflowBody = [NSMutableData data];
+        append_nib_varint(keyOverflowBody, 0x7FFFFFFFFFFFFFFFULL);
+        NSData *nibKeyOverflow = make_nib_archive(0, 50, 1, 50, 0, 50, 0, 50, keyOverflowBody);
+        scErr = nil;
+        CHECK([[NSKeyedUnarchiver alloc] initForReadingFromData:nibKeyOverflow error:&scErr] == nil && scErr != nil);
+
+        /* Case 3: value bytes (type 8) length = max 63-bit varint */
+        NSMutableData *valOverflowBody = [NSMutableData data];
+        append_nib_varint(valOverflowBody, 1);                        /* key len = 1 */
+        [valOverflowBody appendBytes:"k" length:1];                   /* key = "k" */
+        uint32_t oval3 = 50 + (uint32_t)[valOverflowBody length];
+        append_nib_varint(valOverflowBody, 0);                        /* key index 0 */
+        uint8_t vtype8 = 8;
+        [valOverflowBody appendBytes:&vtype8 length:1];               /* V_BYTES */
+        append_nib_varint(valOverflowBody, 0x7FFFFFFFFFFFFFFFULL);    /* extreme bytes length */
+        NSData *nibValOverflow = make_nib_archive(0, 50, 1, 50, 1, oval3, 0, 50, valOverflowBody);
+        scErr = nil;
+        CHECK([[NSKeyedUnarchiver alloc] initForReadingFromData:nibValOverflow error:&scErr] == nil && scErr != nil);
+
+        /* Case 4: object table vi/vc extreme varints */
+        NSMutableData *objOverflowBody = [NSMutableData data];
+        append_nib_varint(objOverflowBody, 2);                        /* cls name len = 2 */
+        append_nib_varint(objOverflowBody, 0);                        /* extra = 0 */
+        [objOverflowBody appendBytes:"A\0" length:2];
+        uint32_t oobj4 = 50 + (uint32_t)[objOverflowBody length];
+        append_nib_varint(objOverflowBody, 0);                        /* ci = 0 */
+        append_nib_varint(objOverflowBody, 0x7FFFFFFFFFFFFFFFULL);    /* vi extreme */
+        append_nib_varint(objOverflowBody, 0x7FFFFFFFFFFFFFFFULL);    /* vc extreme */
+        NSData *nibObjOverflow = make_nib_archive(1, oobj4, 0, 50, 0, 50, 1, 50, objOverflowBody);
+        scErr = nil;
+        CHECK([[NSKeyedUnarchiver alloc] initForReadingFromData:nibObjOverflow error:&scErr] == nil && scErr != nil);
     }
     printf(fails ? "FOUNDATION2: %d FAILURES\n" : "FOUNDATION2 OK\n", fails);
     return fails;
