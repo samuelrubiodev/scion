@@ -792,7 +792,7 @@ void NSRectFillList(const NSRect *r, NSInteger n); void NSRectClipList(const NSR
     accessibilityDisplayShouldDifferentiateWithoutColor, accessibilityDisplayShouldInvertColors;
 @property(readonly, getter=isVoiceOverEnabled) BOOL voiceOverEnabled;
 @property(readonly, getter=isSwitchControlEnabled) BOOL switchControlEnabled;
-- (BOOL)openURL:(NSURL *)u; - (BOOL)openFile:(NSString *)f;
+- (BOOL)openURL:(NSURL *)u; - (BOOL)openFile:(NSString *)f; - (BOOL)openFile:(NSString *)f withApplication:(nullable NSString *)app;
 - (void)activateFileViewerSelectingURLs:(NSArray *)u; - (BOOL)selectFile:(NSString *)f inFileViewerRootedAtPath:(NSString *)r;
 - (NSImage *)iconForFile:(NSString *)f;
 @end
