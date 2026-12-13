@@ -91,7 +91,10 @@ FOUNDATION_SOURCES="Foundation.swift Boxing.swift ReferenceConvertible.swift Che
   Schedulers+Date.swift Schedulers+RunLoop.swift Publishers+KeyValueObserving.swift
   $MW/src/swift/AttributedString.swift $MW/src/swift/LocalizedStringResource.swift $MW/src/swift/FoundationModern.swift"
 for a in ${FOUNDATION_ARCHS:-x86_64 arm64}; do
-  ov $a Foundation $(for f in $FOUNDATION_SOURCES; do case $f in /*) echo $f;; *) echo $F/$f;; esac; done) $MW/bin/lib/Foundation.dylib $MW/out/swift/$a/Combine.dylib
+  # the async APIs (src/swift/FoundationAsync.swift) need _Concurrency, built after the overlays: the Swift workflow
+  # rebuilds Foundation once more afterwards (FOUNDATION_ONLY=1)
+  async=; [ -f $MW/out/swift/$a/_Concurrency.swiftmodule ] && async="$MW/src/swift/FoundationAsync.swift $MW/out/swift/$a/libswift_Concurrency.dylib"
+  ov $a Foundation $(for f in $FOUNDATION_SOURCES; do case $f in /*) echo $f;; *) echo $F/$f;; esac; done) $async $MW/bin/lib/Foundation.dylib $MW/out/swift/$a/Combine.dylib
   # AppKit after Foundation: its methods that return String bridge through Foundation's overlay (without it, Swift
   # 6.1's IRGen crashes lowering them)
   [ -n "${FOUNDATION_ONLY:-}" ] || ov $a AppKit $MW/src/swift/AppKitOverlay.swift $MW/bin/lib/AppKit.dylib
