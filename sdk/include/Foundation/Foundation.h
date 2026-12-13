@@ -529,7 +529,10 @@ typedef NS_OPTIONS(NSUInteger, NSSearchPathDomainMask) {
 typedef NS_OPTIONS(NSUInteger, NSDirectoryEnumerationOptions) {
     NSDirectoryEnumerationSkipsSubdirectoryDescendants = 1 << 0, NSDirectoryEnumerationSkipsPackageDescendants = 1 << 1,
     NSDirectoryEnumerationSkipsHiddenFiles = 1 << 2, NSDirectoryEnumerationIncludesDirectoriesPostOrder = 1 << 3,
-    NSDirectoryEnumerationProducesRelativePathURLs = 1 << 4 };
+    NSDirectoryEnumerationProducesRelativePathURLs = 1 << 4 } NS_SWIFT_NAME(FileManager.DirectoryEnumerationOptions);
+typedef NS_OPTIONS(NSUInteger, NSFileManagerItemReplacementOptions) {
+    NSFileManagerItemReplacementUsingNewMetadataOnly = 1 << 0, NSFileManagerItemReplacementWithoutDeletingBackupItem = 1 << 1
+} NS_SWIFT_NAME(FileManager.ItemReplacementOptions);
 FOUNDATION_EXPORT NSArray<NSString *> *NSSearchPathForDirectoriesInDomains(NSSearchPathDirectory directory, NSSearchPathDomainMask domainMask, BOOL expandTilde);
 NS_SWIFT_NAME(FileManager)
 @interface NSFileManager : NSObject
@@ -1798,7 +1801,7 @@ NS_SWIFT_NAME(OutputStream)
 @end
 typedef NS_ENUM(NSUInteger, NSURLRequestCachePolicy) { NSURLRequestUseProtocolCachePolicy = 0, NSURLRequestReloadIgnoringLocalCacheData = 1,
     NSURLRequestReloadIgnoringLocalAndRemoteCacheData = 4, NSURLRequestReturnCacheDataElseLoad = 2, NSURLRequestReturnCacheDataDontLoad = 3,
-    NSURLRequestReloadRevalidatingCacheData = 5 };
+    NSURLRequestReloadRevalidatingCacheData = 5 } NS_SWIFT_NAME(NSURLRequest.CachePolicy);
 @class NSURLResponse;
 NS_SWIFT_NAME(NSURLRequest)
 @interface NSURLRequest : NSObject <NSCopying, NSMutableCopying>
@@ -1817,6 +1820,11 @@ NS_SWIFT_NAME(NSMutableURLRequest)
 - (void)setValue:(nullable NSString *)v forHTTPHeaderField:(NSString *)f; - (void)addValue:(NSString *)v forHTTPHeaderField:(NSString *)f;
 - (void)setAllHTTPHeaderFields:(nullable NSDictionary<NSString *, NSString *> *)d;
 - (void)setHTTPShouldHandleCookies:(BOOL)b;
+#if defined(__swift__)   /* (Swift sees settable properties, as in Apple's header; the methods above implement them) */
+@property (nullable, copy) NSURL *URL; @property (copy) NSString *HTTPMethod; @property (nullable, copy) NSData *HTTPBody;
+@property NSTimeInterval timeoutInterval; @property NSURLRequestCachePolicy cachePolicy;
+@property (nullable, copy) NSDictionary<NSString *, NSString *> *allHTTPHeaderFields;
+#endif
 @end
 NS_SWIFT_NAME(URLResponse)
 @interface NSURLResponse : NSObject <NSCopying>
@@ -1965,6 +1973,7 @@ NS_SWIFT_NAME(URLSessionDownloadTask) @interface NSURLSessionDownloadTask : NSUR
 @optional
 - (void)URLSession:(NSURLSession *)s didBecomeInvalidWithError:(nullable NSError *)e;
 @end
+NS_SWIFT_NAME(URLSessionTaskDelegate)
 @protocol NSURLSessionTaskDelegate <NSURLSessionDelegate>
 @optional
 - (void)URLSession:(NSURLSession *)s task:(NSURLSessionTask *)t didCompleteWithError:(nullable NSError *)e;
@@ -1999,8 +2008,8 @@ NS_SWIFT_NAME(URLSession)
 - (NSURLSessionUploadTask *)uploadTaskWithRequest:(NSURLRequest *)r fromFile:(NSURL *)f;
 - (NSURLSessionUploadTask *)uploadTaskWithRequest:(NSURLRequest *)r fromFile:(NSURL *)f completionHandler:(void (^)(NSData * _Nullable, NSURLResponse * _Nullable, NSError * _Nullable))h;
 - (NSURLSessionDownloadTask *)downloadTaskWithRequest:(NSURLRequest *)r; - (NSURLSessionDownloadTask *)downloadTaskWithURL:(NSURL *)u;
-- (NSURLSessionDownloadTask *)downloadTaskWithRequest:(NSURLRequest *)r completionHandler:(void (^)(NSURL * _Nullable, NSURLResponse * _Nullable, NSError * _Nullable))h;
-- (NSURLSessionDownloadTask *)downloadTaskWithURL:(NSURL *)u completionHandler:(void (^)(NSURL * _Nullable, NSURLResponse * _Nullable, NSError * _Nullable))h;
+- (NSURLSessionDownloadTask *)downloadTaskWithRequest:(NSURLRequest *)r completionHandler:(void (^)(NSData * _Nullable, NSURLResponse * _Nullable, NSError * _Nullable))h;
+- (NSURLSessionDownloadTask *)downloadTaskWithURL:(NSURL *)u completionHandler:(void (^)(NSData * _Nullable, NSURLResponse * _Nullable, NSError * _Nullable))h;
 - (void)getAllTasksWithCompletionHandler:(void (^)(NSArray<__kindof NSURLSessionTask *> *))h;
 - (void)invalidateAndCancel; - (void)finishTasksAndInvalidate;
 @end
@@ -2115,13 +2124,14 @@ NS_SWIFT_NAME(NSPredicate)
 @interface NSArray<ObjectType> (MWPredicate) - (NSArray<ObjectType> *)filteredArrayUsingPredicate:(NSPredicate *)p; @end
 @interface NSMutableArray<ObjectType> (MWPredicate) - (void)filterUsingPredicate:(NSPredicate *)p; @end
 @interface NSSet<ObjectType> (MWPredicate) - (NSSet<ObjectType> *)filteredSetUsingPredicate:(NSPredicate *)p; @end
+NS_SWIFT_NAME(FileManager.DirectoryEnumerator)
 @interface NSDirectoryEnumerator<ObjectType> : NSEnumerator<ObjectType>
 - (void)skipDescendants; - (void)skipDescendents; @property (readonly) NSUInteger level;
 @property (nullable, readonly, copy) NSDictionary *fileAttributes, *directoryAttributes; @property (readonly) BOOL isEnumeratingDirectoryPostOrder;
 @end
 @interface NSFileManager (MWEnumerators)
 - (nullable NSDirectoryEnumerator<NSString *> *)enumeratorAtPath:(NSString *)p;
-- (nullable NSDirectoryEnumerator<NSURL *> *)enumeratorAtURL:(NSURL *)u includingPropertiesForKeys:(nullable NSArray *)k options:(NSDirectoryEnumerationOptions)o errorHandler:(nullable BOOL (^)(NSURL *, NSError *))h;
+- (nullable NSDirectoryEnumerator<NSURL *> *)enumeratorAtURL:(NSURL *)u includingPropertiesForKeys:(nullable NSArray *)k options:(NSDirectoryEnumerationOptions)o errorHandler:(nullable BOOL (^)(NSURL *, NSError *))h NS_REFINED_FOR_SWIFT;
 - (nullable NSArray<NSString *> *)subpathsAtPath:(NSString *)p;
 @end
 @interface NSCoder (MWBytes) - (void)encodeBytes:(nullable const void *)b length:(NSUInteger)n; - (nullable void *)decodeBytesWithReturnedLength:(NSUInteger *)n; @end
