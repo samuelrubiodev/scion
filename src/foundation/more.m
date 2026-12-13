@@ -668,11 +668,11 @@ NSString *const NSStreamFileCurrentOffsetKey = @"NSStreamFileCurrentOffsetKey", 
 @end
 @implementation NSOutputStream { NSMutableData *_mem; NSString *_path; BOOL _append; NSStreamStatus _status; uint8_t *_buf; NSUInteger _cap, _len; }
 + (instancetype)outputStreamToMemory { return [[[self alloc] initToMemory] autorelease]; }
-+ (instancetype)outputStreamToFileAtPath:(NSString *)p append:(BOOL)a { return [[[self alloc] initWithFileAtPath:p append:a] autorelease]; }
++ (instancetype)outputStreamToFileAtPath:(NSString *)p append:(BOOL)a { return [[[self alloc] initToFileAtPath:p append:a] autorelease]; }
 + (instancetype)outputStreamWithURL:(NSURL *)u append:(BOOL)a { return [[[self alloc] initWithURL:u append:a] autorelease]; }
 - (instancetype)initToMemory { _mem = [[NSMutableData alloc] init]; return self; }
-- (instancetype)initWithFileAtPath:(NSString *)p append:(BOOL)a { _path = [p copy]; _append = a; _mem = [[NSMutableData alloc] init]; return self; }
-- (instancetype)initWithURL:(NSURL *)u append:(BOOL)a { return [self initWithFileAtPath:[u path] append:a]; }
+- (instancetype)initToFileAtPath:(NSString *)p append:(BOOL)a { _path = [p copy]; _append = a; _mem = [[NSMutableData alloc] init]; return self; }
+- (instancetype)initWithURL:(NSURL *)u append:(BOOL)a { return [self initToFileAtPath:[u path] append:a]; }
 - (instancetype)initToBuffer:(uint8_t *)b capacity:(NSUInteger)c { _buf = b; _cap = c; return self; }
 - (void)dealloc { [_mem release]; [_path release]; [super dealloc]; }
 - (void)open {
