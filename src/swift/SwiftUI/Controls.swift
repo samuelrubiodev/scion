@@ -587,9 +587,11 @@ extension TextField: _MWResolvable {
             f.target = delegate; f.action = #selector(_MWFieldDelegate.committed(_:))
             return f
         }
-        delegate.field = f; delegate.binding = text; delegate.onCommit = onCommit
+        let submit = c.env._mwOnSubmit, commit = onCommit
+        delegate.field = f; delegate.binding = text; delegate.onCommit = { commit(); submit?() }
         if f.stringValue != text.wrappedValue { f.stringValue = text.wrappedValue }
         f.placeholderString = prompt
+        if c.env._mwPlainField { f.isBezeled = false; f.isBordered = false; f.drawsBackground = false }
         f.isEnabled = c.env.isEnabled
         if let font = c.env.font { f.font = font.nsFont }
         let n = _MWAppKitNode(f)
@@ -650,8 +652,15 @@ extension ProgressView where CurrentValueLabel == EmptyView {
     public init() where Label == EmptyView { fraction = nil; title = nil }
     public init(_ titleKey: LocalizedStringKey) where Label == Text { fraction = nil; title = Text(titleKey)._mwPlain }
     public init<S>(_ title: S) where Label == Text, S: StringProtocol { fraction = nil; self.title = String(title) }
-    public init<V>(value: V?, total: V = 1.0) where Label == EmptyView, V: BinaryFloatingPoint { fraction = value.map { Double($0 / total) }; title = nil }
-    public init<S, V>(_ title: S, value: V?, total: V = 1.0) where Label == Text, S: StringProtocol, V: BinaryFloatingPoint {
+}
+extension ProgressView {
+    public init<V>(value: V?, total: V = 1.0) where Label == EmptyView, CurrentValueLabel == EmptyView, V: BinaryFloatingPoint {
+        fraction = value.map { Double($0 / total) }; title = nil
+    }
+    public init<V>(_ titleKey: LocalizedStringKey, value: V?, total: V = 1.0) where Label == Text, CurrentValueLabel == EmptyView, V: BinaryFloatingPoint {
+        fraction = value.map { Double($0 / total) }; title = Text(titleKey)._mwPlain
+    }
+    @_disfavoredOverload public init<S, V>(_ title: S, value: V?, total: V = 1.0) where Label == Text, CurrentValueLabel == EmptyView, S: StringProtocol, V: BinaryFloatingPoint {
         fraction = value.map { Double($0 / total) }; self.title = String(title)
     }
 }
@@ -771,6 +780,7 @@ extension View {
 public struct List<SelectionValue, Content>: View where SelectionValue: Hashable, Content: View {
     let content: Content
     let selection: Binding<SelectionValue?>?
+    var multi: Binding<Set<SelectionValue>>? = nil
     public typealias Body = Never
     public var body: Never { _primitive("List") }
 }
@@ -787,6 +797,8 @@ extension List where SelectionValue == Never {
 }
 extension List {
     public init(selection: Binding<SelectionValue?>?, @ViewBuilder content: () -> Content) { self.content = content(); self.selection = selection }
+    /// ponytail: a click selects one row (no shift or command-click ranges)
+    public init(selection: Binding<Set<SelectionValue>>?, @ViewBuilder content: () -> Content) { self.content = content(); self.selection = nil; multi = selection }
 }
 extension List: _MWResolvable {
     func _mwNodes(_ c: _MWContext) -> [_MWNode] {
@@ -800,7 +812,7 @@ extension List: _MWResolvable {
             return f
         }
         let stack = _MWStackNode(.vertical, spacing: 0, cross: Alignment(horizontal: .leading, vertical: .center), rows)
-        let sel = selection
+        let sel = selection, multi = multi
         if let s = sel {
             for r in rows where r.tag != nil {
                 let tag = r.tag!
@@ -809,8 +821,9 @@ extension List: _MWResolvable {
                 }
             }
         }
+        if let m = multi { for r in rows { if let t = r.tag?.base as? SelectionValue, m.wrappedValue.contains(t) { r.traits["selected"] = true } } }
         let scroll = _MWScrollNode(stack, axes: .vertical, key: c.path, host: c.host)
-        let list = _MWListNode([scroll], selection: { tag in if let t = tag?.base as? SelectionValue { sel?.wrappedValue = t } }, rows: rows)
+        let list = _MWListNode([scroll], selection: { tag in if let t = tag?.base as? SelectionValue { sel?.wrappedValue = t; multi?.wrappedValue = [t] } }, rows: rows)
         return [list]
     }
 }
@@ -856,6 +869,7 @@ extension View { public func formStyle<S>(_ style: S) -> some View where S: Form
 
 public struct Section<Parent, Content, Footer> {
     let header: Parent, content: Content, footer: Footer
+    var isExpanded: Binding<Bool>? = nil   // a collapsible section (ponytail: no disclosure triangle to click)
 }
 extension Section: View where Parent: View, Content: View, Footer: View {
     public typealias Body = Never
@@ -864,6 +878,11 @@ extension Section: View where Parent: View, Content: View, Footer: View {
 }
 extension Section where Parent: View, Content: View, Footer == EmptyView {
     public init(header: Parent, @ViewBuilder content: () -> Content) { self.init(header: header, footer: EmptyView(), content: content) }
+}
+extension Section where Parent: View, Content: View, Footer == EmptyView {
+    public init(isExpanded: Binding<Bool>, @ViewBuilder content: () -> Content, @ViewBuilder header: () -> Parent) {
+        self.init(header: header(), footer: EmptyView(), content: content); self.isExpanded = isExpanded
+    }
 }
 extension Section where Parent == EmptyView, Content: View, Footer: View {
     public init(footer: Footer, @ViewBuilder content: () -> Content) { self.init(header: EmptyView(), footer: footer, content: content) }
@@ -874,11 +893,18 @@ extension Section where Parent == EmptyView, Content: View, Footer == EmptyView 
 extension Section where Parent == Text, Content: View, Footer == EmptyView {
     public init<S>(_ title: S, @ViewBuilder content: () -> Content) where S: StringProtocol { self.init(header: Text(title), footer: EmptyView(), content: content) }
     public init(_ titleKey: LocalizedStringKey, @ViewBuilder content: () -> Content) { self.init(header: Text(titleKey), footer: EmptyView(), content: content) }
+    public init(_ titleKey: LocalizedStringKey, isExpanded: Binding<Bool>, @ViewBuilder content: () -> Content) {
+        self.init(header: Text(titleKey), footer: EmptyView(), content: content); self.isExpanded = isExpanded
+    }
+    @_disfavoredOverload public init<S>(_ title: S, isExpanded: Binding<Bool>, @ViewBuilder content: () -> Content) where S: StringProtocol {
+        self.init(header: Text(title), footer: EmptyView(), content: content); self.isExpanded = isExpanded
+    }
 }
 extension Section: _MWResolvable where Parent: View, Content: View, Footer: View {
     func _mwNodes(_ c: _MWContext) -> [_MWNode] {
         var e = c.env; e.foregroundColor = .secondary; e.font = .system(size: 11, weight: .bold)
         let h = _mwResolve(header, c.child("h").with(env: e))
+        if isExpanded?.wrappedValue == false { return h }
         return h + _mwResolve(content, c.child("c")) + _mwResolve(footer, c.child("f").with(env: e))
     }
 }
