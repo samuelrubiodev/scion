@@ -507,10 +507,13 @@ id objc_initWeak(id *loc, id obj) { *loc = 0; return objc_storeWeak(loc, obj); }
 id objc_initWeakOrNil(id *loc, id obj) { return objc_initWeak(loc, obj); }
 id objc_storeWeakOrNil(id *loc, id obj) { return objc_storeWeak(loc, obj); }
 void objc_destroyWeak(id *loc) { objc_storeWeak(loc, 0); }
+/* through the object's own -retainWeakReference when it has one: a Swift object keeps its count itself, and a count
+   taken in the root's table here would be released from Swift's (freeing the object one release early) */
+static SEL s_retainWeak; BOOL class_respondsToSelector(Class c, SEL s);
 id objc_loadWeakRetained(id *loc) {
     pthread_mutex_lock(&weaklock);
     id o = *loc;
-    if (o && !_scion_objc_rootTryRetain(o)) o = 0;
+    if (o && !(class_respondsToSelector(o->isa, s_retainWeak) ? ((BOOL (*)(id, SEL))objc_msgSend)(o, s_retainWeak) : _scion_objc_rootTryRetain(o))) o = 0;
     pthread_mutex_unlock(&weaklock);
     return o;
 }
@@ -1147,7 +1150,7 @@ static void runtime_init(void) {
     rt_inited = 1;
     _scion_objc_cache_init();
     pthread_key_create(&pool_key, pool_dtor);
-    s_retain = S("retain"); s_release = S("release"); s_autorelease = S("autorelease"); s_dealloc = S("dealloc");
+    s_retainWeak = S("retainWeakReference"); s_retain = S("retain"); s_release = S("release"); s_autorelease = S("autorelease"); s_dealloc = S("dealloc");
     s_alloc = S("alloc"); s_init = S("init"); s_new = S("new"); s_copy = S("copy"); s_class = S("class");
     s_isKindOfClass = S("isKindOfClass:"); s_respondsToSelector = S("respondsToSelector:"); s_self = S("self");
     static const struct Block_callbacks_RR rr = {sizeof rr, block_retain_obj, block_release_obj, 0};
