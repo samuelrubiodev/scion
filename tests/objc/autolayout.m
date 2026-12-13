@@ -435,10 +435,9 @@ int main(void) {
                     CHECK(ephemeral.isReleasedWhenClosed == YES);
                     [ephemeral makeKeyAndOrderFront:nil];
                     CHECK(ephemeral.isVisible == YES);
-                    /* Transfer creation ownership to close (standard AppKit MRC semantics for releasedWhenClosed=YES) */
-                    void *raw = (__bridge_retained void *)ephemeral;
-                    [(__bridge TrackedWindow *)raw close];
-                    [(__bridge TrackedWindow *)raw close]; /* second close must not over-release */
+                    /* Under ARC, close does not release the caller's ownership (avoids double-free; #61) */
+                    [ephemeral close];
+                    [ephemeral close]; /* second close must not over-release */
                 }
             }
             CHECK(g_trackedDeallocs == baseDeallocs + ephemeralCount);
