@@ -668,11 +668,11 @@ NSString *const NSStreamFileCurrentOffsetKey = @"NSStreamFileCurrentOffsetKey", 
 @end
 @implementation NSOutputStream { NSMutableData *_mem; NSString *_path; BOOL _append; NSStreamStatus _status; uint8_t *_buf; NSUInteger _cap, _len; }
 + (instancetype)outputStreamToMemory { return [[[self alloc] initToMemory] autorelease]; }
-+ (instancetype)outputStreamToFileAtPath:(NSString *)p append:(BOOL)a { return [[[self alloc] initToFileAtPath:p append:a] autorelease]; }
++ (instancetype)outputStreamToFileAtPath:(NSString *)p append:(BOOL)a { return [[[self alloc] initWithFileAtPath:p append:a] autorelease]; }
 + (instancetype)outputStreamWithURL:(NSURL *)u append:(BOOL)a { return [[[self alloc] initWithURL:u append:a] autorelease]; }
 - (instancetype)initToMemory { _mem = [[NSMutableData alloc] init]; return self; }
-- (instancetype)initToFileAtPath:(NSString *)p append:(BOOL)a { _path = [p copy]; _append = a; _mem = [[NSMutableData alloc] init]; return self; }
-- (instancetype)initWithURL:(NSURL *)u append:(BOOL)a { return [self initToFileAtPath:[u path] append:a]; }
+- (instancetype)initWithFileAtPath:(NSString *)p append:(BOOL)a { _path = [p copy]; _append = a; _mem = [[NSMutableData alloc] init]; return self; }
+- (instancetype)initWithURL:(NSURL *)u append:(BOOL)a { return [self initWithFileAtPath:[u path] append:a]; }
 - (instancetype)initToBuffer:(uint8_t *)b capacity:(NSUInteger)c { _buf = b; _cap = c; return self; }
 - (void)dealloc { [_mem release]; [_path release]; [super dealloc]; }
 - (void)open {
@@ -1646,6 +1646,24 @@ NSRange NSUnionRange(NSRange a, NSRange b) {
     NSUInteger s = a.location < b.location ? a.location : b.location, e = NSMaxRange(a) > NSMaxRange(b) ? NSMaxRange(a) : NSMaxRange(b);
     return NSMakeRange(s, e - s);
 }
+
+/* ======================================================================= NSItemProvider (drag and drop data) */
+@implementation NSItemProvider { id _object; NSString *_name; }
+- (instancetype)initWithObject:(id)o { if ((self = [super init])) _object = [o retain]; return self; }
+- (instancetype)initWithContentsOfURL:(NSURL *)u {
+    if (!u) { [self release]; return nil; }
+    self = [self initWithObject:u]; _name = [[[u lastPathComponent] stringByDeletingPathExtension] copy]; return self;
+}
+- (void)dealloc { [_object release]; [_name release]; [super dealloc]; }
+- (id)copyWithZone:(NSZone *)z { return [self retain]; }
+- (NSString *)suggestedName { return _name; }
+- (void)setSuggestedName:(NSString *)n { [_name release]; _name = [n copy]; }
+- (NSArray<NSString *> *)registeredTypeIdentifiers {
+    if ([_object isKindOfClass:[NSURL class]]) return @[[_object isFileURL] ? @"public.file-url" : @"public.url"];
+    if ([_object isKindOfClass:[NSString class]]) return @[@"public.utf8-plain-text"];
+    return _object ? @[@"public.data"] : @[];
+}
+@end
 
 /* ======================================================================= NSFileWrapper (regular files and folders) */
 @implementation NSFileWrapper { NSData *_data; NSMutableDictionary *_children; NSString *_filename, *_preferred; NSDictionary *_attrs; }
