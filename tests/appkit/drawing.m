@@ -6,6 +6,11 @@
 #import <UserNotifications/UserNotifications.h>
 #include <stdio.h>
 #include <math.h>
+@protocol MWKeyframes   /* SpriteKit's SKKeyframeSequence, without its header */
+- (id)initWithKeyframeValues:(NSArray *)v times:(NSArray *)t;
+- (id)sampleAtTime:(CGFloat)t;
+- (void)setInterpolationMode:(NSInteger)m;
+@end
 
 static int fails;
 #define CHECK(c, ...) do { if (!(c)) { fails++; printf("FAIL %s:%d: ", __FILE__, __LINE__); printf(__VA_ARGS__); printf("\n"); } } while (0)
@@ -236,6 +241,33 @@ static void offscreen(void) {
     CHECK([ws selectFile:doc inFileViewerRootedAtPath:@""] && mw_workspace_test_last(opened, sizeof opened) && !strcmp(opened, [@"1 " stringByAppendingString:doc].UTF8String),
           "selectFile: shows it in the file manager (%s)", opened);
     [[NSHapticFeedbackManager defaultPerformer] performFeedbackPattern:NSHapticFeedbackPatternGeneric performanceTime:NSHapticFeedbackPerformanceTimeNow];
+    // IOKit: an empty registry, real power sources; CoreBluetooth unsupported; SKKeyframeSequence interpolates
+    {
+        extern CFMutableDictionaryRef IOServiceMatching(const char *); extern uint32_t IOServiceGetMatchingService(uint32_t, CFDictionaryRef);
+        extern CFTypeRef IOPSCopyPowerSourcesInfo(void); extern CFArrayRef IOPSCopyPowerSourcesList(CFTypeRef);
+        NSDictionary *m = (__bridge NSDictionary *)IOServiceMatching("AppleSMC");
+        CHECK([m[@"IOProviderClass"] isEqual:@"AppleSMC"], "IOServiceMatching");
+        CHECK(IOServiceGetMatchingService(0, (__bridge_retained CFDictionaryRef)m) == 0, "no AppleSMC service");
+        CFTypeRef blob = IOPSCopyPowerSourcesInfo();
+        NSArray *ps = (__bridge_transfer NSArray *)IOPSCopyPowerSourcesList(blob);
+        CFRelease(blob);
+        CHECK([ps isKindOfClass:[NSArray class]] && (ps.count == 0 || [ps[0][@"Current Capacity"] intValue] <= 100), "power sources (%lu)", (unsigned long)ps.count);
+        id uuid = [NSClassFromString(@"CBUUID") performSelector:@selector(UUIDWithString:) withObject:@"0x180F"];
+        CHECK([[uuid UUIDString] isEqual:@"180F"], "CBUUID (%s)", [[uuid UUIDString] UTF8String]);
+        id<MWKeyframes> seq = [(id<MWKeyframes>)[NSClassFromString(@"SKKeyframeSequence") alloc] initWithKeyframeValues:@[@0, @10, @20] times:@[@0, @1, @2]];
+        double mid = [[seq sampleAtTime:0.5] doubleValue], spline;
+        [seq setInterpolationMode:2];
+        spline = [[seq sampleAtTime:1.5] doubleValue];
+        CHECK(fabs(mid - 5) < 1e-9 && fabs(spline - 15) < 1e-9 && [[seq sampleAtTime:9] intValue] == 20, "SKKeyframeSequence (%g %g)", mid, spline);
+    }
+    {
+        NSMenu *m = [[NSMenu alloc] initWithTitle:@"m"];
+        NSAppearance *aqua = [NSAppearance appearanceNamed:NSAppearanceNameAqua];
+        m.appearance = aqua;
+        CHECK(m.appearance == aqua && m.effectiveAppearance == aqua, "NSMenu keeps its appearance");
+        [m addItemWithTitle:@"One" action:nil keyEquivalent:@""]; [m addItem:[NSMenuItem separatorItem]]; [m addItemWithTitle:@"Two" action:nil keyEquivalent:@""];
+        CHECK(m.size.height > 44 && m.size.width >= 100, "NSMenu size (%g x %g)", m.size.width, m.size.height);
+    }
     // NSBezierPath
     NSBezierPath *o = [NSBezierPath bezierPathWithOvalInRect:NSMakeRect(0, 0, 10, 10)];
     CHECK([o containsPoint:NSMakePoint(5, 5)] && ![o containsPoint:NSMakePoint(0.5, 0.5)], "NSBezierPath containsPoint");

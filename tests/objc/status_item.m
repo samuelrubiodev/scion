@@ -26,7 +26,8 @@
     _pop.title = @"popover";
     [_pop setFrameTopLeftPoint:NSMakePoint(NSMidX(r) - 100, NSMinY(r) - 2)];   /* under the icon, as on a Mac */
     [_pop orderFront:nil];
-    BOOL onScreen = NSContainsRect([NSScreen mainScreen].frame, _pop.frame);
+    BOOL onScreen = NSContainsRect([NSScreen mainScreen].frame, _pop.frame)
+                 && (_item.button.window.occlusionState & NSWindowOcclusionStateVisible);   /* the item's window counts as shown */
     _pop.title = onScreen ? @"popover inside" : @"popover OUTSIDE";   /* SCION_TEST_GUI reports the titles */
     printf("STATUS: click, window %s\n", onScreen ? "on screen" : "OFF screen");
     if (!onScreen) printf("  icon %s, window %s, screen %s\n", [NSStringFromRect(r) UTF8String], [NSStringFromRect(_pop.frame) UTF8String], [NSStringFromRect([NSScreen mainScreen].frame) UTF8String]);

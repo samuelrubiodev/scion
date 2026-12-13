@@ -92,6 +92,18 @@ int main(int argc, char **argv) {
         [t waitUntilExit];
         CHECK([got isEqualToString:@"line 0\nline 1\nline 2\n"]);
 
+        /* output read in the background, announced by a notification on the main thread */
+        t = task(@[@"lines"]); out = [NSPipe pipe]; t.standardOutput = out;
+        __block NSData *all = nil;
+        id tok = [NSNotificationCenter.defaultCenter addObserverForName:NSFileHandleReadToEndOfFileCompletionNotification object:out.fileHandleForReading
+                                                                   queue:nil usingBlock:^(NSNotification *n) { all = n.userInfo[NSFileHandleNotificationDataItem]; }];
+        [out.fileHandleForReading readToEndOfFileInBackgroundAndNotify];
+        [t launch];
+        for (int i = 0; i < 200 && !all; i++) [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.1]];
+        [NSNotificationCenter.defaultCenter removeObserver:tok];
+        [t waitUntilExit];
+        CHECK([text(all) isEqualToString:@"line 0\nline 1\nline 2\n"]);
+
         /* terminate; a program that is not there */
         t = task(@[@"sleep"]);
         [t launch];
