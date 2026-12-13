@@ -636,4 +636,10 @@ extension _KeyValueCodingAndObserving {
                                                                  indexes: c[.indexesKey] as? IndexSet, isPrior: (c[.notificationIsPriorKey] as? Bool) ?? false))
         }
     }
+    public func willChangeValue<Value>(for keyPath: __owned KeyPath<Self, Value>) {
+        (self as! NSObject).willChangeValue(forKey: keyPath._kvcKeyPathString!)
+    }
+    public func didChangeValue<Value>(for keyPath: __owned KeyPath<Self, Value>) {
+        (self as! NSObject).didChangeValue(forKey: keyPath._kvcKeyPathString!)
+    }
 }
