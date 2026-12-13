@@ -121,10 +121,10 @@ jobs:
 
       - name: Build SwiftUI
         run: |
-          ONLY=SwiftUI bash src/build_swiftui.sh || { tail -n 60 out/swift-build/frameworks/*.log; exit 1; }
+          ONLY="Symbols UniformTypeIdentifiers SwiftUI Charts" bash src/build_swiftui.sh || { tail -n 60 out/swift-build/frameworks/*.log; exit 1; }
 
       - name: Check SwiftUI's symbols against Apple's (tests/swift/swiftui-abi.txt)
-        run: bash tests/swift/abi.sh
+        run: bash tests/swift/abi.sh && bash tests/swift/abi.sh bin/lib/Charts.dylib tests/swift/charts-abi.txt
 
       - name: Build the tests
         run: bash tests/build.sh
@@ -142,11 +142,36 @@ jobs:
           bash tests/run.sh Swift
           bash tests/run.sh Combine
 
+      # Real SwiftUI apps (tests/apps/fetch.sh) on the native host: what they print and the imports Scion lacks for them.
+      # A report, not a test yet.
+      - name: Real SwiftUI apps (report)
+        continue-on-error: true
+        run: |
+          set +e
+          bash tests/apps/fetch.sh >/dev/null
+          [ -n "$DISPLAY" ] || { pgrep -f "Xvfb :88" >/dev/null || (Xvfb :88 -screen 0 1280x1024x24 -nolisten tcp >/dev/null 2>&1 &); sleep 2; export DISPLAY=:88; }
+          for app in PureMac; do for arch in arm64 x86_64; do
+            echo "::group::$app ($arch)"
+            SCION_ARCH=$arch SCION_TRACE=1 SCION_TEST_GUI=20 SCION_THREAD_DUMP=60 timeout 180 bin/scion "out/tests/apps/$app.app" > out/app.txt 2>&1; echo "exit $?"
+            grep -v '^\[scion\]' out/app.txt | tail -n 120
+            grep 'unimplemented import' out/app.txt | sed 's/.*import: //' | sort -u > out/missing.txt
+            echo "$(wc -l < out/missing.txt) unimplemented imports:"; cat out/missing.txt
+            grep 'unimplemented weak import' out/app.txt | sed 's/.*: //' | sort -u > out/weak.txt
+            echo "$(wc -l < out/weak.txt) weak imports bound to NULL:"; cat out/weak.txt
+            echo "::endgroup::"
+          done; done
+
+      # the real SwiftUI apps that already run (fetched by the report above; a missing app is skipped)
+      - name: Real SwiftUI apps
+        run: |
+          export SCION="$PWD/bin/scion"
+          bash tests/run.sh Whisky
+
       - name: Keep the Swift libraries and test programs
         if: always()
         run: |
           mkdir -p swift-out/lib swift-out/tests
-          cp bin/lib/SwiftUI.dylib bin/lib/Combine.dylib swift-out/lib/ 2>/dev/null || true
+          cp bin/lib/SwiftUI.dylib bin/lib/Combine.dylib bin/lib/Symbols.dylib bin/lib/UniformTypeIdentifiers.dylib bin/lib/Charts.dylib swift-out/lib/ 2>/dev/null || true
           cp out/tests/swift_* swift-out/tests/ 2>/dev/null || true
           tar cf swift-out.tar swift-out
       - uses: actions/upload-artifact@v7

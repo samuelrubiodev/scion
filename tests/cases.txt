@@ -81,6 +81,9 @@ SwiftUI navigation, grids {arch}   | NAVIGATION OK        | 0   | - | swift_navi
 SwiftUI animations {arch}          | ANIMATION OK         | 0   | - | swift_animation_{arch}
 SwiftUI custom layouts {arch}      | LAYOUT OK            | 0   | - | swift_layout_{arch}
 SwiftUI toolbars {arch}            | TOOLBAR OK           | 0   | - | swift_toolbar_{arch}
+SwiftUI forms {arch}               | FORMS OK             | 0   | - | swift_forms_{arch}
+SwiftUI tables, formats {arch}     | TABLES OK            | 0   | - | swift_tables_{arch}
+Swift Charts {arch}                | CHARTS OK            | 0   | - | swift_charts_{arch}
 SwiftUI phases, keyframes {arch}   | KEYFRAMES OK         | 0   | - | swift_keyframes_{arch}
 SwiftUI transitions {arch}         | TRANSITIONS OK       | 0   | - | swift_transitions_{arch}
 SwiftUI animatable shapes {arch}   | SHAPES OK            | 0   | - | swift_shapes_{arch}
@@ -110,3 +113,4 @@ Itsycal: icon and calendar (arm64) | APP OK: 1 visible windows ""; documents: 0;
 images from Assets.car {arch}      | CATALOG OK           | 0   | - | asset_catalog2_{arch} apps/Itsycal.app
 Reminders MenuBar: SwiftUI popover (x86_64) | APP OK: 1 visible windows ""; documents: 0; icons: 1 ( | 0   | SCION_TEST_CLICK=6 SCION_TEST_GUI=14 | "apps/Reminders MenuBar.app"
 Reminders MenuBar: SwiftUI popover (arm64) | APP OK: 1 visible windows ""; documents: 0; icons: 1 ( | 0   | SCION_ARCH=arm64 SCION_TEST_CLICK=40 SCION_TEST_GUI=70 | "apps/Reminders MenuBar.app"
+Whisky: SwiftUI window (arm64)   | APP OK: 1 visible windows "Whisky"; documents: 0 | 0 | SCION_ARCH=arm64 SCION_TEST_GUI=40 | apps/Whisky.app

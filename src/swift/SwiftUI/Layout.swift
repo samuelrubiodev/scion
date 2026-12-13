@@ -640,12 +640,8 @@ extension View {
         overlay(Rectangle().strokeBorder(content, lineWidth: width))
     }
     public func foregroundColor(_ color: Color?) -> some View { environment(\.foregroundColor, color) }
-    public func foregroundStyle<S>(_ style: S) -> some View where S: ShapeStyle {
-        transformEnvironment(\.foregroundColor) { c in
-            if let col = style as? Color { c = col } else if let p = style as? _MWPaint { let ns = p._mwColor(EnvironmentValues()); c = Color(ns) }
-        }
-    }
-    public func tint(_ tint: Color?) -> some View { self }
+    @inlinable public func foregroundStyle<S>(_ style: S) -> some View where S: ShapeStyle { modifier(_ForegroundStyleModifier(style: style)) }
+    @inlinable @_disfavoredOverload public func tint(_ tint: Color?) -> some View { environment(\.tintColor, tint) }
     public func accentColor(_ accentColor: Color?) -> some View { self }
     public func font(_ font: Font?) -> some View { environment(\.font, font) }
     public func fontWeight(_ weight: Font.Weight?) -> some View { transformEnvironment(\.font) { f in if let w = weight { f = (f ?? .body).weight(w) } } }
@@ -788,5 +784,15 @@ extension SubscriptionView: _MWResolvable {
     func _mwNodes(_ c: _MWContext) -> [_MWNode] {
         c.host.subscribe(c.path, publisher, action)
         return _mwResolve(content, c.child("sv"))
+    }
+}
+@frozen public struct _ForegroundStyleModifier<Style>: ViewModifier, _MWModifier where Style: ShapeStyle {
+    public var style: Style
+    @inlinable public init(style: Style) { self.style = style }
+    public typealias Body = Never
+    func _mwModify(_ c: _MWContext, _ content: @escaping (_MWContext) -> [_MWNode]) -> [_MWNode] {
+        var e = c.env
+        if let col = style as? Color { e.foregroundColor = col } else if let p = style as? _MWPaint { e.foregroundColor = Color(p._mwColor(EnvironmentValues())) }
+        return content(c.with(env: e))
     }
 }

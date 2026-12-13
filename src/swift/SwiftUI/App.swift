@@ -59,12 +59,20 @@ func _mwCollectScene<S: Scene>(_ s: S, _ l: _MWSceneList) {
 
 public struct WindowGroup<Content>: Scene, _MWScene where Content: View {
     let title: String, content: () -> Content
-    public init(@ViewBuilder content: @escaping () -> Content) { title = ""; self.content = content }
-    public init(_ title: Text, @ViewBuilder content: @escaping () -> Content) { self.title = title._mwPlain; self.content = content }
-    public init(_ titleKey: LocalizedStringKey, @ViewBuilder content: @escaping () -> Content) { title = Text(titleKey)._mwPlain; self.content = content }
-    public init<S>(_ title: S, @ViewBuilder content: @escaping () -> Content) where S: StringProtocol { self.title = String(title); self.content = content }
-    public init(id: String, @ViewBuilder content: @escaping () -> Content) { title = ""; self.content = content }
-    public init<S>(_ title: S, id: String, @ViewBuilder content: @escaping () -> Content) where S: StringProtocol { self.title = String(title); self.content = content }
+    // (Apple's content closures do not escape: the content is built once, with the scene)
+    public init(@ViewBuilder content: () -> Content) { self.init(title: "", content()) }
+    @_disfavoredOverload public init(_ title: Text, @ViewBuilder content: () -> Content) { self.init(title: title._mwPlain, content()) }
+    public init(_ titleKey: LocalizedStringKey, @ViewBuilder content: () -> Content) { self.init(title: Text(titleKey)._mwPlain, content()) }
+    @_disfavoredOverload public init<S>(_ title: S, @ViewBuilder content: () -> Content) where S: StringProtocol { self.init(title: String(title), content()) }
+    public init(id: String, @ViewBuilder content: () -> Content) { self.init(title: "", content()) }
+    @_disfavoredOverload public init(_ title: Text, id: String, @ViewBuilder content: () -> Content) { self.init(title: title._mwPlain, content()) }
+    public init(_ titleKey: LocalizedStringKey, id: String, @ViewBuilder content: () -> Content) { self.init(title: Text(titleKey)._mwPlain, content()) }
+    @_disfavoredOverload public init<S>(_ title: S, id: String, @ViewBuilder content: () -> Content) where S: StringProtocol { self.init(title: String(title), content()) }
+    init(title: String, _ c: Content) { self.title = title; content = { c } }
+    /// (macOS 14.5: what apps compiled against it call when the OS is new enough; the content is built per window)
+    @usableFromInline internal init(id: String? = nil, title: Text? = nil, @ViewBuilder lazyContent: @escaping () -> Content) {
+        self.title = title?._mwPlain ?? ""; content = lazyContent
+    }
     public typealias Body = Never
     public var body: Never { _primitive("WindowGroup") }
     func _mwCollect(_ l: _MWSceneList) { let c = content; l.windows.append((title, 0, { AnyView(c()) })) }
@@ -156,18 +164,19 @@ extension Commands {
 }
 extension Never: Commands {}
 @resultBuilder public struct CommandsBuilder {
-    public static func buildBlock() -> EmptyCommands { EmptyCommands() }
-    public static func buildBlock<C>(_ c: C) -> C where C: Commands { c }
-    @_alwaysEmitIntoClient public static func buildBlock<each C>(_ c: repeat each C) -> _MWTupleCommands<(repeat each C)> where repeat each C: Commands {
-        _MWTupleCommands((repeat each c))
+    @_alwaysEmitIntoClient public static func buildExpression<Content>(_ content: Content) -> Content where Content: Commands { content }
+    @_alwaysEmitIntoClient public static func buildBlock() -> EmptyCommands { EmptyCommands() }
+    @_alwaysEmitIntoClient public static func buildBlock<C>(_ content: C) -> C where C: Commands { content }
+    @_alwaysEmitIntoClient public static func buildBlock<each C>(_ c: repeat each C) -> some Commands where repeat each C: Commands {
+        TupleCommandContent((repeat each c))
     }
 }
-public struct _MWTupleCommands<T>: Commands {
+@usableFromInline internal struct TupleCommandContent<T>: Commands {
     let value: T
-    public init(_ v: T) { value = v }
-    public typealias Body = Never
-    public var body: Never { _primitive("commands") }
-    public func _resolve(into r: inout _ResolvedCommands) {
+    @usableFromInline internal init(_ value: T) { self.value = value }
+    @usableFromInline internal typealias Body = Never
+    @usableFromInline internal var body: Never { _primitive("commands") }
+    @usableFromInline internal func _resolve(into r: inout _ResolvedCommands) {
         for ch in Mirror(reflecting: value).children { (ch.value as? any Commands)?._resolve(into: &r) }
     }
 }

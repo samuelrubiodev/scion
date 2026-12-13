@@ -1549,6 +1549,7 @@ int wmain(int wargc, wchar_t **wargv) {
     *(uint64_t *)g_libsys->syms["_scion_tsd_off"] = 0x1480 + 8 * g_tls_self;
     for (size_t k = 0; k < g_images.size(); k++) prepare_image(g_images[k]);
     if (!g_missing.empty()) for (auto &m : g_missing) TRACE("unimplemented import: %s\n", m.c_str());
+    for (auto &m : g_missing_weak) TRACE("unimplemented weak import (NULL): %s\n", m.c_str());
     if (!main->entry) die("no entry point");
 
     Startup s; s.main = main; s.argc = wargc - 1;

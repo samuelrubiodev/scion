@@ -82,9 +82,10 @@ func _primitive(_ name: String) -> Never { fatalError("\(name) has no body") }
         case falseContent(FalseContent)
     }
     @usableFromInline internal let storage: Storage
-    @usableFromInline internal init(storage: Storage) { self.storage = storage }
+    init(_mwStorage storage: Storage) { self.storage = storage }   // (Apple's init(storage:) is in each conformance)
 }
 extension _ConditionalContent: View where TrueContent: View, FalseContent: View {
+    @usableFromInline internal init(storage: Storage) { self.storage = storage }
     public typealias Body = Never
     public var body: Never { _primitive("_ConditionalContent") }
 }
@@ -182,6 +183,12 @@ extension ForEach: View where Content: View {
     public var body: Never { _primitive("ForEach") }
     public init(_ data: Data, id: KeyPath<Data.Element, ID>, @ViewBuilder content: @escaping (Data.Element) -> Content) {
         self.data = data; self.content = content; idGenerator = { $0[keyPath: id] }
+    }
+}
+extension ForEach {
+    /// for Scion's Charts, whose ForEach of chart content is this ForEach
+    @_spi(Scion) public init(_mwData data: Data, id: @escaping (Data.Element) -> ID, content: @escaping (Data.Element) -> Content) {
+        self.data = data; self.content = content; idGenerator = id
     }
 }
 extension ForEach where ID == Data.Element.ID, Content: View, Data.Element: Identifiable {

@@ -186,6 +186,10 @@ extension Capsule: InsettableShape {
     public var style: StrokeStyle
     @inlinable public init(shape: S, style: StrokeStyle) { self.shape = shape; self.style = style }
     public func path(in rect: CGRect) -> Path { shape.path(in: rect) }
+    public var animatableData: S.AnimatableData {   // (a stroked shape animates as its shape does)
+        get { shape.animatableData }
+        set { shape.animatableData = newValue }
+    }
     public var body: _MWStrokeView<S, ForegroundStyle> { _MWStrokeView(shape: shape, style: ForegroundStyle(), stroke: style) }
 }
 

@@ -115,16 +115,16 @@ extension ToolbarContentBuilder {
     public static func buildIf<Content>(_ content: Content?) -> Content? where Content: ToolbarContent { content }
     public static func buildIf<Content>(_ content: Content?) -> Content? where Content: CustomizableToolbarContent { content }
     public static func buildEither<TrueContent, FalseContent>(first: TrueContent) -> _ConditionalContent<TrueContent, FalseContent> where TrueContent: ToolbarContent, FalseContent: ToolbarContent {
-        _ConditionalContent(storage: .trueContent(first))
+        _ConditionalContent(_mwStorage: .trueContent(first))
     }
     public static func buildEither<TrueContent, FalseContent>(first: TrueContent) -> _ConditionalContent<TrueContent, FalseContent> where TrueContent: CustomizableToolbarContent, FalseContent: CustomizableToolbarContent {
-        _ConditionalContent(storage: .trueContent(first))
+        _ConditionalContent(_mwStorage: .trueContent(first))
     }
     public static func buildEither<TrueContent, FalseContent>(second: FalseContent) -> _ConditionalContent<TrueContent, FalseContent> where TrueContent: ToolbarContent, FalseContent: ToolbarContent {
-        _ConditionalContent(storage: .falseContent(second))
+        _ConditionalContent(_mwStorage: .falseContent(second))
     }
     public static func buildEither<TrueContent, FalseContent>(second: FalseContent) -> _ConditionalContent<TrueContent, FalseContent> where TrueContent: CustomizableToolbarContent, FalseContent: CustomizableToolbarContent {
-        _ConditionalContent(storage: .falseContent(second))
+        _ConditionalContent(_mwStorage: .falseContent(second))
     }
     @_alwaysEmitIntoClient public static func buildLimitedAvailability<Content>(_ content: Content) -> some ToolbarContent where Content: ToolbarContent { content }
     @_alwaysEmitIntoClient public static func buildLimitedAvailability<Content>(_ content: Content) -> some CustomizableToolbarContent where Content: CustomizableToolbarContent { content }

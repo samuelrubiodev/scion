@@ -611,6 +611,15 @@ static HostThread *ht_acquire_by_port(A port) {
     ht_ref(h);
     return h;
 }
+static std::vector<HostThread *> ht_snapshot_all() {
+    std::vector<HostThread *> out;
+    std::lock_guard<std::mutex> l(g_thrmu);
+    out.reserve(g_threads.size());
+    for (HostThread *h : g_threads) {
+        if (h && h->state != THR_NEW && h->state != THR_REAPED) { ht_ref(h); out.push_back(h); }
+    }
+    return out;
+}
 void host_thread_mem_stats(void *out_ptr) {
     MwMemStats *o = (MwMemStats *)out_ptr;
     if (!o) return;
@@ -1309,6 +1318,7 @@ int main(int argc, char **argv) {
     *(uint64_t *)g_libsys->syms["_scion_tsd_off"] = 0;   /* %gs:0 = TSD slot 0 = the struct gthread itself */
     for (size_t k = 0; k < g_images.size(); k++) prepare_image(g_images[k]);
     if (!g_missing.empty()) for (auto &m : g_missing) TRACE("unimplemented import: %s\n", m.c_str());
+    for (auto &m : g_missing_weak) TRACE("unimplemented weak import (NULL): %s\n", m.c_str());
     if (!main->entry) die("no entry point");
 
     Startup s; s.main = main;
@@ -1318,6 +1328,34 @@ int main(int argc, char **argv) {
     s.apple.push_back("executable_path=" + s.argv[0]);
     pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setstacksize(&a, 8 << 20);   /* the main thread's 8 MB, as macOS */
     pthread_t t; if (pthread_create(&t, &a, guest_main, &s)) die("could not start the main thread");
+    /* SCION_THREAD_DUMP=<s> (arm64 guests): every <s> seconds, where each guest thread is (pc, return address and its
+     * frame chain, by image and nearest symbol): for programs that hang or crawl. ponytail: not for x86_64 guests yet */
+    if (const char *e = getenv("SCION_THREAD_DUMP"); e && g_guest_arm) {
+        static unsigned every; every = atoi(e) > 0 ? (unsigned)atoi(e) : 30;
+        pthread_t d;
+        pthread_create(&d, nullptr, [](void *) -> void * {
+            for (unsigned round = 1;; round++) {
+                sleep(every);
+                std::vector<HostThread *> ts = ht_snapshot_all();
+                fprintf(stderr, "scion: thread dump %u (%u s)\n", round, every * round);
+                for (HostThread *h : ts) {
+                    if (!h->os_exited.load(std::memory_order_acquire) && h->gt) {
+                        struct darm_state st{}; bool hc = false; uint64_t cb = 0, code = 0;
+                        bool stopped = arm64_thread_peek(h->gt, &st, &hc, &cb, &code);
+                        fprintf(stderr, " thread %u%s: x0 %llx x1 %llx x2 %llx, %llu slow accesses, %llu instructions compiled\n", h->slot,
+                                !stopped ? " (does not stop: in host code; registers as it last left translated code)" : hc ? " (waiting in the host)" : "",
+                                (unsigned long long)st.x[0], (unsigned long long)st.x[1], (unsigned long long)st.x[2], (unsigned long long)cb, (unsigned long long)code);
+                        print_guest_addr("lr", st.lr);
+                        guest_backtrace(st.pc, st.fp);
+                    }
+                    ht_unref(h);
+                }
+                fflush(stderr);
+            }
+            return nullptr;
+        }, nullptr);
+        pthread_detach(d);
+    }
     pthread_join(t, nullptr);
     return 0;
 }

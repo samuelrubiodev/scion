@@ -234,6 +234,7 @@ bool guest_pc(uint64_t pc) {
 }
 uint64_t g_missing_stub; /* address that reports an unimplemented import if called */
 std::vector<std::string> g_missing;
+std::set<std::string> g_missing_weak; /* weak imports bound to NULL (an app calls them only where the OS is new enough) */
 
 static uint64_t find_export(Image *im, const std::string &name, int depth = 0) {
     if (!im || depth > 8) return 0;
@@ -252,7 +253,7 @@ static uint64_t resolve(Image &im, int ord, const char *name, bool weak = false)
     Image *target = ord > 0 && ord <= (int)im.deps.size() ? im.deps[ord - 1] : ord == 0 ? &im : ord == -1 ? g_main : nullptr;
     if (uint64_t v = find_export(target, name)) return v;
     for (Image *i : g_images) if (i != target) if (uint64_t v = find_export(i, name)) return v;
-    if (weak) return 0; /* weak import not provided: NULL, like dyld */
+    if (weak) { g_missing_weak.insert(name); return 0; } /* weak import not provided: NULL, like dyld */
     g_missing.push_back(name);
     return g_missing_stub;
 }
