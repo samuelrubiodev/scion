@@ -50,6 +50,10 @@ private func _mwResolveNodes<V: View>(_ view: V, _ c: _MWContext) -> [_MWNode] {
     if V.Body.self == Never.self { _mwUnsupported(V.self); return [] }
     var v = view
     _mwBindProperties(&v, c)
+    if let a = v as? any Animatable, !(v is any Shape) {   // (a shape animates in its node)
+        func open<A: Animatable>(_ a: A) -> V { _mwAnimated(a, c) as! V }
+        v = open(a)
+    }
     return _mwResolve(v.body, c.child("b"))
 }
 /// a primitive view scion does not draw yet: said once per type on stderr
@@ -130,6 +134,10 @@ extension ModifiedContent: _MWResolvable where Content: View, Modifier: ViewModi
         // a ViewModifier written by the app: its body(content:) stands for the content
         var m = modifier
         _mwBindProperties(&m, c)
+        if let a = m as? any Animatable {
+            func open<A: Animatable>(_ a: A) -> Modifier { _mwAnimated(a, c) as! Modifier }
+            m = open(a)
+        }
         let mc = c.child("m")
         mc.modifierContent.append({ cc in inner(cc) })
         return _mwResolve(m.body(content: _ViewModifier_Content<Modifier>()), mc)
@@ -530,6 +538,16 @@ final class _MWHostView: NSView {
     var updateAnimation: Animation?
     private(set) var animator: _MWAnimator?
     private var timer: Timer?
+    /// while an update resolves, and until the next: when a view changes next (PhaseAnimator)
+    private(set) var wakeAt: Double?
+    /// a view changes on every frame (a running KeyframeAnimator)
+    var wantsFrames = false
+    /// the paths of the views that change on every frame: an animation leaves their nodes alone
+    var continuous: [String] = []
+    func wake(at t: Double) { wakeAt = min(wakeAt ?? t, t) }
+    private func ensureTimer() {
+        if timer == nil { timer = Timer.scheduledTimer(withTimeInterval: 1.0 / 60, repeats: true) { [weak self] _ in self?.tick() } }
+    }
 
     override init(frame: NSRect) {
         super.init(frame: frame)
@@ -549,19 +567,19 @@ final class _MWHostView: NSView {
         guard let r = resolveRoot else { return }
         usedEmbedded = []
         updateAnimation = pendingAnimation; pendingAnimation = nil
+        wakeAt = nil; wantsFrames = false; continuous = []
         let c = _MWContext(host: self, env: environment, path: "")
         let nodes = r(c)
         let old = root
-        root = nodes.count == 1 ? nodes[0] : _MWStackNode(.vertical, spacing: nil, cross: .center, nodes)
+        root = _mwWithToolbar(nodes.count == 1 ? nodes[0] : _MWStackNode(.vertical, spacing: nil, cross: .center, nodes), c)
         for (k, v) in embedded where !usedEmbedded.contains(k) { v.removeFromSuperview(); embedded[k] = nil }
         let anim = updateAnimation
         updateAnimation = nil
         if let a = anim, let old = old, let new = root {   // from what shows now to the new tree
             animator = _MWAnimator(a.timing, old: old, new: new)
-            if timer == nil {
-                timer = Timer.scheduledTimer(withTimeInterval: 1.0 / 60, repeats: true) { [weak self] _ in self?.tick() }
-            }
+            animator?.skip = continuous
         }
+        if animator != nil || wakeAt != nil || wantsFrames { ensureTimer() }
         layoutNodes()
         needsDisplay = true
         let ideal = idealSize
@@ -598,14 +616,16 @@ final class _MWHostView: NSView {
     /// moves the nodes to where the animation has them now; at its end drops it
     private func applyAnimation() -> Bool {
         guard let a = animator, let root = root else { return false }
-        if a.apply(root, now: _mwNow()) { return true }
+        if a.apply(root, now: _mwNow(), skip: continuous) { return true }
         animator = nil
-        timer?.invalidate(); timer = nil
         needsDisplay = true
         return false
     }
     private func tick() {
-        if !applyAnimation() { timer?.invalidate(); timer = nil }
+        let animating = applyAnimation()
+        let due = wakeAt.map { _mwNow() >= $0 } ?? false
+        if wantsFrames || due { wakeAt = nil; setNeedsUpdate() }   // (the update asks again if it needs to)
+        else if !animating && wakeAt == nil { timer?.invalidate(); timer = nil }
         needsDisplay = true
     }
     override var intrinsicContentSize: NSSize { idealSize }
@@ -647,6 +667,7 @@ func _mwDump(_ n: _MWNode, _ depth: Int = 0) -> String {
     if let a = n as? _MWAlphaNode { s += " alpha=" + f(CGFloat(a.alpha)) }
     if let t = n as? _MWTransformNode { s += " rot=" + f(t.angle * 180 / .pi) + " scale=" + f(t.sx) }
     if let x = n.fx { s += " fx=" + f(x.alpha) + "," + f(x.dx) + "," + f(x.dy) + "," + f(x.sx) }
+    if let m = n as? _MWShapeMixing { s += " shape=" + m.dataDescription }
     if let t = n as? _MWTextNode { s += " \"\(t.string.string)\"" }
     s += "\n"
     for c in n.children { s += _mwDump(c, depth + 1) }
