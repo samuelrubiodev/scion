@@ -120,7 +120,7 @@ These are the big gaps. Each is a good project for a contributor (see [roadmap.m
    export, grouped by library. Zero means dyld can bind everything.
 3. **Trace:** `SCION_TRACE=1` logs loading, binding and every host call; `SCION_TRACE_MSG=1` logs the first send of
    each Objective-C selector to each class. `SCION_TOLERANT=1` turns unknown Objective-C messages into a log line and a
-   zero result instead of an exception, to see how far an app gets.
+   zero result instead of an exception, to see how far the app gets.
 4. **Metal:** `SCION_METAL_INFO=1` shows the GPU and shader compilation details; `SCION_METAL_VALIDATION=1` enables the
    Vulkan validation layer (if installed).
 5. **Open an issue** with the app's name and version, where to get it, the architecture you ran, and the console output.
