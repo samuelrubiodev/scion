@@ -35,6 +35,7 @@ jobs:
       - uses: actions/upload-artifact@v7
         with:
           name: scion-metal
+          retention-days: 90
           path: |
             bin/scion-metal.dll
             bin/scion-msl.dll
@@ -72,4 +73,5 @@ jobs:
       - uses: actions/upload-artifact@v7
         with:
           name: scion-swift
+          retention-days: 90
           path: swift-lib/
