@@ -48,7 +48,7 @@ BOOL CLLocationCoordinate2DIsValid(CLLocationCoordinate2D c) { return fabs(c.lat
     return [self initWithCoordinate:CLLocationCoordinate2DMake([k decodeDoubleForKey:@"kCLLocationCodingKeyCoordinateLatitude"], [k decodeDoubleForKey:@"kCLLocationCodingKeyCoordinateLongitude"])
                            altitude:[k decodeDoubleForKey:@"kCLLocationCodingKeyAltitude"] horizontalAccuracy:[k decodeDoubleForKey:@"kCLLocationCodingKeyHorizontalAccuracy"]
                    verticalAccuracy:[k decodeDoubleForKey:@"kCLLocationCodingKeyVerticalAccuracy"] course:[k decodeDoubleForKey:@"kCLLocationCodingKeyCourse"]
-                              speed:[k decodeDoubleForKey:@"kCLLocationCodingKeySpeed"] timestamp:[k decodeObjectForKey:@"kCLLocationCodingKeyTimestamp"] ?: [NSDate date]];
+                              speed:[k decodeDoubleForKey:@"kCLLocationCodingKeySpeed"] timestamp:[k decodeObjectOfClass:[NSDate class] forKey:@"kCLLocationCodingKeyTimestamp"] ?: [NSDate date]];
 }
 - (CLLocationCoordinate2D)coordinate { return _c; }
 - (CLLocationDistance)altitude { return _alt; }
