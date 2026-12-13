@@ -39,6 +39,10 @@ extension CGFloat: VectorArithmetic {
     public static func - (a: AnimatablePair, b: AnimatablePair) -> AnimatablePair { AnimatablePair(a.first - b.first, a.second - b.second) }
     public mutating func scale(by rhs: Double) { first.scale(by: rhs); second.scale(by: rhs) }
     public var magnitudeSquared: Double { first.magnitudeSquared + second.magnitudeSquared }
+    @usableFromInline internal subscript() -> (First, Second) {
+        get { (first, second) }
+        set { (first, second) = newValue }
+    }
 }
 
 public protocol Animatable {
@@ -51,6 +55,29 @@ extension Animatable {
 }
 extension Animatable where Self: VectorArithmetic {
     public var animatableData: Self { get { self } set { self = newValue } }
+}
+extension Double: Animatable { public typealias AnimatableData = Double }
+extension CGFloat: Animatable { public typealias AnimatableData = CGFloat }
+extension CGPoint: Animatable {
+    public typealias AnimatableData = AnimatablePair<CGFloat, CGFloat>
+    public var animatableData: CGPoint.AnimatableData {
+        @inlinable get { return .init(x, y) }
+        @inlinable set { (x, y) = newValue[] }
+    }
+}
+extension CGSize: Animatable {
+    public typealias AnimatableData = AnimatablePair<CGFloat, CGFloat>
+    public var animatableData: CGSize.AnimatableData {
+        @inlinable get { return .init(width, height) }
+        @inlinable set { (width, height) = newValue[] }
+    }
+}
+extension CGRect: Animatable {
+    public typealias AnimatableData = AnimatablePair<CGPoint.AnimatableData, CGSize.AnimatableData>
+    public var animatableData: CGRect.AnimatableData {
+        @inlinable get { return .init(origin.animatableData, size.animatableData) }
+        @inlinable set { (origin.animatableData, size.animatableData) = newValue[] }
+    }
 }
 extension Animatable where Self.AnimatableData == EmptyAnimatableData {
     public var animatableData: EmptyAnimatableData { get { EmptyAnimatableData() } set {} }
@@ -205,7 +232,9 @@ extension Shape {
     public func stroke<S>(_ content: S, lineWidth: CGFloat = 1) -> some View where S: ShapeStyle { stroke(content, style: StrokeStyle(lineWidth: lineWidth)) }
     public func stroke(style: StrokeStyle) -> some Shape { _StrokedShape(shape: self, style: style) }
     public func stroke(lineWidth: CGFloat = 1) -> some Shape { stroke(style: StrokeStyle(lineWidth: lineWidth)) }
-    public func trim(from: CGFloat = 0, to: CGFloat = 1) -> some Shape { self }
+    @inlinable public func trim(from startFraction: CGFloat = 0, to endFraction: CGFloat = 1) -> some Shape {
+        return _TrimmedShape(shape: self, startFraction: startFraction, endFraction: endFraction)
+    }
     public func offset(x: CGFloat = 0, y: CGFloat = 0) -> some Shape { _MWOffsetShape(shape: self, dx: x, dy: y) }
 }
 @frozen public struct FillStyle: Equatable {
@@ -225,9 +254,11 @@ extension Shape {
 }
 extension _ShapeView: _MWResolvable {
     func _mwNodes(_ c: _MWContext) -> [_MWNode] {
-        let s = shape, color = _mwColor(style, c.env), eo = fillStyle.isEOFilled
-        if let st = shape as? _MWStroked { return [_MWDrawNode(ideal: nil) { g, r in _mwStroke(g, st._mwPath(r), color, st._mwStyle) }] }
-        return [_MWDrawNode(ideal: nil) { g, r in
+        let color = _mwColor(style, c.env), eo = fillStyle.isEOFilled
+        if shape is _MWStroked {
+            return [_MWShapeNode(shape) { g, r, s in if let st = s as? _MWStroked { _mwStroke(g, st._mwPath(r), color, st._mwStyle) } }]
+        }
+        return [_MWShapeNode(shape) { g, r, s in
             CGContextSaveGState(g)
             CGContextAddPath(g, s.path(in: r).cgPath)
             CGContextSetFillColorWithColor(g, color.cgColor)
@@ -236,6 +267,26 @@ extension _ShapeView: _MWResolvable {
         }]
     }
 }
+/// a shape's node: drawn with its animatable data where an animation has it (Animation.swift: _MWShapeMixing)
+final class _MWShapeNode<S: Shape>: _MWDrawNode, _MWShapeMixing {
+    let target: S
+    var shown: S
+    init(_ s: S, _ paint: @escaping (CGContext, CGRect, S) -> Void) {
+        target = s; shown = s
+        super.init(ideal: nil, paint: nil)
+        self.paint = { [unowned self] g, r in paint(g, r, self.shown) }
+    }
+    func mix(_ old: _MWNode, _ p: CGFloat) {
+        guard let o = old as? _MWShapeNode<S> else { return }
+        let a = o.shown.animatableData
+        var d = target.animatableData - a
+        d.scale(by: Double(p))
+        var s = target
+        s.animatableData = a + d
+        shown = s
+    }
+    var dataDescription: String { "\(shown.animatableData)" }
+}
 public struct _MWStrokeView<S: Shape, Style: ShapeStyle>: View, _MWResolvable {
     let shape: S, style: Style, stroke: StrokeStyle
     var inset: CGFloat = 0
@@ -243,8 +294,8 @@ public struct _MWStrokeView<S: Shape, Style: ShapeStyle>: View, _MWResolvable {
     public typealias Body = Never
     public var body: Never { _primitive("stroke") }
     func _mwNodes(_ c: _MWContext) -> [_MWNode] {
-        let s = shape, color = _mwColor(style, c.env), st = stroke, ins = inset
-        return [_MWDrawNode(ideal: nil) { g, r in _mwStroke(g, s.path(in: r.insetBy(dx: ins, dy: ins)), color, st) }]
+        let color = _mwColor(style, c.env), st = stroke, ins = inset
+        return [_MWShapeNode(shape) { g, r, s in _mwStroke(g, s.path(in: r.insetBy(dx: ins, dy: ins)), color, st) }]
     }
 }
 func _mwStroke(_ g: CGContext, _ p: Path, _ color: NSColor, _ st: StrokeStyle) {
@@ -273,6 +324,98 @@ struct _MWOffsetShape<S: Shape>: Shape {
     @inlinable public init(cornerSize: CGSize, style: RoundedCornerStyle = .continuous) { self.cornerSize = cornerSize; self.style = style }
     @inlinable public init(cornerRadius: CGFloat, style: RoundedCornerStyle = .continuous) { self.init(cornerSize: CGSize(width: cornerRadius, height: cornerRadius), style: style) }
     public func path(in rect: CGRect) -> Path { Path(roundedRect: rect, cornerSize: cornerSize, style: style) }
+    public typealias AnimatableData = CGSize.AnimatableData
+    public var animatableData: AnimatableData { get { cornerSize.animatableData } set { cornerSize.animatableData = newValue } }
+}
+/// trim(from:to:): the part of the shape's path between two fractions of its length
+@frozen public struct _TrimmedShape<S>: Shape where S: Shape {
+    public var shape: S
+    public var startFraction: CGFloat
+    public var endFraction: CGFloat
+    @inlinable public init(shape: S, startFraction: CGFloat = 0, endFraction: CGFloat = 1) {
+        self.shape = shape; self.startFraction = startFraction; self.endFraction = endFraction
+    }
+    public func path(in rect: CGRect) -> Path { shape.path(in: rect).trimmedPath(from: startFraction, to: endFraction) }
+    public func sizeThatFits(_ proposal: ProposedViewSize) -> CGSize { shape.sizeThatFits(proposal) }
+    public static var role: ShapeRole { S.role }
+    public var layoutDirectionBehavior: LayoutDirectionBehavior { shape.layoutDirectionBehavior }
+    public typealias AnimatableData = AnimatablePair<S.AnimatableData, AnimatablePair<CGFloat, CGFloat>>
+    public var animatableData: AnimatableData {
+        get { AnimatablePair(shape.animatableData, AnimatablePair(startFraction, endFraction)) }
+        set { shape.animatableData = newValue.first; startFraction = newValue.second.first; endFraction = newValue.second.second }
+    }
+}
+extension Path {
+    /// the polylines of the subpaths (curves in 16 steps)
+    func _mwPolylines() -> [[CGPoint]] {
+        let box = _MWPolylines()
+        CGPathApply(cgPath, Unmanaged.passUnretained(box).toOpaque()) { info, e in _MWPolylines.add(info, e) }
+        return box.lines
+    }
+    public func trimmedPath(from: CGFloat, to: CGFloat) -> Path {
+        let a = max(0, min(1, from)), b = max(0, min(1, to))
+        guard b > a else { return Path() }
+        if a == 0 && b == 1 { return self }
+        let lines = _mwPolylines()
+        func dist(_ p: CGPoint, _ q: CGPoint) -> CGFloat { ((q.x - p.x) * (q.x - p.x) + (q.y - p.y) * (q.y - p.y)).squareRoot() }
+        let total = lines.reduce(0) { s, l in s + zip(l, l.dropFirst()).reduce(0) { $0 + dist($1.0, $1.1) } }
+        guard total > 0 else { return Path() }
+        let lo = a * total, hi = b * total
+        var out = Path(), at: CGFloat = 0
+        for l in lines {
+            var drawing = false
+            for (p, q) in zip(l, l.dropFirst()) {
+                let d = dist(p, q), s = at, e = at + d
+                at = e
+                guard e > lo, s < hi, d > 0 else { continue }
+                func point(_ x: CGFloat) -> CGPoint { let t = (x - s) / d; return CGPoint(x: p.x + (q.x - p.x) * t, y: p.y + (q.y - p.y) * t) }
+                if !drawing { out.move(to: point(max(s, lo))); drawing = true }
+                out.addLine(to: point(min(e, hi)))
+            }
+        }
+        return out
+    }
+}
+/// the polylines a path's elements make (CGPathApply)
+final class _MWPolylines {
+    var lines: [[CGPoint]] = []
+    var start = CGPoint.zero
+    static func bezier(_ a: CGPoint, _ c1: CGPoint, _ c2: CGPoint, _ b: CGPoint, _ t: CGFloat) -> CGPoint {
+        let u: CGFloat = 1 - t
+        let w0: CGFloat = u * u * u, w1: CGFloat = 3 * u * u * t, w2: CGFloat = 3 * u * t * t, w3: CGFloat = t * t * t
+        let x: CGFloat = w0 * a.x + w1 * c1.x + w2 * c2.x + w3 * b.x
+        let y: CGFloat = w0 * a.y + w1 * c1.y + w2 * c2.y + w3 * b.y
+        return CGPoint(x: x, y: y)
+    }
+    static func add(_ info: UnsafeMutableRawPointer?, _ e: UnsafePointer<CGPathElement>?) {
+        guard let info = info, let e = e else { return }
+        let b = Unmanaged<_MWPolylines>.fromOpaque(info).takeUnretainedValue()
+        let el = e.pointee
+        let last: CGPoint = b.lines.last?.last ?? b.start
+        if el.type == kCGPathElementMoveToPoint {
+            b.start = el.points[0]
+            b.lines.append([el.points[0]])
+            return
+        }
+        if el.type == kCGPathElementCloseSubpath {
+            if !b.lines.isEmpty { b.lines[b.lines.count - 1].append(b.start) }
+            return
+        }
+        if b.lines.isEmpty { b.lines.append([last]) }
+        if el.type == kCGPathElementAddLineToPoint {
+            b.lines[b.lines.count - 1].append(el.points[0])
+            return
+        }
+        // a quadratic curve is the cubic with both control points 2/3 of the way to its control point
+        let quad = el.type == kCGPathElementAddQuadCurveToPoint
+        let end: CGPoint = quad ? el.points[1] : el.points[2]
+        var c1: CGPoint = el.points[0], c2: CGPoint = quad ? el.points[0] : el.points[1]
+        if quad {
+            c1 = CGPoint(x: last.x + 2 / 3 * (el.points[0].x - last.x), y: last.y + 2 / 3 * (el.points[0].y - last.y))
+            c2 = CGPoint(x: end.x + 2 / 3 * (el.points[0].x - end.x), y: end.y + 2 / 3 * (el.points[0].y - end.y))
+        }
+        for i in 1...16 { b.lines[b.lines.count - 1].append(bezier(last, c1, c2, end, CGFloat(i) / 16)) }
+    }
 }
 @frozen public struct Circle: Shape {
     @inlinable public init() {}

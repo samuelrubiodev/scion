@@ -21,6 +21,8 @@ struct _MWTiming: Hashable {
     var repeats = 1                 // 0: forever
     var autoreverses = false
     var name: String
+    var unit: UnitCurve? = nil      // timingCurve(_: UnitCurve, duration:): the curve instead of p
+    var custom: _MWCustomBox? = nil // Animation(some CustomAnimation): its progress
 
     static func bezier(_ name: String, _ x1: Double, _ y1: Double, _ x2: Double, _ y2: Double, _ d: Double) -> _MWTiming {
         _MWTiming(isSpring: false, duration: max(0, d), p: [x1, y1, x2, y2], name: name)
@@ -35,6 +37,7 @@ struct _MWTiming: Hashable {
     /// the eased progress (0 to 1; a spring overshoots) `elapsed` seconds after the start, and whether it is over
     func progress(_ elapsed: Double) -> (Double, Bool) {
         let e = max(0, elapsed - delay) * speed
+        if let c = custom { return c.progress(e).map { ($0, false) } ?? (1, true) }
         guard duration > 0 else { return (1, elapsed >= delay) }
         let cycle = e / duration
         if repeats > 0 && cycle >= Double(repeats) { return (1, true) }
@@ -44,7 +47,7 @@ struct _MWTiming: Hashable {
         return (ease(f), false)
     }
     /// how long it runs (nil: forever)
-    var total: Double? { repeats == 0 ? nil : delay + duration * Double(repeats) / max(speed, 0.0001) }
+    var total: Double? { repeats == 0 || custom != nil ? nil : delay + duration * Double(repeats) / max(speed, 0.0001) }
     func ease(_ f: Double) -> Double {
         if isSpring {
             let w = p[0], z = p[1], v0 = p[2], t = f * duration
@@ -61,6 +64,7 @@ struct _MWTiming: Hashable {
             }
             return 1 + d
         }
+        if let u = unit { return u.value(at: f) }
         let x1 = p[0], y1 = p[1], x2 = p[2], y2 = p[3]
         if x1 == y1 && x2 == y2 { return f }   // linear
         // the bezier's parameter u where x(u) = f (bisection; x grows with u), then y(u)
@@ -103,6 +107,16 @@ extension Animation {
     public static var easeOut: Animation { easeOut(duration: 0.35) }
     public static func linear(duration: TimeInterval) -> Animation { Animation(.bezier("linear", 0, 0, 1, 1, duration)) }
     public static var linear: Animation { linear(duration: 0.35) }
+    public static func timingCurve(_ curve: UnitCurve, duration: TimeInterval) -> Animation {
+        var t = _MWTiming.bezier("timingCurve", 0, 0, 1, 1, duration); t.unit = curve
+        return Animation(t)
+    }
+    public static func spring(_ spring: Spring, blendDuration: TimeInterval = 0.0) -> Animation {
+        Animation(.spring("spring", omega: spring.omega, zeta: spring.zeta))
+    }
+    public static func interpolatingSpring(_ spring: Spring, initialVelocity: Double = 0.0) -> Animation {
+        Animation(.spring("interpolatingSpring", omega: spring.omega, zeta: spring.zeta, v0: initialVelocity))
+    }
     public static func timingCurve(_ p1x: Double, _ p1y: Double, _ p2x: Double, _ p2y: Double, duration: TimeInterval = 0.35) -> Animation {
         Animation(.bezier("timingCurve", p1x, p1y, p2x, p2y, duration))
     }
@@ -440,6 +454,11 @@ struct _MWAnimValues {
         return r
     }
 }
+/// nodes drawn from animatable data of their own (shapes): mixed with the node of the same view in the old tree
+protocol _MWShapeMixing: AnyObject {
+    func mix(_ old: _MWNode, _ p: CGFloat)
+    var dataDescription: String { get }
+}
 /// nodes with values of their own that animate
 protocol _MWAnimatableNode: AnyObject {
     var animValues: [CGFloat] { get set }
@@ -452,39 +471,74 @@ func _mwNow() -> Double { _mwClockOverride ?? Date().timeIntervalSinceReferenceD
 final class _MWAnimator {
     let timing: _MWTiming
     let start: Double
-    /// what was showing, by view (node id)
-    let from: [String: _MWAnimValues]
+    /// what was showing, by view (node id); for a view that appears with a Transition, its willAppear phase
+    var from: [String: _MWAnimValues]
     /// views that appear (by id) with their insertion effects
     let inserted: [String: [_MWFx]]
+    /// the old tree's shape nodes, by view: animated shapes go from their data to the new one's
+    private var fromShapes: [String: _MWNode] = [:]
+    /// views that appear with a Transition: their phases, resolved at the first layout
+    private var appearing: [(id: String, phases: _MWPhaseResolver)]
     /// views that went away, drawn on top while their removal effects take them out
     let ghosts: [(node: _MWNode, fx: [_MWFx])]
+    /// the nodes of the ghosts with a Transition: from where they were to their didDisappear phase
+    private var leaving: [ObjectIdentifier: (from: _MWAnimValues, to: _MWAnimValues)] = [:]
     /// where the nodes of the current tree end up (after each layout)
     var targets: [ObjectIdentifier: _MWAnimValues] = [:]
+    /// the paths of the views that changed on every frame when it began: it leaves their nodes alone till its end
+    var skip: [String] = []
 
     /// an animation from the tree `old` (as it shows now) to `new` (laid out)
     init(_ timing: _MWTiming, old: _MWNode, new: _MWNode) {
         self.timing = timing
         start = _mwNow()
         var from: [String: _MWAnimValues] = [:]
-        old.all { n in if let id = n.id, from[id] == nil { from[id] = _MWAnimValues(n) } }
+        var fromShapes: [String: _MWNode] = [:]
+        old.all { n in
+            if let id = n.id, from[id] == nil { from[id] = _MWAnimValues(n) }
+            if let id = n.id, n is _MWShapeMixing, fromShapes[id] == nil { fromShapes[id] = n }
+        }
         var ids = Set<String>()
         new.all { n in if let id = n.id { ids.insert(id) } }
         var ghosts: [(node: _MWNode, fx: [_MWFx])] = []
+        var leaving: [ObjectIdentifier: (from: _MWAnimValues, to: _MWAnimValues)] = [:]
         func gone(_ n: _MWNode) {
-            if let id = n.id, !ids.contains(id) { n.fx = nil; ghosts.append((n, _mwTransition(n).removal)); return }
-            n.children.forEach(gone)
+            guard let id = n.id, !ids.contains(id) else { n.children.forEach(gone); return }
+            n.fx = nil
+            if let phases = _mwPhaseResolver(n), let alt = phases.resolve(.didDisappear).first {
+                // a Transition: the view at its didDisappear phase, where it was
+                alt.place(n.frame)
+                var to: [String: _MWAnimValues] = [:]
+                alt.all { a in if let aid = a.id, to[aid] == nil { to[aid] = _MWAnimValues(a) } }
+                n.all { g in if let gid = g.id, let t = to[gid] { leaving[ObjectIdentifier(g)] = (_MWAnimValues(g), t) } }
+                ghosts.append((n, []))
+            } else {
+                ghosts.append((n, _mwTransition(n).removal))
+            }
         }
         gone(old)
-        var inserted: [String: [_MWFx]] = [:]
+        var inserted: [String: [_MWFx]] = [:], appearing: [(id: String, phases: _MWPhaseResolver)] = []
         func came(_ n: _MWNode) {
-            if let id = n.id, from[id] == nil { inserted[id] = _mwTransition(n).insertion; return }
-            n.children.forEach(came)
+            guard let id = n.id, from[id] == nil else { n.children.forEach(came); return }
+            if let phases = _mwPhaseResolver(n) { appearing.append((id, phases)) } else { inserted[id] = _mwTransition(n).insertion }
         }
         came(new)
-        self.from = from; self.ghosts = ghosts; self.inserted = inserted
+        self.from = from; self.ghosts = ghosts; self.inserted = inserted; self.appearing = appearing; self.leaving = leaving
+        self.fromShapes = fromShapes
     }
     /// after a layout of `root`: its nodes' places are where they go
     func capture(_ root: _MWNode) {
+        if !appearing.isEmpty {
+            // the views that appear with a Transition start from their willAppear phase, laid out where they go
+            var byID: [String: _MWNode] = [:]
+            root.all { n in if let id = n.id, byID[id] == nil { byID[id] = n } }
+            for (id, phases) in appearing {
+                guard let n = byID[id], let alt = phases.resolve(.willAppear).first else { continue }
+                alt.place(n.frame)
+                alt.all { a in if let aid = a.id, from[aid] == nil { from[aid] = _MWAnimValues(a) } }
+            }
+            appearing = []
+        }
         targets = [:]
         root.all { n in
             var v = _MWAnimValues(n)
@@ -494,15 +548,21 @@ final class _MWAnimator {
         }
     }
     /// puts the nodes of `root` where they are at `now`; false once the animation is over (everything at its place)
-    func apply(_ root: _MWNode, now: Double) -> Bool {
+    func apply(_ root: _MWNode, now: Double, skip: [String] = []) -> Bool {
         let (v, done) = timing.progress(now - start)
         let p = CGFloat(done ? 1 : v)
         root.all { n in
             guard let to = targets[ObjectIdentifier(n)] else { return }
-            if let id = n.id, let f = from[id] { _MWAnimValues.mix(f, to, p).apply(n) } else { to.apply(n) }
+            if let id = n.id, let f = from[id], !(self.skip + skip).contains(where: { id.hasPrefix($0) }) {
+                _MWAnimValues.mix(f, to, p).apply(n)
+                if let m = n as? _MWShapeMixing, let o = fromShapes[id] { m.mix(o, p) }
+            } else { to.apply(n) }
             if let id = n.id, let fx = inserted[id] { n.fx = done ? nil : _MWFxState(fx, 1 - p, n.frame) }
         }
-        for g in ghosts { g.node.fx = _MWFxState(g.fx, done ? 1 : p, g.node.frame) }
+        for g in ghosts {
+            g.node.fx = _MWFxState(g.fx, done ? 1 : p, g.node.frame)
+            g.node.all { n in if let l = leaving[ObjectIdentifier(n)] { _MWAnimValues.mix(l.from, l.to, p).apply(n) } }
+        }
         return !done
     }
 }
@@ -514,6 +574,42 @@ extension _MWHostView {
         guard let old = store[key] as? V else { return false }
         return old != value
     }
+}
+
+// MARK: - Animatable views and modifiers
+
+/// an app's Animatable view or modifier as an animation has it: when its animatableData changes in an animated
+/// update, its body is evaluated on every frame with the data in between (the host updates on every frame meanwhile)
+func _mwAnimated<T: Animatable>(_ value: T, _ c: _MWContext) -> T {
+    if T.AnimatableData.self == EmptyAnimatableData.self { return value }
+    let k = c.path + "#animatable", now = _mwNow(), target = value.animatableData
+    var st = c.host.store[k] as? _MWAnimatableRun<T.AnimatableData> ?? _MWAnimatableRun(shown: target, from: target, to: target)
+    if st.to != target {
+        if let anim = c.host.updateAnimation { st.from = st.shown; st.start = now; st.timing = anim.timing } else { st.start = nil }
+        st.to = target
+    }
+    if let s = st.start, let tm = st.timing {
+        let (p, done) = tm.progress(now - s)
+        if done { st.shown = st.to; st.start = nil } else {
+            var d = st.to - st.from
+            d.scale(by: p)
+            st.shown = st.from + d
+            c.host.wantsFrames = true
+        }
+        c.host.continuous.append(c.path)   // (its nodes follow it: no other animation moves them)
+    } else {
+        st.shown = st.to
+    }
+    c.host.store[k] = st
+    var v = value
+    v.animatableData = st.shown
+    return v
+}
+/// where an Animatable value's data is, and the run it is on
+struct _MWAnimatableRun<D> {
+    var shown: D, from: D, to: D
+    var start: Double? = nil
+    var timing: _MWTiming? = nil
 }
 
 // MARK: - test hooks (tests/swift/animation.swift)

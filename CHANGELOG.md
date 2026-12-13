@@ -33,6 +33,30 @@
 
 - `NSFileManager.homeDirectoryForCurrentUser` and `homeDirectoryForUser:` (Whisky's settings read it at launch).
 
+- SwiftUI `Animatable` views and modifiers written by an app: when their `animatableData` changes in an animated
+  update, their body is evaluated on every frame with the data in between.
+
+- SwiftUI animatable shapes: a shape's `animatableData` animates (an app's own shapes, `RoundedRectangle`'s corner
+  size, `trim(from:to:)`, which now trims: `Path.trimmedPath(from:to:)`).
+
+- SwiftUI's `Transition` protocol: `.transition(some Transition)` with the built-in transitions (opacity, move,
+  offset, push, scale, slide, blurReplace, asymmetric, combined) and an app's own; a view that comes or goes is
+  animated between its body at the identity phase and at willAppear / didDisappear. `CustomAnimation` drives an
+  animation's progress.
+
+- SwiftUI's macOS 14 animations: `PhaseAnimator` / `phaseAnimator` (repeating or run by a trigger), keyframes
+  (`KeyframeAnimator` / `keyframeAnimator`, `KeyframeTimeline`, `KeyframeTrack` with linear, cubic, spring and move
+  keyframes), `Spring`, `UnitCurve` and the animations built on them; `Double`, `CGFloat`, `CGPoint`, `CGSize` and
+  `CGRect` are `Animatable`.
+
+- SwiftUI toolbars: `.toolbar` with `ToolbarItem`, `ToolbarItemGroup`, `if`/`else` and plain views; the items of
+  all a window's toolbars go in one bar above its content (navigation items leading, principal and status ones in
+  the middle, the rest trailing).
+
+- SwiftUI custom layouts: the `Layout` protocol (`sizeThatFits`, `placeSubviews`, caches, `LayoutSubview`s with
+  their size, priority, spacing and `layoutValue(key:value:)`), `HStackLayout`, `VStackLayout`, `ZStackLayout` and
+  `AnyLayout`, applied to views as `MyLayout { ... }`.
+
 - SwiftUI animations: `withAnimation` (and its completion), `Transaction`, `withTransaction`, `transaction(_:)`,
   `animation(_:value:)`, `Binding.animation(_:)`; linear, eased and bezier curves, springs (`spring`, `smooth`,
   `snappy`, `bouncy`, `interpolatingSpring`), delay, speed and repeats. Frames, opacity, `rotationEffect` and
