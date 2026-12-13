@@ -28,7 +28,7 @@ work today, for a growing set of programs.
 | **Swift** | Swift's runtime and standard library, the Darwin/Dispatch/Foundation overlays, Swift Concurrency, and Scion's own Combine and SwiftUI. |
 | **Feels like Windows** | Real Win32 windows, menus, file dialogs, notification-area icons, keyboard, mouse, XInput gamepads with rumble, WASAPI audio. `scion install` adds an app to the Start menu with its icon and file types. |
 
-On Linux it runs natively (a preview) or under [Wine](https://www.winehq.org/): see [On Linux](#on-linux).
+It runs natively on Linux too, without Wine: see [On Linux](#on-linux).
 
 ## Quick start
 
@@ -52,29 +52,26 @@ under its open licenses), and you do not need a Mac or an Apple SDK.
 
 ## On Linux
 
-**Natively (preview).** Download `scion-<version>-linux-x86_64.tar.xz` from
-[Releases](../../releases), unpack it and run `scion` from it. It needs a recent distribution (built on Ubuntu 24.04)
-with SDL2, FreeType, fontconfig, libpng, libjpeg, libcurl, Vulkan and LLVM 20, plus a Vulkan driver for Metal apps:
+Scion has a native Linux host: no Wine, the same macOS programs and app bundles. Download
+`scion-<version>-linux-x86_64.tar.xz` from [Releases](../../releases), unpack it anywhere and run `scion` from it. It
+needs a recent distribution (it is built on Ubuntu 24.04) with SDL2, FreeType, fontconfig, libpng, libjpeg, libcurl,
+Vulkan and LLVM 20, plus a Vulkan driver for Metal apps:
 
 ```sh
 sudo apt install libsdl2-2.0-0 libfreetype6 libfontconfig1 libpng16-16 libjpeg-turbo8 libcurl4 libvulkan1 libllvm20 \
-                 mesa-vulkan-drivers zenity          # Debian/Ubuntu; zenity gives the file dialogs
-./scion path/to/tool --help
-./scion "path/to/Some App.app"
-./scion install "path/to/Some App.app"   # application menu entry, icon and file types (freedesktop.org)
+                 mesa-vulkan-drivers zenity libnotify-bin xdg-utils   # Debian/Ubuntu
+tar xf scion-<version>-linux-x86_64.tar.xz && cd scion-<version>-linux-x86_64
+./scion path/to/tool --help                # a command-line program
+./scion "path/to/Some App.app"             # an app bundle
+SCION_ARCH=arm64 ./scion "path/to/Some App.app"   # the Apple Silicon half of a universal binary
+./scion install "path/to/Some App.app"     # application menu entry, icon and file types (freedesktop.org)
 ./scion uninstall "path/to/Some App.app"
 ```
 
-Command-line programs, AppKit and SwiftUI apps and Metal run, Intel and Apple Silicon; the whole test suite passes
-natively. Not there yet: the menu bar and status items in the tray ([issue](../../issues/10)).
-
-**With Wine.** `scion.exe` from the Windows zip runs under Wine 9 or newer too, which is how the test suite first ran
-in CI:
-
-```sh
-sudo apt install wine64 mesa-vulkan-drivers
-wine scion.exe "path/to/Some App.app"           # Linux paths work as they are: Scion turns them into Z: paths
-```
+zenity gives apps their open and save dialogs, libnotify-bin their notifications, and xdg-utils opens the links and
+documents they hand to the desktop. Command-line programs, AppKit and SwiftUI apps and Metal run, Intel and Apple
+Silicon, and the whole test suite passes on the Linux host. Not there yet on Linux: a menu bar (menus exist, nothing
+shows them) and status items in the desktop's tray.
 
 ## How it works
 
@@ -101,7 +98,7 @@ exactly as it would on macOS. Whatever needs the host goes through one narrow ta
 
 - [Architecture](docs/architecture.md): how a macOS program ends up running on Windows
 - [Building](docs/building.md): building everything from source on Linux
-- [Testing](docs/testing.md): the regression suite, on Linux with Wine and on Windows
+- [Testing](docs/testing.md): the regression suite, on the Linux host, on Windows and under Wine
 - [Compatibility](docs/compatibility.md): what works, what does not, and how to find out why an app fails
 - [Environment variables](docs/environment.md): switches for running, tracing and profiling
 - [Roadmap](docs/roadmap.md): where the project is going

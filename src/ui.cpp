@@ -500,13 +500,49 @@ static HICON make_icon(const MwImage *img) {   /* premultiplied BGRA -> 32-bit i
     DeleteObject(mask); DeleteObject(color);
     return icon;
 }
-static A status_item(int id, int op, const MwImage *img, const char *tip) {
-    if (!g_traywnd) {
-        WNDCLASSEXW tc{sizeof tc};
-        tc.lpfnWndProc = trayproc; tc.hInstance = GetModuleHandleW(nullptr); tc.lpszClassName = L"scion-tray";
-        RegisterClassExW(&tc);
-        g_traywnd = CreateWindowExW(WS_EX_TOOLWINDOW, L"scion-tray", L"", WS_POPUP, 0, 0, 0, 0, nullptr, nullptr, tc.hInstance, nullptr);
+static void tray_window() {
+    if (g_traywnd) return;
+    WNDCLASSEXW tc{sizeof tc};
+    tc.lpfnWndProc = trayproc; tc.hInstance = GetModuleHandleW(nullptr); tc.lpszClassName = L"scion-tray";
+    RegisterClassExW(&tc);
+    g_traywnd = CreateWindowExW(WS_EX_TOOLWINDOW, L"scion-tray", L"", WS_POPUP, 0, 0, 0, 0, nullptr, nullptr, tc.hInstance, nullptr);
+}
+/* a notification: a balloon (a toast on Windows 10/11) from an icon of the app's own in the notification area, which
+   stays so the toast is not withdrawn */
+static A notify(const char *title, const char *body, const char *app) {
+    enum { NOTIFY_ID = 0x7FFF };
+    tray_window();
+    NOTIFYICONDATAW nd{}; nd.cbSize = sizeof nd; nd.hWnd = g_traywnd; nd.uID = NOTIFY_ID;
+    static bool added;
+    if (!added) {
+        extern std::wstring g_app_icon;
+        nd.uFlags = NIF_ICON | NIF_TIP;
+        nd.hIcon = g_app_icon.empty() ? nullptr : (HICON)LoadImageW(nullptr, g_app_icon.c_str(), IMAGE_ICON, 16, 16, LR_LOADFROMFILE);
+        if (!nd.hIcon) nd.hIcon = LoadIconW(nullptr, MAKEINTRESOURCEW(32512));
+        wcsncpy(nd.szTip, wide(app ? app : "").c_str(), 127);
+        added = Shell_NotifyIconW(NIM_ADD, &nd);
     }
+    nd.uFlags = NIF_INFO; nd.dwInfoFlags = NIIF_INFO;
+    wcsncpy(nd.szInfoTitle, wide(title ? title : "").c_str(), 63);
+    wcsncpy(nd.szInfo, wide(body && *body ? body : " ").c_str(), 255);
+    return Shell_NotifyIconW(NIM_MODIFY, &nd) ? 1 : 0;
+}
+/* a URL or a document opened with its default program, or a file shown selected in Explorer */
+static A open_target(const char *target, int how) {
+    std::string t = target ? target : "";
+    if (t.empty()) return 0;
+    bool url = t.find("://") != std::string::npos || t.rfind("mailto:", 0) == 0;
+    std::wstring w = url ? wide(t.c_str()) : darwin_to_win(t.c_str(), -1);
+    if (how == 1) {
+        w.erase(std::remove(w.begin(), w.end(), L'"'), w.end());
+        HINSTANCE r = ShellExecuteW(nullptr, nullptr, L"explorer.exe", (L"/select,\"" + w + L"\"").c_str(), nullptr, SW_SHOWNORMAL);
+        return (INT_PTR)r > 32 ? 1 : 0;
+    }
+    HINSTANCE r = ShellExecuteW(nullptr, L"open", w.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    return (INT_PTR)r > 32 ? 1 : 0;
+}
+static A status_item(int id, int op, const MwImage *img, const char *tip) {
+    tray_window();
     NOTIFYICONDATAW nd{}; nd.cbSize = sizeof nd; nd.hWnd = g_traywnd; nd.uID = (UINT)id;
     if (!op) {
         auto it = g_trays.find(id);
@@ -642,6 +678,15 @@ static void menu_apply() {
 static std::mutex g_test_mu;
 static std::string g_test_dialog; static bool g_test_dialog_set; /* UI_TEST: the next answers, without showing anything */
 static int g_test_popup = -1;
+static std::string g_test_notify;   /* the last notification, "title\nbody" (UI_TEST 9) */
+static std::string g_test_open;     /* the last UI_OPEN, "how target" (UI_TEST 10) */
+static bool g_test_open_dry;        /* tests: UI_OPEN only records */
+static constexpr size_t kMaxUiBridgeStr = 4096;
+static std::string bounded_ui_str(A p, size_t max_len = kMaxUiBridgeStr) {
+    if (!p) return "";
+    const char *cs = (const char *)p;
+    return std::string(cs, strnlen(cs, max_len));
+}
 static char *dup_str(const std::string &s) { char *p = (char *)malloc(s.size() + 1); memcpy(p, s.c_str(), s.size() + 1); return p; }
 static std::string item_path(IShellItem *it) {
     std::string r;
@@ -747,6 +792,8 @@ static A ui_thread_op(Req *q) {
     case UI_RAW_NEXT: raw_start(); return 0;
     case UI_POPUP_MENU: return popup_menu(win_by_id((uint32_t)q->a), (int)q->b, (int)q->c, (const MwMenuItem *)q->d, (int)q->e);
     case UI_STATUS_ITEM: return status_item((int)q->a, (int)q->b, (const MwImage *)q->c, (const char *)q->d);
+    case UI_NOTIFY: return notify((const char *)q->a, (const char *)q->b, (const char *)q->c);
+    case UI_OPEN: return open_target((const char *)q->a, (int)q->b);
     case UI_TEST: {
         auto it = g_trays.find((int)q->b);
         if (it == g_trays.end()) return 0;
@@ -1308,10 +1355,39 @@ A hc_ui(A op, A a, A b, A c, A d, A e) {
         raw_init();
         raw_push(*(const MwRaw *)a);
         return 0;
+    case UI_NOTIFY: {
+        std::string t = bounded_ui_str(a), m = bounded_ui_str(b), n = bounded_ui_str(c);
+        { std::lock_guard<std::mutex> l(g_test_mu); g_test_notify = t + "\n" + m; }
+        return on_ui(UI_NOTIFY, (A)(uintptr_t)t.c_str(), (A)(uintptr_t)m.c_str(), (A)(uintptr_t)n.c_str());
+    }
+    case UI_OPEN: {
+        std::string t = bounded_ui_str(a);
+        int how = (b == 1) ? 1 : 0;
+        {
+            std::lock_guard<std::mutex> l(g_test_mu);
+            g_test_open = std::to_string(how) + " " + t;
+            if (g_test_open_dry) return 1;
+        }
+        if (t.empty()) return 0;
+        return on_ui(UI_OPEN, (A)(uintptr_t)t.c_str(), (A)how);
+    }
     case UI_TEST: {
         if (a == 7) return -2;
         if (a == 4 || a == 5) return on_ui(UI_TEST, a, b, c);   /* status items live on the UI thread */
         std::lock_guard<std::mutex> l(g_test_mu);
+        if (a == 10) {
+            if (!b) { g_test_open_dry = true; return 1; }
+            if (g_test_open.empty() || (int64_t)c <= 0) return 0;
+            size_t cap = std::min<size_t>((size_t)c, kMaxUiBridgeStr);
+            snprintf((char *)b, cap, "%s", g_test_open.c_str());
+            return 1;
+        }
+        if (a == 9) {
+            if (g_test_notify.empty() || !b || (int64_t)c <= 0) return 0;
+            size_t cap = std::min<size_t>((size_t)c, kMaxUiBridgeStr);
+            snprintf((char *)b, cap, "%s", g_test_notify.c_str());
+            return 1;
+        }
         if (a == 1) { g_test_dialog = b ? (const char *)b : ""; g_test_dialog_set = true; }
         else if (a == 2) g_test_popup = (int)b;
         else if (a == 3) { /* a copy of what window b shows (UI_PRESENT) -> MwImage *c, pixels malloc'd (UI_FREE) */

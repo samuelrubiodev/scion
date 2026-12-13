@@ -6,7 +6,8 @@ That is expected, and it is the best way to contribute: each missing piece added
 
 ## Known to work
 
-Checked by the test suite (`tests/cases.txt`), on Windows and under Wine, for both architectures unless noted.
+Checked by the test suite (`tests/cases.txt`), on Windows, on the native Linux host and under Wine, for both
+architectures unless noted.
 
 | Program | Kind | What is checked |
 |---|---|---|

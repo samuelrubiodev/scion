@@ -34,7 +34,10 @@ enum {
     UI_TEST,             /* tests: what (1 next file dialog answer: paths or "" = cancel, 2 next popup answer: item id,
                             3 read back window b's pixels into MwImage *c -> 1, 4 click status item b with button c -> 1 if it
                             exists, 5 status item b's icon into MwImage *c -> 1, 6 trigger hotkey b -> 1 if registered,
-                            7 real X11 pointer hit-test at screen (b, c) -> window id or 0, -2 if unsupported), value */
+                            7 real X11 pointer hit-test at screen (b, c) -> window id or 0, -2 if unsupported,
+                            8 X11 input-shape rect count, 9 the last UI_NOTIFY as "title\nbody" into char *b,
+                            capacity c -> 1 if there was one, 10 the last UI_OPEN as "how target" into char *b, capacity c -> 1 if
+                            there was one; with b NULL, later UI_OPENs only record (tests)), value */
     UI_RAW_NEXT,         /* MwRaw *out, timeout_ns: raw keyboard/mouse input (GCKeyboard, GCMouse) while the app is in front */
     UI_RAW_INJECT,       /* const MwRaw*: a synthetic raw event (tests) */
     UI_TEXT,             /* MwText*, b = mask_cap bytes (required >0 when mask != 0; 0 rejected with -2): measures (mask == 0) or renders into mask -> 1 ok, -2 buffer too small, 0 fail */
@@ -49,6 +52,10 @@ enum {
     UI_KEYBOARD,         /* op (0 query active MwKeyLayoutInfo*, 1 translate MwKeyTranslate*, 2 query ASCII-capable MwKeyLayoutInfo*) -> 1 ok, 0 fail/unavailable, -1 invalid */
     UI_MEM_STATS,        /* MwMemStats *out -> 1 ok, 0 unsupported */
     UI_MEMBARRIER,       /* op (0 execute, 1 query_only) -> 1 process-wide barrier active, 0 fallback needed */
+    UI_NOTIFY,           /* const char *title, const char *body, const char *app: a notification from the system (Windows: a balloon,
+                            a toast on 10/11, from the app's notification-area icon; Linux: notify-send) -> 1 */
+    UI_OPEN,             /* const char *target, int how: 0 opens a URL, or a file or folder (a path), with the host's default
+                            program; 1 shows a path in the file manager (Explorer selects it; Linux opens its folder) -> 1 started */
     UI_OP_COUNT
 };
 

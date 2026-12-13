@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+- `NSWorkspace` opens URLs and documents with the host's default program and shows files in its file manager
+  (`openURL:`, `openFile:`, `selectFile:inFileViewerRootedAtPath:`, `activateFileViewerSelectingURLs:`): Windows'
+  shell (`ShellExecuteW`, Explorer `/select`) and `xdg-open` on Linux. New host call `UI_OPEN`. Closes #6.
+- README: running on Linux is the native host's; the Wine instructions are gone (Wine stays a way to test the Windows
+  build, see docs/testing.md).
+
+- Notifications appear on the desktop: a delivered `UNNotificationRequest` is shown by the host (Windows: a balloon,
+  a toast on Windows 10/11, from an icon of the app's in the notification area; Linux: `notify-send`, when libnotify is
+  installed), with the app's name. New host call `UI_NOTIFY`.
+
+- UserNotifications: `UNUserNotificationCenter` (always authorized), notification content, sounds, time-interval
+  triggers and requests; a notification is delivered when its trigger fires and written to the log (no system toast
+  yet). `NSHapticFeedbackManager`, which does nothing. Apps that link UserNotifications.framework get them from
+  AppKit.dylib.
+
 - Real memory and CPU figures: `host_statistics(64)` (`HOST_VM_INFO64`, `HOST_VM_INFO`, `HOST_CPU_LOAD_INFO`,
   `HOST_LOAD_INFO`), `host_processor_info`, `task_info` (`MACH_TASK_BASIC_INFO`, `TASK_VM_INFO`, thread times),
   `proc_pidinfo(PROC_PIDTASKINFO)` for this process, `getrusage` and `sysctl` `hw.memsize` (so

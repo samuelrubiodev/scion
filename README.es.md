@@ -28,7 +28,7 @@ comandos, apps de AppKit y SwiftUI y gráficos Metal, para un conjunto de progra
 | **Swift** | El runtime y la biblioteca estándar de Swift, los overlays de Darwin, Dispatch y Foundation, Swift Concurrency, y Combine y SwiftUI propios de Scion. |
 | **Se siente como Windows** | Ventanas Win32 reales, menús, diálogos de archivo, iconos en el área de notificación, teclado, ratón, mandos XInput con vibración y audio WASAPI. `scion install` añade una app al menú Inicio con su icono y sus tipos de archivo. |
 
-En Linux funciona de forma nativa (una vista previa) o con [Wine](https://www.winehq.org/): mira [En Linux](#en-linux).
+También funciona de forma nativa en Linux, sin Wine: mira [En Linux](#en-linux).
 
 ## Empezar
 
@@ -53,31 +53,26 @@ sus licencias abiertas), y no necesitas un Mac ni el SDK de Apple.
 
 ## En Linux
 
-**De forma nativa (vista previa).** Descarga `scion-<versión>-linux-x86_64.tar.xz` desde
-[Releases](../../releases), descomprímelo y ejecuta `scion` desde ahí. Necesita una distribución reciente (se compila en
-Ubuntu 24.04) con SDL2, FreeType, fontconfig, libpng, libjpeg, libcurl, Vulkan y LLVM 20, y un driver de Vulkan para las apps que
-usan Metal:
+Scion tiene un host nativo de Linux: sin Wine y con los mismos programas y apps de macOS. Descarga
+`scion-<versión>-linux-x86_64.tar.xz` desde [Releases](../../releases), descomprímelo donde quieras y ejecuta `scion`
+desde ahí. Necesita una distribución reciente (se compila en Ubuntu 24.04) con SDL2, FreeType, fontconfig, libpng,
+libjpeg, libcurl, Vulkan y LLVM 20, y un driver de Vulkan para las apps que usan Metal:
 
 ```sh
 sudo apt install libsdl2-2.0-0 libfreetype6 libfontconfig1 libpng16-16 libjpeg-turbo8 libcurl4 libvulkan1 libllvm20 \
-                 mesa-vulkan-drivers zenity          # Debian/Ubuntu; zenity da los diálogos de archivo
-./scion ruta/a/herramienta --help
-./scion "ruta/a/Una App.app"
-./scion install "ruta/a/Una App.app"     # entrada en el menú de aplicaciones, icono y tipos de archivo (freedesktop.org)
+                 mesa-vulkan-drivers zenity libnotify-bin xdg-utils   # Debian/Ubuntu
+tar xf scion-<versión>-linux-x86_64.tar.xz && cd scion-<versión>-linux-x86_64
+./scion ruta/a/herramienta --help           # un programa de línea de comandos
+./scion "ruta/a/Una App.app"                # una app
+SCION_ARCH=arm64 ./scion "ruta/a/Una App.app"   # la mitad Apple Silicon de un binario universal
+./scion install "ruta/a/Una App.app"        # entrada en el menú de aplicaciones, icono y tipos de archivo (freedesktop.org)
 ./scion uninstall "ruta/a/Una App.app"
 ```
 
-Funcionan programas de línea de comandos, apps de AppKit y SwiftUI y Metal, de Intel y de Apple Silicon; toda la
-batería de pruebas pasa de forma nativa. Falta todavía: la barra de menús y los iconos en la bandeja
-([issue](../../issues/10)).
-
-**Con Wine.** El `scion.exe` del zip de Windows también funciona con Wine 9 o más reciente, que es como se ejecutaron
-primero las pruebas en la integración continua:
-
-```sh
-sudo apt install wine64 mesa-vulkan-drivers
-wine scion.exe "ruta/a/Una App.app"              # las rutas de Linux funcionan tal cual: Scion las convierte en rutas Z:
-```
+zenity da a las apps los diálogos de abrir y guardar, libnotify-bin sus notificaciones y xdg-utils abre los enlaces y
+documentos que pasan al escritorio. Funcionan programas de línea de comandos, apps de AppKit y SwiftUI y Metal, de Intel
+y de Apple Silicon, y toda la batería de pruebas pasa en el host de Linux. Falta todavía en Linux: la barra de menús
+(los menús existen, pero nada los muestra) y los iconos en la bandeja del escritorio.
 
 ## Cómo funciona
 
@@ -106,7 +101,7 @@ La documentación técnica está en inglés:
 
 - [Arquitectura](docs/architecture.md): cómo un programa de macOS acaba ejecutándose en Windows
 - [Compilación](docs/building.md): compilar todo desde el código fuente en Linux
-- [Pruebas](docs/testing.md): la batería de pruebas, en Linux con Wine y en Windows
+- [Pruebas](docs/testing.md): la batería de pruebas, en el host de Linux, en Windows y con Wine
 - [Compatibilidad](docs/compatibility.md): qué funciona, qué no y cómo averiguar por qué falla una app
 - [Variables de entorno](docs/environment.md): opciones para ejecutar, trazar y perfilar
 - [Hoja de ruta](docs/roadmap.md): hacia dónde va el proyecto

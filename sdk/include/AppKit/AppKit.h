@@ -744,6 +744,15 @@ APPKIT_EXTERN NSNotificationName const NSViewFrameDidChangeNotification, NSViewB
 @end
 APPKIT_EXTERN NSApplication *NSApp;
 int NSApplicationMain(int argc, const char *argv[]);
+/* trackpad feedback (there is none to give: performing a pattern does nothing) */
+typedef NS_ENUM(NSInteger, NSHapticFeedbackPattern) { NSHapticFeedbackPatternGeneric = 0, NSHapticFeedbackPatternAlignment, NSHapticFeedbackPatternLevelChange };
+typedef NS_ENUM(NSUInteger, NSHapticFeedbackPerformanceTime) { NSHapticFeedbackPerformanceTimeDefault = 0, NSHapticFeedbackPerformanceTimeNow, NSHapticFeedbackPerformanceTimeDrawCompleted };
+@protocol NSHapticFeedbackPerformer <NSObject>
+- (void)performFeedbackPattern:(NSHapticFeedbackPattern)pattern performanceTime:(NSHapticFeedbackPerformanceTime)performanceTime;
+@end
+@interface NSHapticFeedbackManager : NSObject
++ (id<NSHapticFeedbackPerformer>)defaultPerformer;
+@end
 void NSBeep(void);
 @class NSSound;
 @protocol NSSoundDelegate <NSObject>
@@ -783,7 +792,7 @@ void NSRectFillList(const NSRect *r, NSInteger n); void NSRectClipList(const NSR
     accessibilityDisplayShouldDifferentiateWithoutColor, accessibilityDisplayShouldInvertColors;
 @property(readonly, getter=isVoiceOverEnabled) BOOL voiceOverEnabled;
 @property(readonly, getter=isSwitchControlEnabled) BOOL switchControlEnabled;
-- (BOOL)openURL:(NSURL *)u; - (BOOL)openFile:(NSString *)f;
+- (BOOL)openURL:(NSURL *)u; - (BOOL)openFile:(NSString *)f; - (BOOL)openFile:(NSString *)f withApplication:(nullable NSString *)app;
 - (void)activateFileViewerSelectingURLs:(NSArray *)u; - (BOOL)selectFile:(NSString *)f inFileViewerRootedAtPath:(NSString *)r;
 - (NSImage *)iconForFile:(NSString *)f;
 @end

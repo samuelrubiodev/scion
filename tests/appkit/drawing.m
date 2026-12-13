@@ -1,8 +1,9 @@
-// 2D drawing: CoreGraphics (fills, strokes, clipping, images) and AppKit (views, controls, text, PNG, ImageIO, windows composited
+// 2D drawing: CoreGraphics (fills, strokes, clipping, images) and AppKit (views, controls, text, PNG, ImageIO, notifications, windows composited
 // by the host, controls driven by the mouse, and views over Metal). Prints "DRAWING OK".
 #import <AppKit/AppKit.h>
 #import <MetalKit/MetalKit.h>
 #import <ImageIO/ImageIO.h>
+#import <UserNotifications/UserNotifications.h>
 #include <stdio.h>
 #include <math.h>
 
@@ -198,6 +199,43 @@ static void offscreen(void) {
     CHECK(CGImageDestinationFinalize(dst) && jpeg.length > 100 && [NSBitmapImageRep imageRepWithData:jpeg].pixelsWide == (NSInteger)tw,
           "CGImageDestination into data (%lu bytes)", (unsigned long)jpeg.length);
     CFRelease(dst); CGImageRelease(thumb); CFRelease(src);
+    // UserNotifications: authorized; a request without a trigger is delivered (to the log) at once; haptics do nothing
+    UNUserNotificationCenter *nc = [UNUserNotificationCenter currentNotificationCenter];
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    __block BOOL granted = NO;
+    [nc requestAuthorizationWithOptions:UNAuthorizationOptionAlert | UNAuthorizationOptionSound completionHandler:^(BOOL g, NSError *e) { granted = g; dispatch_semaphore_signal(sem); }];
+    dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC));
+    CHECK(granted, "notifications authorized");
+    UNMutableNotificationContent *content = [UNMutableNotificationContent new];
+    content.title = @"Cleaned"; content.body = @"3 GB freed"; content.sound = UNNotificationSound.defaultSound;
+    [nc addNotificationRequest:[UNNotificationRequest requestWithIdentifier:@"done" content:content trigger:nil] withCompletionHandler:nil];
+    __block NSArray *delivered = nil;
+    for (int i = 0; i < 20 && !delivered.count; i++) {
+        [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
+        [nc getDeliveredNotificationsWithCompletionHandler:^(NSArray *a) { delivered = a; dispatch_semaphore_signal(sem); }];
+        dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC));
+    }
+    UNNotification *first = delivered.firstObject;
+    CHECK(delivered.count == 1 && [first.request.content.body isEqualToString:@"3 GB freed"] && [first.request.content isKindOfClass:[UNNotificationContent class]],
+          "a notification is delivered (%lu)", (unsigned long)delivered.count);
+    extern int mw_notify_test_last(char *buf, int cap);
+    char shown[256] = "";
+    CHECK(mw_notify_test_last(shown, sizeof shown) == 1 && !strcmp(shown, "Cleaned\n3 GB freed"), "the host shows it (%s)", shown);
+    // NSWorkspace: URLs and documents go to the host's default program, files to its file manager (recorded, not run)
+    extern void mw_workspace_test_dry(void); extern int mw_workspace_test_last(char *buf, int cap);
+    mw_workspace_test_dry();
+    NSWorkspace *ws = [NSWorkspace sharedWorkspace];
+    char opened[512] = "";
+    CHECK([ws openURL:[NSURL URLWithString:@"https://example.com/a?b=1"]] && mw_workspace_test_last(opened, sizeof opened) && !strcmp(opened, "0 https://example.com/a?b=1"),
+          "openURL: (%s)", opened);
+    NSString *doc = [NSTemporaryDirectory() stringByAppendingPathComponent:@"open me.txt"];
+    [@"x" writeToFile:doc atomically:NO encoding:NSUTF8StringEncoding error:NULL];
+    CHECK([ws openURL:[NSURL fileURLWithPath:doc]] && mw_workspace_test_last(opened, sizeof opened) && !strcmp(opened, [@"0 " stringByAppendingString:doc].UTF8String),
+          "a file URL opens the file (%s)", opened);
+    CHECK(![ws openFile:[doc stringByAppendingString:@".missing"]], "openFile: on a missing file fails");
+    CHECK([ws selectFile:doc inFileViewerRootedAtPath:@""] && mw_workspace_test_last(opened, sizeof opened) && !strcmp(opened, [@"1 " stringByAppendingString:doc].UTF8String),
+          "selectFile: shows it in the file manager (%s)", opened);
+    [[NSHapticFeedbackManager defaultPerformer] performFeedbackPattern:NSHapticFeedbackPatternGeneric performanceTime:NSHapticFeedbackPerformanceTimeNow];
     // NSBezierPath
     NSBezierPath *o = [NSBezierPath bezierPathWithOvalInRect:NSMakeRect(0, 0, 10, 10)];
     CHECK([o containsPoint:NSMakePoint(5, 5)] && ![o containsPoint:NSMakePoint(0.5, 0.5)], "NSBezierPath containsPoint");
