@@ -1,7 +1,9 @@
 /* More Foundation (JSON, NSRunLoop/NSTimer, notifications, NSOperationQueue, NSHashTable, NSNumberFormatter, NSSecureCoding/NIBArchive). Prints "FOUNDATION2 OK". */
 #import <Foundation/Foundation.h>
+#include <dirent.h>
 #include <string.h>
 #include <unistd.h>
+int proc_listallpids(void *buf, int size); int proc_pidpath(int pid, void *buf, unsigned size);
 int proc_pidinfo(int pid, int flavor, uint64_t arg, void *buf, int size);
 #include <mach/mach.h>
 #include <sys/sysctl.h>
@@ -71,6 +73,23 @@ int main(void) {
         CHECK(task_info(mach_task_self(), MACH_TASK_BASIC_INFO, (task_info_t)&tb, &tbc) == 0 && tb.resident_size > (1u << 20));
         struct rusage ru;
         CHECK(getrusage(RUSAGE_SELF, &ru) == 0 && ru.ru_utime.tv_sec * 1000000 + ru.ru_utime.tv_usec > 0 && ru.ru_maxrss > 0);
+        /* the volume's size and free space */
+        NSDictionary *fs = [[NSFileManager defaultManager] attributesOfFileSystemForPath:NSHomeDirectory() error:NULL];
+        CHECK([fs[NSFileSystemSize] unsignedLongLongValue] > 0 && [fs[NSFileSystemFreeSize] unsignedLongLongValue] <= [fs[NSFileSystemSize] unsignedLongLongValue]);
+        CHECK([NSURLUbiquitousItemDownloadingStatusCurrent length] > 0);
+        /* libproc sees this process; a rewound directory lists its entries again */
+        int pids[4] = {0}; char path[1024];
+        CHECK(proc_listallpids(pids, sizeof pids) == 1 && pids[0] == getpid());
+        CHECK(proc_pidpath(getpid(), path, sizeof path) > 0 && strstr(path, "foundation2"));
+        NSString *dir = [NSTemporaryDirectory() stringByAppendingPathComponent:@"rewind"];
+        [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:NULL];
+        [@"x" writeToFile:[dir stringByAppendingPathComponent:@"a"] atomically:NO encoding:NSUTF8StringEncoding error:NULL];
+        DIR *dp = opendir(dir.fileSystemRepresentation); int first = 0, again = 0;
+        while (readdir(dp)) first++;
+        rewinddir(dp);
+        while (readdir(dp)) again++;
+        closedir(dp);
+        CHECK(first > 0 && again == first);
         /* JSON: reading */
         NSData *d = [@"{\"name\":\"Ana\",\"age\":30,\"pi\":3.25,\"ok\":true,\"none\":null,\"list\":[1,\"two\",[3]],\"esc\":\"a\\\"b\\\\c\\u00f1\\ud83d\\ude00\\/\"}" dataUsingEncoding:NSUTF8StringEncoding];
         NSError *e = nil;
