@@ -79,6 +79,11 @@ Combine {arch}                     | COMBINE OK           | 0   | - | swift_comb
 SwiftUI {arch}                     | SWIFTUI OK           | 0   | - | swift_swiftui_{arch}
 SwiftUI navigation, grids {arch}   | NAVIGATION OK        | 0   | - | swift_navigation_{arch}
 SwiftUI animations {arch}          | ANIMATION OK         | 0   | - | swift_animation_{arch}
+SwiftUI custom layouts {arch}      | LAYOUT OK            | 0   | - | swift_layout_{arch}
+SwiftUI toolbars {arch}            | TOOLBAR OK           | 0   | - | swift_toolbar_{arch}
+SwiftUI phases, keyframes {arch}   | KEYFRAMES OK         | 0   | - | swift_keyframes_{arch}
+SwiftUI transitions {arch}         | TRANSITIONS OK       | 0   | - | swift_transitions_{arch}
+SwiftUI animatable shapes {arch}   | SHAPES OK            | 0   | - | swift_shapes_{arch}
 Swift: Darwin, Dispatch {arch}     | SYSTEM OK            | 0   | - | swift_system_{arch}
 Swift: Foundation {arch}           | FOUNDATION OK        | 0   | - | swift_foundation_{arch}
 plist, Bundle, UserDefaults {arch} | PLIST OK             | 0   | SCION_ARCH={arch} | Sample.app

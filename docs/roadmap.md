@@ -37,9 +37,8 @@ These are the areas where work has the most effect. Each is self-contained enoug
   undo and rich-text editing commands in `NSTextView`. CoreText layout and styled text are there.
 - CoreAnimation layers beyond Metal presentation; CoreImage basics.
 - AVFoundation playback; audio input.
-- More of SwiftUI: custom `Layout`s, toolbars, more modifiers; the macOS 14 animation API (`CustomAnimation`,
-  `Transition`, `PhaseAnimator`, `KeyframeAnimator`) and animatable shapes. Navigation, grids, animations and
-  transitions are there.
+- More of SwiftUI: more modifiers, toolbar customization. Navigation, grids, animations,
+  transitions, custom layouts and toolbars are there.
 
 **Graphics**
 - Metal ray tracing (`VK_KHR_ray_tracing_pipeline`), mesh shaders (`VK_EXT_mesh_shader`), `simdgroup_matrix` on
