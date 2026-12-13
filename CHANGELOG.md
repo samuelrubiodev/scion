@@ -2,6 +2,32 @@
 
 ## Unreleased
 
+- Swift Charts: a new framework, `Charts`, with Apple's names: `Chart`, `LineMark` and `PointMark` over numbers, dates
+  or categories, series, `foregroundStyle`, `symbol`, `symbolSize`, `lineStyle`, the app's own axis marks (`AxisMarks`,
+  `AxisGridLine`, `AxisTick`, `AxisValueLabel`) and `chartXScale`/`chartYScale` domains: what PureMac uses.
+
+- Whisky 2.3.5 (a SwiftUI app for macOS 14, arm64) opens its main window: a test case, run by the Swift workflow.
+
+- `SCION_THREAD_DUMP` on Linux (arm64 guests): where each guest thread is, every few seconds (a thread that does not
+  stop shows where it last was). `SCION_TRACE` lists the weak imports bound to NULL too. The Swift workflow's report
+  of the real SwiftUI apps uses both: Whisky waited because it called `WindowGroup(id:title:lazyContent:)` (macOS 14.5,
+  weakly imported), which SwiftUI now has.
+
+- SwiftUI for real apps (Whisky), second part: `Table` and `TableColumn` (with a selection and sort comparators),
+  `TextField(value:format:)`, `ContentTransition.symbolEffect`; in Foundation, `SortComparator`, `KeyPathComparator`,
+  `String.StandardComparator`, format and parse styles (`FloatingPointFormatStyle`, `Date.ISO8601FormatStyle`),
+  `Date.now`, `URL.DirectoryHint` and the file path APIs, `String.LocalizationValue`, `URLRequest`, key-path KVO
+  (`observe`, `publisher(for:)`), the throwing `FileHandle` methods; `os.Logger`; two new
+  frameworks, `UniformTypeIdentifiers` (`UTType`) and `Symbols` (symbol effects, accepted but not drawn).
+
+- SwiftUI for real apps (Whisky), first part: `GroupBox`, `Section(isExpanded:)`, `List` with a set of selected rows,
+  text field styles and formatters, `onSubmit`, `searchable`, `safeAreaInset`, `FocusState`, `Namespace`,
+  `onChange(of:initial:)`, `StrokeShapeView`, optional `AppStorage` values; `WindowGroup`, `ProgressView(value:)`,
+  `foregroundStyle`, `tint` and `CommandsBuilder` now match Apple's ABI.
+
+- Two real SwiftUI window apps, Whisky 2.3.5 and PureMac 3.4.0, in `tests/apps/fetch.sh`; the Swift workflow runs
+  them and reports what they print and the imports Scion lacks for them.
+
 - `NSWorkspace` opens URLs and documents with the host's default program and shows files in its file manager
   (`openURL:`, `openFile:`, `selectFile:inFileViewerRootedAtPath:`, `activateFileViewerSelectingURLs:`): Windows'
   shell (`ShellExecuteW`, Explorer `/select`) and `xdg-open` on Linux. New host call `UI_OPEN`. Closes #6.
