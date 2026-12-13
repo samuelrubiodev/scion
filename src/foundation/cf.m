@@ -213,6 +213,8 @@ const CFStringRef kDADiskDescriptionBusNameKey = CFSTR("DABusName"), kDADiskDesc
     kDADiskDescriptionVolumeNameKey = CFSTR("DAVolumeName"), kDADiskDescriptionVolumeNetworkKey = CFSTR("DAVolumeNetwork"),
     kDADiskDescriptionMediaSizeKey = CFSTR("DAMediaSize");
 const CFStringRef kSMDomainSystemLaunchd = CFSTR("kSMDomainSystemLaunchd"), kSMDomainUserLaunchd = CFSTR("kSMDomainUserLaunchd");
+/* ServiceManagement: launchd has no jobs here (an empty array, owned by the caller, as apps force-unwrap it) */
+CFArrayRef SMCopyAllJobDictionaries(CFStringRef domain) { return CFArrayCreate(NULL, NULL, 0, &kCFTypeArrayCallBacks); }
 const CFStringRef kSecDigestSHA1 = CFSTR("SHA1"), kSecDigestSHA2 = CFSTR("SHA2"), kSecTransformInputAttributeName = CFSTR("INPUT"),
     kSecTransformOutputAttributeName = CFSTR("OUTPUT");
 
