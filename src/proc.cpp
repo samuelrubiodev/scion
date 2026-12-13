@@ -12,6 +12,7 @@
 #ifdef _WIN32
 #include <windows.h>
 #include <psapi.h>
+#include <tlhelp32.h>
 #else
 #include <stdio.h>
 #include <sys/resource.h>
@@ -22,6 +23,7 @@
 #include <spawn.h>
 #include <sys/wait.h>
 #include <dlfcn.h>
+#include <dirent.h>
 #endif
 
 static inline A G(A x) { return g_guest_arm ? (A)arm64_translate((uint64_t)x) : x; }
@@ -234,6 +236,20 @@ static A proc_stats(dstats *s) {
     if (K32GetProcessMemoryInfo(GetCurrentProcess(), (PROCESS_MEMORY_COUNTERS *)&pm, sizeof pm)) {
         s->self_resident = pm.WorkingSetSize; s->self_resident_peak = pm.PeakWorkingSetSize; s->self_virtual = pm.PrivateUsage;
     }
+    if (HANDLE h = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0); h != INVALID_HANDLE_VALUE) {   /* this process's threads */
+        THREADENTRY32 te; te.dwSize = sizeof te;
+        for (BOOL ok = Thread32First(h, &te); ok; ok = Thread32Next(h, &te))
+            if (te.th32OwnerProcessID == GetCurrentProcessId()) s->self_threads++;
+        CloseHandle(h);
+    }
+    SYSTEM_POWER_STATUS ps; s->bat_percent = s->bat_minutes = -1;
+    if (GetSystemPowerStatus(&ps)) {
+        s->bat_ac = ps.ACLineStatus == 1;
+        if (!(ps.BatteryFlag & 128) && ps.BatteryLifePercent <= 100) {   /* 128: no battery */
+            s->bat_percent = ps.BatteryLifePercent; s->bat_charging = (ps.BatteryFlag & 8) != 0;
+            if (ps.BatteryLifeTime != (DWORD)-1) s->bat_minutes = (int32_t)(ps.BatteryLifeTime / 60);
+        }
+    }
     return 0;
 }
 #else
@@ -355,6 +371,20 @@ static A proc_stats(dstats *s) {
     if (!getrusage(RUSAGE_SELF, &ru)) {
         s->self_user = (uint64_t)ru.ru_utime.tv_sec * 1000000000 + ru.ru_utime.tv_usec * 1000ull;
         s->self_system = (uint64_t)ru.ru_stime.tv_sec * 1000000000 + ru.ru_stime.tv_usec * 1000ull;
+    }
+    /* /sys/class/power_supply: the first battery, and whether any mains supply is online */
+    s->bat_percent = s->bat_minutes = -1;
+    if (DIR *d = opendir("/sys/class/power_supply")) {
+        auto rd = [](const std::string &f) { std::string v; if (FILE *x = fopen(f.c_str(), "r")) { char b[64] = {}; if (fgets(b, sizeof b, x)) v = b; fclose(x); } while (!v.empty() && v.back() == '\n') v.pop_back(); return v; };
+        while (dirent *e = readdir(d)) {
+            std::string dir = std::string("/sys/class/power_supply/") + e->d_name + "/", type = rd(dir + "type");
+            if (type == "Mains" && rd(dir + "online") == "1") s->bat_ac = 1;
+            if (type == "Battery" && s->bat_percent < 0 && rd(dir + "present") != "0" && !rd(dir + "capacity").empty()) {
+                s->bat_percent = atoi(rd(dir + "capacity").c_str());
+                s->bat_charging = rd(dir + "status") == "Charging";
+            }
+        }
+        closedir(d);
     }
     return 0;
 }
