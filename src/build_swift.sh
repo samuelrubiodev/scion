@@ -22,6 +22,14 @@ EOF
 chmod +x $B/bin/libtool; export PATH=$B/bin:$PATH
 # -lSystem, -lobjc, -lc++ find scion's libraries
 for l in libSystem:libSystem.B libobjc:libobjc.A libc++:libc++.1 libFoundation:Foundation; do ln -sf $MW/bin/lib/${l#*:}.dylib $B/sdklib/${l%%:*}.dylib; done
+# Clang-only linker driver flags (CMake 3.29+ forwards CMAKE_SHARED_LINKER_FLAGS to swiftc, which rejects --ld-path)
+cat > $B/link-flags.cmake <<'LFEOF'
+add_link_options(
+  "$<$<LINK_LANGUAGE:C,CXX>:-fuse-ld=lld>"
+  "$<$<LINK_LANGUAGE:C,CXX>:--ld-path=/usr/bin/ld64.lld-18>"
+  "$<$<LINK_LANGUAGE:C,CXX>:-nostdlib>"
+)
+LFEOF
 for a in arm64 x86_64; do
   cat > $B/tc-$a.cmake <<EOF
 set(CMAKE_SYSTEM_NAME Darwin)
@@ -40,7 +48,8 @@ set(CMAKE_RANLIB llvm-ranlib-18)
 set(CMAKE_INSTALL_NAME_TOOL /bin/true)
 set(CMAKE_C_FLAGS_INIT "-isystem $MW/sdk/include -DSWIFT_STDLIB_HAS_TYPE_PRINTING")
 set(CMAKE_CXX_FLAGS_INIT "-DSWIFT_STDLIB_HAS_TYPE_PRINTING -isystem $MW/sdk/libcxx-config -isystem $DEPS/llvm-runtimes/libcxx/include -isystem $DEPS/llvm-runtimes/libcxxabi/include -isystem $MW/sdk/include")
-set(CMAKE_SHARED_LINKER_FLAGS_INIT "-fuse-ld=lld --ld-path=/usr/bin/ld64.lld-18 -nostdlib $MW/bin/lib/libSystem.B.dylib $MW/bin/lib/libc++.1.dylib $MW/bin/lib/libobjc.A.dylib")
+set(CMAKE_SHARED_LINKER_FLAGS_INIT "$MW/bin/lib/libSystem.B.dylib $MW/bin/lib/libc++.1.dylib $MW/bin/lib/libobjc.A.dylib")
+set(CMAKE_PROJECT_INCLUDE "$B/link-flags.cmake")
 set(CMAKE_Swift_FLAGS_INIT "-use-ld=lld -ld-path=/usr/bin/ld64.lld-18 -L$B/sdklib")
 set(CMAKE_TRY_COMPILE_TARGET_TYPE STATIC_LIBRARY)
 set(CMAKE_Swift_COMPILER_WORKS TRUE)
