@@ -635,7 +635,7 @@ NS_SWIFT_NAME(RunLoop)
 - (void)addTimer:(NSTimer *)t forMode:(NSRunLoopMode)m;
 - (void)run; - (void)runUntilDate:(NSDate *)d; - (BOOL)runMode:(NSRunLoopMode)m beforeDate:(NSDate *)d;
 - (void)performBlock:(void (^)(void))b; - (void)performInModes:(NSArray<NSRunLoopMode> *)modes block:(void (^)(void))b;
-- (void)getCFRunLoop;
+- (void *)getCFRunLoop;
 @end
 NS_SWIFT_NAME(Timer)
 @interface NSTimer : NSObject
@@ -1995,8 +1995,8 @@ NS_SWIFT_NAME(URLSessionTaskDelegate)
 - (void)URLSession:(NSURLSession *)s dataTask:(NSURLSessionDataTask *)t didReceiveData:(NSData *)d;
 @end
 @protocol NSURLSessionDownloadDelegate <NSURLSessionTaskDelegate>
-- (void)URLSession:(NSURLSession *)s downloadTask:(NSURLSessionDownloadTask *)t didFinishDownloadingToURL:(NSURL *)location;
 @optional
+- (void)URLSession:(NSURLSession *)s downloadTask:(NSURLSessionDownloadTask *)t didFinishDownloadingToURL:(NSURL *)location;
 - (void)URLSession:(NSURLSession *)s downloadTask:(NSURLSessionDownloadTask *)t didWriteData:(int64_t)n totalBytesWritten:(int64_t)w totalBytesExpectedToWrite:(int64_t)e;
 @end
 NS_SWIFT_NAME(URLSession)
