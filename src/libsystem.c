@@ -73,6 +73,7 @@ int faccessat(int dirfd, const char *p, int mode, int flags) {
 }
 int64_t _scion_metal(int op, uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e) { return H(metal, op, a, b, c, d, e); } /* Metal.framework -> host */
 int64_t _scion_ui(int op, uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e) { return H(ui, op, a, b, c, d, e); } /* AppKit, GameController, AudioToolbox -> host */
+int64_t _scion_location(void *l, int timeout_ms) { return H(proc, PROC_LOCATION, l, timeout_ms); } /* CoreLocation -> host */
 int64_t _scion_net(int op, uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e) { return H(net, op, a, b, c, d, e); } /* Foundation's URLSession -> host */
 int fsync(int fd) { return 0; }   /* ponytail: writes go straight to the OS; no explicit flush */
 int access(const char *p, int mode) { return faccessat(D_AT_FDCWD, p, mode, 0); }
@@ -149,6 +150,9 @@ struct ddirent *readdir(DIR *d) {
 struct ddirent *readdir_i64(DIR *d) __asm__("_readdir$INODE64");
 struct ddirent *readdir_i64(DIR *d) { return readdir(d); }
 int dirfd(DIR *d) { return (int)((intptr_t)d - 1); }
+void rewinddir(DIR *d) { lseek((int)((intptr_t)d - 1), 0, 0); }
+void rewinddir_i64(DIR *d) __asm__("_rewinddir$INODE64");
+void rewinddir_i64(DIR *d) { rewinddir(d); }
 DIR *opendir(const char *p) { int fd = open(p, D_O_DIRECTORY); return fd < 0 ? 0 : fdopendir(fd); }
 DIR *opendir_i(const char *p) __asm__("_opendir$INODE64");
 DIR *opendir_i(const char *p) { return opendir(p); }
@@ -815,6 +819,17 @@ int renameatx_np(int fa, const char *a, int fb, const char *b, unsigned fl) {
     return p && q ? renamex_np(p, q, fl) : -1;
 }
 int proc_pid_rusage(int pid, int flavor, void *buf) { return fail(D_ENOSYS); } /* ponytail: no per-process CPU accounting */
+/* libproc: only this process is visible (ponytail: no listing of the host's processes) */
+int proc_listallpids(void *buf, int size) {
+    if (buf && size >= 4) *(int *)buf = getpid();
+    return 1;
+}
+int proc_pidpath(int pid, void *buf, uint32_t size) {
+    if (pid != getpid()) return fail(D_ESRCH);
+    uint32_t n = size;
+    if (_NSGetExecutablePath(buf, &n)) return fail(D_ENOMEM);
+    return (int)strlen(buf);
+}
 /* PROC_PIDTASKINFO (4) of this process: sizes, CPU times and thread count; nothing about other processes */
 int proc_pidinfo(int pid, int flavor, uint64_t arg, void *buf, int size) {
     if (pid != getpid()) return fail(D_ESRCH);
@@ -826,6 +841,7 @@ int proc_pidinfo(int pid, int flavor, uint64_t arg, void *buf, int size) {
     w[12 + 9] = (int32_t)s.self_threads;   /* pti_threadnum */
     return 96;
 }
+int getattrlist(const char *path, void *attrs, void *buf, size_t size, unsigned opts) { return fail(45 /* ENOTSUP */); }
 void *copyfile_state_alloc(void) { return 0; }
 int copyfile_state_free(void *s) { return 0; }
 int copyfile_state_get(void *s, uint32_t f, void *d) { return -1; }
@@ -1295,7 +1311,8 @@ __asm__(".globl _scion_tlv_get_addr\n_scion_tlv_get_addr:\n"
         " movdqu %xmm8, 192(%rsp)\n movdqu %xmm9, 208(%rsp)\n movdqu %xmm10, 224(%rsp)\n movdqu %xmm11, 240(%rsp)\n"
         " movdqu %xmm12, 256(%rsp)\n movdqu %xmm13, 272(%rsp)\n movdqu %xmm14, 288(%rsp)\n movdqu %xmm15, 304(%rsp)\n"
         " call _scion_tlv_slow\n"
-        " movq 0(%rsp), %rcx\n movq 8(%rsp), %rdx\n movq 16(%rsp), %rsi\n movq 24(%rsp), %rdi\n"
+        " movq 0(%rsp), %rcx\n movq %8(%rsp), %rdx\n"
+        " movq 8(%rsp), %rdx\n movq 16(%rsp), %rsi\n movq 24(%rsp), %rdi\n"
         " movq 32(%rsp), %r8\n movq 40(%rsp), %r9\n movq 48(%rsp), %r10\n movq 56(%rsp), %r11\n"
         " movdqu 64(%rsp), %xmm0\n movdqu 80(%rsp), %xmm1\n movdqu 96(%rsp), %xmm2\n movdqu 112(%rsp), %xmm3\n"
         " movdqu 128(%rsp), %xmm4\n movdqu 144(%rsp), %xmm5\n movdqu 160(%rsp), %xmm6\n movdqu 176(%rsp), %xmm7\n"
