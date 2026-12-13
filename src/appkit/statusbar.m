@@ -64,6 +64,12 @@ static NSRect g_click_rect;
 }
 @end
 
+/* the window holding a status item's button: never shown (the host draws the item), visible as far as apps that
+   check whether the item is on screen can tell, as long as the item is */
+@interface _MWStatusWindow : NSWindow { @public NSStatusItem *_item; } @end
+@implementation _MWStatusWindow
+- (NSWindowOcclusionState)occlusionState { return _item.isVisible ? NSWindowOcclusionStateVisible : 0; }
+@end
 @implementation NSStatusItem {
     CGFloat _length;
     NSStatusBarButton *_button;
@@ -75,7 +81,8 @@ static NSRect g_click_rect;
 }
 - (instancetype)init {
     if (!(self = [super init])) return nil;
-    _win = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 22, 22) styleMask:NSWindowStyleMaskBorderless backing:NSBackingStoreBuffered defer:YES];
+    _win = [[_MWStatusWindow alloc] initWithContentRect:NSMakeRect(0, 0, 22, 22) styleMask:NSWindowStyleMaskBorderless backing:NSBackingStoreBuffered defer:YES];
+    ((_MWStatusWindow *)_win)->_item = self;
     _win.releasedWhenClosed = NO;
     _win.level = NSStatusWindowLevel;
     _button = [[NSStatusBarButton alloc] initWithFrame:NSMakeRect(0, 0, 22, 22)];
@@ -85,7 +92,7 @@ static NSRect g_click_rect;
 }
 - (void)dealloc {
     [NSObject cancelPreviousPerformRequestsWithTarget:self];
-    _button->_item = nil;
+    _button->_item = nil; ((_MWStatusWindow *)_win)->_item = nil;
     [_button release]; [_menu release]; [_view release]; [_autosaveName release];
     [_win close]; [_win release];
     [super dealloc];

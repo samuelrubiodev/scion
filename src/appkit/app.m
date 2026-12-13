@@ -718,7 +718,24 @@ void NSBeep(void) { }
 - (void)openApplicationAtURL:(NSURL *)url configuration:(NSWorkspaceOpenConfiguration *)c completionHandler:(void (^)(NSRunningApplication *, NSError *))h {
     if (h) h(nil, [NSError errorWithDomain:NSCocoaErrorDomain code:4 userInfo:nil]);
 }
+- (NSRunningApplication *)openURL:(NSURL *)url options:(NSUInteger)o configuration:(NSDictionary *)c error:(NSError **)e {
+    if ([self openURL:url]) return nil;   /* opened by the host: no application of ours to hand back */
+    if (e) *e = [NSError errorWithDomain:NSCocoaErrorDomain code:4 userInfo:nil];
+    return nil;
+}
+- (BOOL)unmountAndEjectDeviceAtURL:(NSURL *)url error:(NSError **)e {   /* no removable volumes are managed here */
+    if (e) *e = [NSError errorWithDomain:NSCocoaErrorDomain code:4 userInfo:nil];
+    return NO;
+}
+- (NSRunningApplication *)launchApplicationAtURL:(NSURL *)url options:(NSUInteger)o configuration:(NSDictionary *)c error:(NSError **)e {
+    if (e) *e = [NSError errorWithDomain:NSCocoaErrorDomain code:4 userInfo:nil];
+    return nil;
+}
 @end
+NSString *const NSWorkspaceLaunchConfigurationArguments = @"NSWorkspaceLaunchConfigurationArguments";
+NSString *const NSWorkspaceLaunchConfigurationEnvironment = @"NSWorkspaceLaunchConfigurationEnvironment";
+NSString *const NSWorkspaceLaunchConfigurationAppleEvent = @"NSWorkspaceLaunchConfigurationAppleEvent";
+NSString *const NSWorkspaceLaunchConfigurationArchitecture = @"NSWorkspaceLaunchConfigurationArchitecture";
 /* tests: UI_OPEN only records from now on; the last one as "how target" */
 void mw_workspace_test_dry(void) { ui(UI_TEST, 10, 0, 0, 0, 0); }
 int mw_workspace_test_last(char *buf, int cap) { return (int)ui(UI_TEST, 10, U(buf), (uint64_t)cap, 0, 0); }
