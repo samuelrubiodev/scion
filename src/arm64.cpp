@@ -724,7 +724,8 @@ bool arm64_thread_peek(struct gthread *t, struct darm_state *st, bool *hostcall,
     if (e->suspend_count++ == 0) e->jit->HaltExecution(Dynarmic::HaltReason::UserDefined3);
     for (int i = 0; i < 100 && !e->parked && !e->in_hostcall && e->active.load(std::memory_order_acquire); i++) e->park_ev.wait(10);
     bool ok = e->parked || e->in_hostcall;
-    if (!e->parked) e->take_snapshot();   /* (if !ok, read while it runs: the registers of the last block it left, roughly) */
+    /* in a host call the registers are those it made the call with; running, those of the last block it left, roughly */
+    if (!e->parked) e->take_snapshot();
     *st = e->snap; *hostcall = e->in_hostcall && !e->parked;
     *callbacks = e->callbacks.load(std::memory_order_relaxed); *code_reads = e->code_reads.load(std::memory_order_relaxed);
     if (e->suspend_count > 0 && --e->suspend_count == 0) e->resume_ev.set();

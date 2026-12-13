@@ -400,8 +400,7 @@ int RemoveEventTypesFromHandler(void *h, unsigned long n, const void *types) {
     return -50;
 }
 
-/* ServiceManagement: no launchd jobs, login items cannot be set */
-const void *SMCopyAllJobDictionaries(const void *domain) { return 0; }
+/* ServiceManagement: login items cannot be set (SMCopyAllJobDictionaries, an empty list of jobs, is in Foundation) */
 unsigned char SMJobSubmit(const void *domain, const void *job, const void *auth, void **error) { if (error) *error = 0; return 0; }
 unsigned char SMLoginItemSetEnabled(const void *identifier, unsigned char enabled) { return 0; }
 
