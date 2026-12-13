@@ -13,7 +13,7 @@ public struct LocalizedStringResource: Equatable, Hashable, ExpressibleByStringI
     public var description: String { String(localized: self) }
 }
 extension String {
-    public init(localized resource: LocalizedStringResource) {
+    @_disfavoredOverload public init(localized resource: LocalizedStringResource) {
         self = resource.bundle.localizedString(forKey: resource.key, value: nil, table: resource.table)
     }
 }

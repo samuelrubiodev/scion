@@ -88,7 +88,8 @@ FOUNDATION_SOURCES="Foundation.swift Boxing.swift ReferenceConvertible.swift Che
   CharacterSet.swift URL.swift NSURL.swift URLComponents.swift Codable.swift JSONEncoder.swift PlistEncoder.swift IndexPath.swift UUID.swift IndexSet.swift NSIndexSet.swift
   Decimal.swift Notification.swift NSPredicate.swift NSUndoManager.swift
   Publishers+Locking.swift Publishers+NotificationCenter.swift Publishers+Timer.swift
-  Schedulers+Date.swift Schedulers+RunLoop.swift $MW/src/swift/AttributedString.swift $MW/src/swift/LocalizedStringResource.swift"
+  Schedulers+Date.swift Schedulers+RunLoop.swift Publishers+KeyValueObserving.swift
+  $MW/src/swift/AttributedString.swift $MW/src/swift/LocalizedStringResource.swift $MW/src/swift/FoundationModern.swift"
 for a in ${FOUNDATION_ARCHS:-x86_64 arm64}; do
   ov $a Foundation $(for f in $FOUNDATION_SOURCES; do case $f in /*) echo $f;; *) echo $F/$f;; esac; done) $MW/bin/lib/Foundation.dylib $MW/out/swift/$a/Combine.dylib
   # AppKit after Foundation: its methods that return String bridge through Foundation's overlay (without it, Swift

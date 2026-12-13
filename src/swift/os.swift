@@ -21,3 +21,11 @@ extension OSLog {
 /// scion keeps no log, so the message and its arguments are not formatted
 public func os_log(_ message: StaticString, dso: UnsafeRawPointer? = #dsohandle, log: OSLog = .default, type: OSLogType = .default, _ args: CVarArg...) {}
 public func os_log(_ type: OSLogType, dso: UnsafeRawPointer = #dsohandle, log: OSLog = .default, _ message: StaticString, _ args: CVarArg...) {}
+
+/// os.Logger (macOS 11): its log methods are compiled into the app (with OSLogMessage), so only the log object is here
+public struct Logger: @unchecked Sendable {
+    public let logObject: OSLog
+    public init(subsystem: String, category: String) { logObject = OSLog(subsystem: subsystem, category: category) }
+    public init(_ logObject: OSLog) { self.logObject = logObject }
+    public init() { logObject = .default }
+}
