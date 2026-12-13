@@ -118,6 +118,22 @@ final class _MWNoHitNode: _MWNode {
         return content(c)
     }
 }
+/// ponytail: a changed value starts the task again without cancelling the previous one
+@frozen public struct _TaskValueModifier<Value>: ViewModifier, _MWModifier where Value: Equatable {
+    public var action: @Sendable () async -> Void
+    public var priority: TaskPriority
+    public var value: Value
+    @inlinable public init(value: Value, priority: TaskPriority, action: @escaping @Sendable () async -> Void) {
+        self.action = action; self.priority = priority; self.value = value
+    }
+    public typealias Body = Never
+    func _mwModify(_ c: _MWContext, _ content: @escaping (_MWContext) -> [_MWNode]) -> [_MWNode] {
+        let a = action, p = priority
+        c.host.appeared(c.path) { Task(priority: p) { await a() } }
+        c.host.changed(c.path + "/id", value) { _ in Task(priority: p) { await a() } }
+        return content(c)
+    }
+}
 @frozen public struct _HoverRegionModifier: ViewModifier, _MWModifier {
     public let callback: (Bool) -> Void
     @inlinable public init(_ callback: @escaping (Bool) -> Void) { self.callback = callback }
@@ -240,4 +256,7 @@ extension View {
         modifier(_TaskModifier(priority: priority, action: action))
     }
     @inlinable public func onHover(perform action: @escaping (Bool) -> Void) -> some View { modifier(_HoverRegionModifier(action)) }
+    @inlinable public func task<T>(id value: T, priority: TaskPriority = .userInitiated, @_inheritActorContext _ action: @escaping @Sendable () async -> Void) -> some View where T: Equatable {
+        modifier(_TaskValueModifier(value: value, priority: priority, action: action))
+    }
 }
