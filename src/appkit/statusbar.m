@@ -78,10 +78,14 @@ static NSRect g_click_rect;
     NSString *_autosaveName;
     BOOL _visible;
     NSStatusItemBehavior _behavior;
+    NSPoint _clickPoint;
+    BOOL _hasClickPoint;
 }
 - (instancetype)init {
     if (!(self = [super init])) return nil;
-    _win = [[_MWStatusWindow alloc] initWithContentRect:NSMakeRect(0, 0, 22, 22) styleMask:NSWindowStyleMaskBorderless backing:NSBackingStoreBuffered defer:YES];
+    NSScreen *sc = [NSScreen mainScreen];
+    NSRect initRect = sc ? NSMakeRect(NSMaxX(sc.visibleFrame) - 22, NSMaxY(sc.visibleFrame), 22, 22) : NSMakeRect(0, 0, 22, 22);
+    _win = [[_MWStatusWindow alloc] initWithContentRect:initRect styleMask:NSWindowStyleMaskBorderless backing:NSBackingStoreBuffered defer:YES];
     ((_MWStatusWindow *)_win)->_item = self;
     _win.releasedWhenClosed = NO;
     _win.level = NSStatusWindowLevel;
@@ -138,7 +142,8 @@ static NSRect g_click_rect;
 - (void)setEnabled:(BOOL)e { _button.enabled = e; }
 - (NSInteger)sendActionOn:(NSInteger)m { return [_button sendActionOn:m]; }
 - (void)popUpStatusItemMenu:(NSMenu *)m {
-    NSMenuItem *i = mw_popup_choose(m, _win, NSMakePoint(0, 0));
+    NSPoint pt = _hasClickPoint ? NSMakePoint(_clickPoint.x - _win.frame.origin.x, _clickPoint.y - _win.frame.origin.y) : NSMakePoint(0, 0);
+    NSMenuItem *i = mw_popup_choose(m, _win, pt);
     if (i.enabled) [i.menu performActionForItemAtIndex:[i.menu indexOfItem:i]];
 }
 - (void)drawStatusBarBackgroundInRect:(NSRect)r withHighlight:(BOOL)h { }
@@ -202,13 +207,20 @@ static NSRect g_click_rect;
 }
 - (void)_mwClick:(const MwEvent *)h {
     CGFloat s = mw_scale0();
-    NSRect r = NSMakeRect(h->x / s, mw_height0() - (h->y + h->dy) / s, fmax(h->dx / s, 1), fmax(h->dy / s, 1));
+    NSRect raw = NSMakeRect(h->x / s, mw_height0() - (h->y + h->dy) / s, fmax(h->dx / s, 1), fmax(h->dy / s, 1));
+    NSScreen *sc = [NSScreen mainScreen];
+    for (NSScreen *scr in [NSScreen screens]) if (NSIntersectsRect(scr.frame, raw)) { sc = scr; break; }
+    /* Anchor the virtual status item at the top-right edge (simulating the macOS menu bar) so popovers
+       like Itsycal and eul open at top-right, while keeping the raw tray click point for context menus. */
+    NSRect r = sc ? NSMakeRect(NSMaxX(sc.visibleFrame) - raw.size.width, NSMaxY(sc.visibleFrame), raw.size.width, [NSStatusBar systemStatusBar].thickness) : raw;
+    _clickPoint = NSMakePoint(NSMidX(raw), NSMidY(raw));
+    _hasClickPoint = YES;
     g_click_time = 0;   /* the item's own window is not a popover */
     [_win setFrame:r display:NO];
     [[NSNotificationCenter defaultCenter] postNotificationName:NSWindowDidMoveNotification object:_win];
     NSView *v = _view ? _view : _button;
     [v setFrame:NSMakeRect(0, 0, r.size.width, r.size.height)];
-    g_click_time = [NSDate timeIntervalSinceReferenceDate]; g_click_rect = r;
+    g_click_time = [NSDate timeIntervalSinceReferenceDate]; g_click_rect = raw;
     BOOL right = h->button == 1;
     NSEvent *e = [NSEvent mouseEventWithType:right ? NSEventTypeRightMouseDown : NSEventTypeLeftMouseDown
                                     location:NSMakePoint(r.size.width / 2, r.size.height / 2) modifierFlags:h->modifiers
