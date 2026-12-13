@@ -7,6 +7,8 @@
 #include "scion.h"
 #include <algorithm>
 #include <mutex>
+#include <chrono>
+#include <string.h>
 #ifdef _WIN32
 #include <windows.h>
 #include <psapi.h>
@@ -19,6 +21,7 @@
 #include <signal.h>
 #include <spawn.h>
 #include <sys/wait.h>
+#include <dlfcn.h>
 #endif
 
 static inline A G(A x) { return g_guest_arm ? (A)arm64_translate((uint64_t)x) : x; }
@@ -357,12 +360,96 @@ static A proc_stats(dstats *s) {
 }
 #endif
 
+/* ---------------------------------------------------------------- PROC_LOCATION */
+static int64_t now_ms() { return (int64_t)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count(); }
+#ifndef _WIN32
+/* GeoClue 2 on the system bus, through libgio when it is installed (dlopen: no build dependency). A client is made
+ * once and started; its Location property names the latest fix */
+static int64_t geoclue(dlocation *l, int timeout_ms) {
+    typedef void *(*bus_get_t)(int, void *, void **);
+    typedef void *(*call_t)(void *, const char *, const char *, const char *, const char *, void *, const void *, int, int, void *, void **);
+    typedef void *(*vnew_t)(const char *, ...);
+    typedef void (*vget_t)(void *, const char *, ...);
+    typedef void (*unref_t)(void *);
+    static void *gio = dlopen("libgio-2.0.so.0", RTLD_NOW | RTLD_LOCAL);
+    if (!gio) return -D_EACCES;
+    static auto bus_get = (bus_get_t)dlsym(gio, "g_bus_get_sync");
+    static auto call = (call_t)dlsym(gio, "g_dbus_connection_call_sync");
+    static auto vnew = (vnew_t)dlsym(gio, "g_variant_new");
+    static auto vget = (vget_t)dlsym(gio, "g_variant_get");
+    static auto unref = (unref_t)dlsym(gio, "g_variant_unref");
+    static auto vstring = (vnew_t)dlsym(gio, "g_variant_new_string");
+    static auto vuint = (void *(*)(uint32_t))dlsym(gio, "g_variant_new_uint32");
+    static auto vgetd = (double (*)(void *))dlsym(gio, "g_variant_get_double");
+    static auto vgetu64 = (uint64_t (*)(void *))dlsym(gio, "g_variant_get_uint64");
+    static auto vgets = (const char *(*)(void *, size_t *))dlsym(gio, "g_variant_get_string");
+    if (!bus_get || !call || !vnew || !vget || !unref || !vstring || !vuint || !vgetd || !vgetu64 || !vgets) return -D_EACCES;
+    static std::mutex mu; std::lock_guard<std::mutex> g(mu);
+    static void *bus; static std::string client;
+    const char *svc = "org.freedesktop.GeoClue2", *props = "org.freedesktop.DBus.Properties";
+    if (!bus && !(bus = bus_get(1 /* G_BUS_TYPE_SYSTEM */, nullptr, nullptr))) return -D_EACCES;
+    auto get = [&](const char *path, const char *iface, const char *name) -> void * {   /* a property's value, or null */
+        void *r = call(bus, svc, path, props, "Get", vnew("(ss)", iface, name), nullptr, 0, 5000, nullptr, nullptr);
+        if (!r) return nullptr;
+        void *v = nullptr; vget(r, "(v)", &v); unref(r); return v;
+    };
+    if (client.empty()) {
+        void *r = call(bus, svc, "/org/freedesktop/GeoClue2/Manager", "org.freedesktop.GeoClue2.Manager", "GetClient", nullptr, nullptr, 0, 5000, nullptr, nullptr);
+        if (!r) return -D_EACCES;
+        char *path = nullptr; vget(r, "(o)", &path); client = path ? path : ""; unref(r);
+        const char *ci = "org.freedesktop.GeoClue2.Client";
+        void *x = call(bus, svc, client.c_str(), props, "Set", vnew("(ssv)", ci, "DesktopId", vstring("scion")), nullptr, 0, 5000, nullptr, nullptr);
+        if (x) unref(x);
+        x = call(bus, svc, client.c_str(), props, "Set", vnew("(ssv)", ci, "RequestedAccuracyLevel", vuint(8 /* exact */)), nullptr, 0, 5000, nullptr, nullptr);
+        if (x) unref(x);
+        x = call(bus, svc, client.c_str(), ci, "Start", nullptr, nullptr, 0, 10000, nullptr, nullptr);
+        if (!x) { client.clear(); return -D_EACCES; }   /* refused (no agent, or not allowed) */
+        unref(x);
+    }
+    for (int waited = 0;; waited += 100) {
+        std::string at;
+        if (void *v = get(client.c_str(), "org.freedesktop.GeoClue2.Client", "Location")) { at = vgets(v, nullptr); unref(v); }
+        if (!at.empty() && at != "/") {
+            const char *li = "org.freedesktop.GeoClue2.Location";
+            auto num = [&](const char *n, double dflt) { void *v = get(at.c_str(), li, n); double d = v ? vgetd(v) : dflt; if (v) unref(v); return d; };
+            l->lat = num("Latitude", 0); l->lon = num("Longitude", 0); l->hacc = num("Accuracy", -1);
+            l->alt = num("Altitude", 0); l->speed = num("Speed", -1); l->course = num("Heading", -1);
+            double alt_unknown = -1.7976931348623157e308; if (l->alt <= alt_unknown) l->alt = 0, l->vacc = -1;
+            l->time_ms = now_ms();
+            if (void *v = get(at.c_str(), li, "Timestamp")) { uint64_t sec = 0, usec = 0; vget(v, "(tt)", &sec, &usec); unref(v); if (sec) l->time_ms = (int64_t)(sec * 1000 + usec / 1000); }
+            return 0;
+        }
+        if (waited >= timeout_ms) return -60;
+        usleep(100000);
+    }
+}
+#endif
+static int64_t proc_location(dlocation *l, int timeout_ms) {
+    if (timeout_ms < 0) timeout_ms = 0;
+    if (timeout_ms > 30000) timeout_ms = 30000;
+    *l = dlocation{0, 0, 0, -1, -1, -1, -1, now_ms()};
+    if (const char *e = getenv("SCION_LOCATION")) {
+        if (!strcmp(e, "off")) return -D_EACCES;
+        double v[4] = {0, 0, 65, 0}; int n = sscanf(e, "%lf,%lf,%lf,%lf", &v[0], &v[1], &v[2], &v[3]);
+        if (n < 2) return -D_EACCES;
+        l->lat = v[0]; l->lon = v[1]; l->hacc = v[2]; l->alt = v[3]; l->vacc = n >= 4 ? 10 : -1;
+        return 0;
+    }
+#ifdef _WIN32
+    (void)timeout_ms;
+    return -D_EACCES;   /* ponytail: Windows' location service (WinRT Geolocator) is not used yet: SCION_LOCATION only */
+#else
+    return geoclue(l, timeout_ms);
+#endif
+}
+
 HCABI A hc_proc(A op, A a, A b, A c, A, A) {
     switch (op) {
     case PROC_SPAWN: { dspawn *s = GP<dspawn>(a); return s ? proc_spawn(s) : -D_EINVAL; }
     case PROC_WAIT: return proc_wait(a, b, c);
     case PROC_KILL: return proc_kill(a, b);
     case PROC_STATS: { dstats *s = GP<dstats>(a); if (!s) return -D_EINVAL; *s = dstats{}; return proc_stats(s); }
+    case PROC_LOCATION: { dlocation *l = GP<dlocation>(a); return l ? proc_location(l, (int)b) : -D_EINVAL; }
     }
     return -D_EINVAL;
 }
