@@ -228,8 +228,14 @@ extension Shape {
     public static func _makeViewList(view: _GraphValue<Self>, inputs: _ViewListInputs) -> _ViewListOutputs { _ViewListOutputs() }
     public func fill<S>(_ content: S, style: FillStyle = FillStyle()) -> some View where S: ShapeStyle { _ShapeView(shape: self, style: content, fillStyle: style) }
     public func fill(style: FillStyle = FillStyle()) -> _ShapeView<Self, ForegroundStyle> { _ShapeView(shape: self, style: ForegroundStyle(), fillStyle: style) }
-    public func stroke<S>(_ content: S, style: StrokeStyle) -> some View where S: ShapeStyle { _MWStrokeView(shape: self, style: content, stroke: style) }
-    public func stroke<S>(_ content: S, lineWidth: CGFloat = 1) -> some View where S: ShapeStyle { stroke(content, style: StrokeStyle(lineWidth: lineWidth)) }
+    @_disfavoredOverload public func stroke<S>(_ content: S, style: StrokeStyle) -> some View where S: ShapeStyle { _MWStrokeView(shape: self, style: content, stroke: style) }
+    @_disfavoredOverload public func stroke<S>(_ content: S, lineWidth: CGFloat = 1) -> some View where S: ShapeStyle { stroke(content, style: StrokeStyle(lineWidth: lineWidth)) }
+    @_alwaysEmitIntoClient public func stroke<S>(_ content: S, style: StrokeStyle, antialiased: Bool = true) -> StrokeShapeView<Self, S, EmptyView> where S: ShapeStyle {
+        StrokeShapeView(shape: self, style: content, strokeStyle: style, isAntialiased: antialiased, background: EmptyView())
+    }
+    @_alwaysEmitIntoClient public func stroke<S>(_ content: S, lineWidth: CGFloat = 1, antialiased: Bool = true) -> StrokeShapeView<Self, S, EmptyView> where S: ShapeStyle {
+        stroke(content, style: StrokeStyle(lineWidth: lineWidth), antialiased: antialiased)
+    }
     public func stroke(style: StrokeStyle) -> some Shape { _StrokedShape(shape: self, style: style) }
     public func stroke(lineWidth: CGFloat = 1) -> some Shape { stroke(style: StrokeStyle(lineWidth: lineWidth)) }
     @inlinable public func trim(from startFraction: CGFloat = 0, to endFraction: CGFloat = 1) -> some Shape {
@@ -445,5 +451,53 @@ extension InsettableShape {
     }
     @inlinable public func strokeBorder(lineWidth: CGFloat = 1, antialiased: Bool = true) -> some View {
         strokeBorder(style: StrokeStyle(lineWidth: lineWidth), antialiased: antialiased)
+    }
+}
+
+// MARK: - shape views (macOS 14): a shape stroked with a style, above a background
+
+public protocol ShapeView<Content>: View {
+    associatedtype Content: Shape
+    var shape: Self.Content { get }
+}
+@frozen public struct StrokeShapeView<Content, Style, Background>: ShapeView where Content: Shape, Style: ShapeStyle, Background: View {
+    @usableFromInline internal typealias ViewType = ModifiedContent<_ShapeView<_StrokedShape<Content>, Style>, _BackgroundModifier<Background>>
+    @usableFromInline internal var view: StrokeShapeView<Content, Style, Background>.ViewType
+    @_alwaysEmitIntoClient public var shape: Content {
+        get { view.content.shape.shape }
+        set { view.content.shape.shape = newValue }
+    }
+    @_alwaysEmitIntoClient public var style: Style {
+        get { view.content.style }
+        set { view.content.style = newValue }
+    }
+    @_alwaysEmitIntoClient public var strokeStyle: StrokeStyle {
+        get { view.content.shape.style }
+        set { view.content.shape.style = newValue }
+    }
+    @_alwaysEmitIntoClient public var isAntialiased: Bool {
+        get { view.content.fillStyle.isAntialiased }
+        set { view.content.fillStyle.isAntialiased = newValue }
+    }
+    @_alwaysEmitIntoClient public var background: Background {
+        get { view.modifier.background }
+        set { view.modifier.background = newValue }
+    }
+    @_alwaysEmitIntoClient public init(shape: Content, style: Style, strokeStyle: StrokeStyle, isAntialiased: Bool, background: Background) {
+        view = .init(content: _ShapeView(shape: _StrokedShape(shape: shape, style: strokeStyle), style: style, fillStyle: .init(antialiased: isAntialiased)),
+                     modifier: .init(background: background))
+    }
+    public typealias Body = Never
+    public var body: Never { _primitive("StrokeShapeView") }
+}
+extension StrokeShapeView: _MWResolvable {
+    func _mwNodes(_ c: _MWContext) -> [_MWNode] { _mwResolve(view, c) }
+}
+extension ShapeView {
+    @_alwaysEmitIntoClient public func stroke<S>(_ content: S, style: StrokeStyle, antialiased: Bool = true) -> StrokeShapeView<Self.Content, S, Self> where S: ShapeStyle {
+        StrokeShapeView(shape: shape, style: content, strokeStyle: style, isAntialiased: antialiased, background: self)
+    }
+    @_alwaysEmitIntoClient public func stroke<S>(_ content: S, lineWidth: CGFloat = 1, antialiased: Bool = true) -> StrokeShapeView<Self.Content, S, Self> where S: ShapeStyle {
+        stroke(content, style: StrokeStyle(lineWidth: lineWidth), antialiased: antialiased)
     }
 }

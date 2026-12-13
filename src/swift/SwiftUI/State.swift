@@ -420,10 +420,33 @@ extension AppStorage {
     public init(wrappedValue: Value, _ key: String, store: UserDefaults? = nil) where Value == Data {
         self.init(key, store: store, default: wrappedValue, read: { $0.data(forKey: key) }, write: { $0.set($1, forKey: key) })
     }
+    public init(wrappedValue: Value, _ key: String, store: UserDefaults? = nil) where Value == URL {
+        self.init(key, store: store, default: wrappedValue, read: { $0.url(forKey: key) }, write: { $0.set($1, forKey: key) })
+    }
     public init(wrappedValue: Value, _ key: String, store: UserDefaults? = nil) where Value: RawRepresentable, Value.RawValue == Int {
         self.init(key, store: store, default: wrappedValue, read: { ($0.object(forKey: key) as? Int).flatMap(Value.init(rawValue:)) }, write: { $0.set($1.rawValue, forKey: key) })
     }
     public init(wrappedValue: Value, _ key: String, store: UserDefaults? = nil) where Value: RawRepresentable, Value.RawValue == String {
         self.init(key, store: store, default: wrappedValue, read: { $0.string(forKey: key).flatMap(Value.init(rawValue:)) }, write: { $0.set($1.rawValue, forKey: key) })
+    }
+}
+extension AppStorage where Value: ExpressibleByNilLiteral {
+    public init(_ key: String, store: UserDefaults? = nil) where Value == Bool? {
+        self.init(key, store: store, default: nil, read: { $0.object(forKey: key) as? Bool }, write: { $0.set($1, forKey: key) })
+    }
+    public init(_ key: String, store: UserDefaults? = nil) where Value == Int? {
+        self.init(key, store: store, default: nil, read: { $0.object(forKey: key) as? Int }, write: { $0.set($1, forKey: key) })
+    }
+    public init(_ key: String, store: UserDefaults? = nil) where Value == Double? {
+        self.init(key, store: store, default: nil, read: { $0.object(forKey: key) as? Double }, write: { $0.set($1, forKey: key) })
+    }
+    public init(_ key: String, store: UserDefaults? = nil) where Value == String? {
+        self.init(key, store: store, default: nil, read: { $0.string(forKey: key) }, write: { $0.set($1, forKey: key) })
+    }
+    public init(_ key: String, store: UserDefaults? = nil) where Value == URL? {
+        self.init(key, store: store, default: nil, read: { $0.url(forKey: key) }, write: { $0.set($1, forKey: key) })
+    }
+    public init(_ key: String, store: UserDefaults? = nil) where Value == Data? {
+        self.init(key, store: store, default: nil, read: { $0.data(forKey: key) }, write: { $0.set($1, forKey: key) })
     }
 }
