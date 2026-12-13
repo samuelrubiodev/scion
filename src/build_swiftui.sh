@@ -1,9 +1,10 @@
 #!/bin/sh
-# Builds scion's own Swift frameworks for x86_64 and arm64: Combine (src/swift/Combine) and SwiftUI (src/swift/SwiftUI),
+# Builds scion's own Swift frameworks for x86_64 and arm64: Combine, Symbols, UniformTypeIdentifiers, SwiftUI and Charts
+# (src/swift/NAME),
 # with the module names and install names of Apple's (/System/Library/Frameworks/X.framework/Versions/A/X), so apps
 # compiled by Apple bind to them -> bin/lib/X.dylib and out/swift/<arch>/X.swiftmodule.
 # Needs src/build_swift.sh, src/build_swift_concurrency.sh and src/build_swift_overlays.sh first.
-# ONLY=Combine or ONLY=SwiftUI rebuilds one of them; ARCHS=x86_64 one architecture (build_swift_overlays.sh builds
+# ONLY="Symbols SwiftUI Charts" rebuilds some of them (in that order: SwiftUI uses Symbols, Charts SwiftUI); ARCHS=x86_64 one architecture (build_swift_overlays.sh builds
 # Combine between the Darwin and the Dispatch overlays, which use it).
 set -e
 MW=$(cd "$(dirname "$0")/.." && pwd)
@@ -23,10 +24,15 @@ fw() {
     $MW/src/swift/$n/*.swift '"$@"' > $B/$n-$a.log 2>&1 \
     || { echo "compilation failed ($n, $a): $B/$n-$a.log"; grep -m8 "error" $B/$n-$a.log; exit 1; }
 }
-for n in ${ONLY:-Combine}; do
+for n in ${ONLY:-Combine Symbols UniformTypeIdentifiers SwiftUI Charts}; do
   # lib$n.dylib: the module's autolink entry is -l$n (Apple's is -framework $n)
   # scion's ObjC frameworks: their module maps autolink -lAppKit, -lFoundation (scion names them AppKit.dylib, ...)
-  deps=""; [ $n = SwiftUI ] && deps="$MW/bin/lib/AppKit.dylib $MW/bin/lib/Foundation.dylib"
+  case $n in
+    SwiftUI) deps="$MW/bin/lib/AppKit.dylib $MW/bin/lib/Foundation.dylib $MW/bin/lib/Symbols.dylib" ;;
+    UniformTypeIdentifiers) deps="$MW/bin/lib/Foundation.dylib" ;;
+    Charts) deps="$MW/bin/lib/SwiftUI.dylib $MW/bin/lib/AppKit.dylib $MW/bin/lib/Foundation.dylib" ;;
+    *) deps="" ;;
+  esac
   for a in ${ARCHS:-x86_64 arm64}; do fw $a $n $deps; ln -sf $n.dylib $MW/out/swift/$a/lib$n.dylib; done
   [ -f $MW/out/swift/arm64/$n.dylib ] && [ -f $MW/out/swift/x86_64/$n.dylib ] || continue
   llvm-lipo-18 -create $MW/out/swift/arm64/$n.dylib $MW/out/swift/x86_64/$n.dylib -output $MW/bin/lib/$n.dylib
