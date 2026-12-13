@@ -152,10 +152,11 @@ jobs:
           set +e
           bash tests/apps/fetch.sh >/dev/null
           [ -n "$DISPLAY" ] || { pgrep -f "Xvfb :88" >/dev/null || (Xvfb :88 -screen 0 1280x1024x24 -nolisten tcp >/dev/null 2>&1 &); sleep 2; export DISPLAY=:88; }
-          for app in PureMac; do for arch in arm64 x86_64; do
+          for app in PureMac eul; do for arch in arm64 x86_64; do
             echo "::group::$app ($arch)"
-            SCION_ARCH=$arch SCION_TRACE=1 SCION_TEST_GUI=20 SCION_THREAD_DUMP=60 timeout 180 bin/scion "out/tests/apps/$app.app" > out/app.txt 2>&1; echo "exit $?"
+            SCION_ARCH=$arch SCION_TRACE=1 SCION_TEST_CLICK=10 SCION_TEST_GUI=20 SCION_THREAD_DUMP=60 timeout 180 bin/scion "out/tests/apps/$app.app" > out/app.txt 2>&1; echo "exit $?"
             grep -v '^\[scion\]' out/app.txt | tail -n 120
+            echo "-- last trace lines:"; grep '^\[scion\]' out/app.txt | grep -v 'unimplemented weak import' | tail -n 40
             grep 'unimplemented import' out/app.txt | sed 's/.*import: //' | sort -u > out/missing.txt
             echo "$(wc -l < out/missing.txt) unimplemented imports:"; cat out/missing.txt
             grep 'unimplemented weak import' out/app.txt | sed 's/.*: //' | sort -u > out/weak.txt
@@ -168,6 +169,8 @@ jobs:
         run: |
           export SCION="$PWD/bin/scion"
           bash tests/run.sh Whisky
+          bash tests/run.sh PureMac
+          bash tests/run.sh eul
           bash tests/run.sh PureMac
 
       - name: Keep the Swift libraries and test programs
