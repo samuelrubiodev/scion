@@ -86,7 +86,7 @@ enum Test {
         ok(m.count == 3, "the stepper stops at its upper bound (\(m.count))")
 
         m.id = 5
-        pause()
+        for _ in 0..<20 where m.runs.count < 2 { pause(0.1) }   /* the task starts asynchronously: up to 2 s on a busy runner */
         ok(m.runs == [0, 5], "task(id:) runs again when the id changes (\(m.runs))")
 
         let doc = Doc()

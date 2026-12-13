@@ -102,6 +102,8 @@ struct Content: View {
             }
             Delegating { Text("V1"); Text("V2") }
             layout { Text("A1"); Text("A2") }
+            ZStack(alignment: .topLeading) { Text("P0"); Text("P1").position(x: 60, y: 30) }
+                .frame(width: 120, height: 60, alignment: .topLeading)
         }
         .padding()
         .frame(width: 400, height: 400, alignment: .topLeading)
@@ -141,6 +143,9 @@ enum Test {
 
         let v1 = f("V1"), v2 = f("V2")
         ok(v2[0] == v1[0] && near(v2[1], v1[1] + v1[3] + 2), "VStackLayout's methods in a layout (\(v1) \(v2))")
+
+        let p0 = f("P0"), p1 = f("P1")
+        ok(near(p1[0] + p1[2] / 2, p0[0] + 60) && near(p1[1] + p1[3] / 2, p0[1] + 30), "position(x:y:) centres the view there (\(p0) \(p1))")
 
         var a1 = f("A1"), a2 = f("A2")
         ok(a2[1] == a1[1] && a2[0] > a1[0], "AnyLayout as HStackLayout (\(a1) \(a2))")

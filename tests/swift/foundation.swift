@@ -103,4 +103,13 @@ catch let e as NSError { check(e.domain == NSCocoaErrorDomain || e.domain == NSP
 enum MyError: Error { case bad }
 check((MyError.bad as NSError).domain.contains("MyError"), "Swift Error as NSError")
 
+// key-value observing announced by hand with key paths
+final class KVOBox: NSObject { @objc dynamic var n = 0 }
+let box = KVOBox()
+var kvoSeen = 0
+let kvoObs = box.observe(\.n) { _, _ in kvoSeen += 1 }
+box.willChangeValue(for: \.n); box.didChangeValue(for: \.n)
+check(kvoSeen == 1, "willChangeValue(for:) / didChangeValue(for:) (\(kvoSeen))")
+kvoObs.invalidate()
+
 print(fails == 0 ? "FOUNDATION OK" : "FOUNDATION: \(fails) FAILURES")
