@@ -78,7 +78,7 @@ jobs:
             bin/lib/libswift*.dylib
             bin/lib/Combine.dylib
             sdk/darwin/usr/lib/swift
-          key: swift-base-v2-${{ hashFiles('src/build_swift.sh', 'src/build_swift_overlays.sh', 'src/build_swift_concurrency.sh', 'src/build_swiftui.sh', 'scripts/fetch-deps.sh', 'patches/swift-*', 'src/swift/*.swift', 'src/swift/Combine/**', 'sdk/**') }}
+          key: swift-base-v3-${{ hashFiles('src/build_swift.sh', 'src/build_swift_overlays.sh', 'src/build_swift_concurrency.sh', 'src/build_swiftui.sh', 'scripts/fetch-deps.sh', 'patches/swift-*', 'src/swift/*.swift', 'src/swift/Combine/**', 'sdk/**') }}
       # the runtime alone (most of the time) is cached too, so a failing overlay does not rebuild it
       - name: Restore the Swift runtime
         id: core
@@ -106,7 +106,7 @@ jobs:
       - name: Build the overlays and the concurrency library
         if: steps.base.outputs.cache-hit != 'true'
         run: |
-          bash src/build_swift_overlays.sh && bash src/build_swift_concurrency.sh || { for l in out/swift-build/*.log out/swift-build/*/*.log; do [ -f "$l" ] && { echo "== $l"; grep -n -A12 "Stack dump\|While \|error:" "$l" | head -120; tail -n 15 "$l"; }; done; exit 1; }
+          bash src/build_swift_overlays.sh && bash src/build_swift_concurrency.sh && FOUNDATION_ONLY=1 bash src/build_swift_overlays.sh || { for l in out/swift-build/*.log out/swift-build/*/*.log; do [ -f "$l" ] && { echo "== $l"; grep -n -A12 "Stack dump\|While \|error:" "$l" | head -120; tail -n 15 "$l"; }; done; exit 1; }
       - name: Save the Swift runtime, overlays and concurrency library
         if: steps.base.outputs.cache-hit != 'true'
         uses: actions/cache/save@v6
@@ -121,10 +121,12 @@ jobs:
 
       - name: Build SwiftUI
         run: |
-          ONLY="Symbols UniformTypeIdentifiers SwiftUI Charts" bash src/build_swiftui.sh || { tail -n 60 out/swift-build/frameworks/*.log; exit 1; }
+          ONLY="Symbols UniformTypeIdentifiers SwiftUI Charts CryptoKit" bash src/build_swiftui.sh || { tail -n 60 out/swift-build/frameworks/*.log; exit 1; }
 
       - name: Check SwiftUI's symbols against Apple's (tests/swift/swiftui-abi.txt)
-        run: bash tests/swift/abi.sh && bash tests/swift/abi.sh bin/lib/Charts.dylib tests/swift/charts-abi.txt
+        run: |
+          bash tests/swift/abi.sh && bash tests/swift/abi.sh bin/lib/Charts.dylib tests/swift/charts-abi.txt && bash tests/swift/abi.sh bin/lib/CryptoKit.dylib tests/swift/cryptokit-abi.txt
+          bash tests/swift/abi.sh bin/lib/libswiftFoundation.dylib tests/swift/foundation-abi.txt && bash tests/swift/abi.sh bin/lib/UniformTypeIdentifiers.dylib tests/swift/uti-abi.txt
 
       - name: Build the tests
         run: bash tests/build.sh
@@ -166,6 +168,7 @@ jobs:
         run: |
           export SCION="$PWD/bin/scion"
           bash tests/run.sh Whisky
+          bash tests/run.sh PureMac
 
       - name: Keep the Swift libraries and test programs
         if: always()

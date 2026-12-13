@@ -27,6 +27,8 @@ Foundation {arch}                  | FOUNDATION OK        | 0   | - | foundation
 Foundation 2 {arch}                | FOUNDATION2 OK       | 0   | - | foundation2_{arch}
 URLSession, HTTP {arch}            | URLSESSION OK        | 0   | - | urlsession_{arch}
 NSTask {arch}                      | TASK OK              | 0   | - | task_{arch}
+CoreLocation {arch}                | LOCATION OK          | 0   | SCION_LOCATION=40.4168,-3.7038,25,650 | location_{arch}
+CoreLocation denied {arch}         | LOCATION OK          | 0   | SCION_LOCATION=off | location_{arch} off
 NSRegularExpression {arch}         | REGEX OK             | 0   | - | regex_{arch}
 NSInvocation, NSUndoManager {arch} | INVOCATIONS OK       | 0   | - | invocations_{arch}
 QuartzCore, CountedSet, DateComponents {arch} | QUARTZCORE OK        | 0   | - | quartzcore_{arch}
@@ -83,6 +85,7 @@ SwiftUI custom layouts {arch}      | LAYOUT OK            | 0   | - | swift_layo
 SwiftUI toolbars {arch}            | TOOLBAR OK           | 0   | - | swift_toolbar_{arch}
 SwiftUI forms {arch}               | FORMS OK             | 0   | - | swift_forms_{arch}
 SwiftUI tables, formats {arch}     | TABLES OK            | 0   | - | swift_tables_{arch}
+SwiftUI desktop views {arch}       | DESKTOP OK           | 0   | - | swift_desktop_{arch}
 Swift Charts {arch}                | CHARTS OK            | 0   | - | swift_charts_{arch}
 SwiftUI phases, keyframes {arch}   | KEYFRAMES OK         | 0   | - | swift_keyframes_{arch}
 SwiftUI transitions {arch}         | TRANSITIONS OK       | 0   | - | swift_transitions_{arch}
@@ -114,3 +117,5 @@ images from Assets.car {arch}      | CATALOG OK           | 0   | - | asset_cata
 Reminders MenuBar: SwiftUI popover (x86_64) | APP OK: 1 visible windows ""; documents: 0; icons: 1 ( | 0   | SCION_TEST_CLICK=6 SCION_TEST_GUI=14 | "apps/Reminders MenuBar.app"
 Reminders MenuBar: SwiftUI popover (arm64) | APP OK: 1 visible windows ""; documents: 0; icons: 1 ( | 0   | SCION_ARCH=arm64 SCION_TEST_CLICK=40 SCION_TEST_GUI=70 | "apps/Reminders MenuBar.app"
 Whisky: SwiftUI window (arm64)   | APP OK: 1 visible windows "Whisky"; documents: 0 | 0 | SCION_ARCH=arm64 SCION_TEST_GUI=40 | apps/Whisky.app
+PureMac: SwiftUI window (x86_64) | APP OK: 1 visible windows "PureMac"; documents: 0 | 0 | SCION_TEST_GUI=40 | apps/PureMac.app
+PureMac: SwiftUI window (arm64)  | APP OK: 1 visible windows "PureMac"; documents: 0 | 0 | SCION_ARCH=arm64 SCION_TEST_GUI=40 | apps/PureMac.app

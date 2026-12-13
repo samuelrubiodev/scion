@@ -192,7 +192,11 @@ enum {
     PROC_WAIT,  /* pid (-1 any child), int *status, options (D_WNOHANG) -> pid, 0 (WNOHANG, none ended) */
     PROC_KILL,  /* pid, sig (0: does it exist) */
     PROC_STATS, /* struct dstats * -> 0: the machine's memory and CPU time, and this process's */
+    PROC_LOCATION, /* struct dlocation *, timeout ms -> 0, -D_EACCES (no location service or it refused), -60 (no fix in time) */
 };
+/* PROC_LOCATION: where the machine is. SCION_LOCATION="lat,lon[,accuracy m[,altitude m]]" sets it ("off": none); else
+ * the host's service (GeoClue on Linux). Unknown values are -1 (accuracies, speed, course) or 0 */
+struct dlocation { double lat, lon, alt, hacc, vacc, speed, course; int64_t time_ms; };
 /* PROC_STATS. Times in ns; the CPU times are all CPUs together since boot; loads are the 1, 5 and 15 minute averages
  * (0 on Windows, which has none) */
 struct dstats {

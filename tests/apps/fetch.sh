@@ -20,8 +20,8 @@ npm_bin() {  # npm_bin PACKAGE VERSION FILE-IN-PACKAGE OUT
 [ -d Itsycal.app ] || { get https://itsycal.s3.amazonaws.com/Itsycal-0.15.15.zip itsycal.zip && unzip -oq itsycal.zip && rm -rf itsycal.zip __MACOSX; }
 # Reminders MenuBar 2.2.0 (GPL-3.0): SwiftUI menu bar app
 [ -d "Reminders MenuBar.app" ] || { get https://github.com/DamascenoRafael/reminders-menubar/releases/download/v2.2.0/reminders-menubar.zip rm.zip && unzip -oq rm.zip && rm -rf rm.zip __MACOSX; }
-# Whisky 2.3.5 (GPL-3.0) and PureMac 3.4.0 (MIT): SwiftUI window apps for macOS 14 and 13 (not run by tests/cases.txt
-# yet: .github/workflows/swift.yml reports what Scion's SwiftUI still lacks for them)
+# Whisky 2.3.5 (GPL-3.0) and PureMac 3.4.0 (MIT): SwiftUI window apps for macOS 14 and 13 (their cases run in
+# .github/workflows/swift.yml, which also reports the imports Scion still lacks for PureMac)
 [ -d Whisky.app ] || { get https://github.com/Whisky-App/Whisky/releases/download/v2.3.5/Whisky.zip whisky.zip && unzip -oq whisky.zip && rm -rf whisky.zip __MACOSX; }
 [ -d PureMac.app ] || { get https://github.com/momenbasel/PureMac/releases/download/v3.4.0/PureMac-3.4.0.zip puremac.zip && unzip -oq puremac.zip && rm -rf puremac.zip __MACOSX; }
 # Hex Fiend 2.18.1 (BSD-2-Clause): document-based AppKit app

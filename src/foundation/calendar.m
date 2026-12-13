@@ -810,8 +810,8 @@ static NSString *style_format(NSDateFormatterStyle ds, NSDateFormatterStyle ts) 
     if (hour) {
         BOOL twelve = tok[@"h"] || tok[@"K"] || (tok[@"j"] && h12);
         NSString *hp = twelve ? (hour.length > 1 ? @"hh" : @"h") : (hour.length > 1 ? @"HH" : @"H");
-        time = tok[@"m"] ? [NSString stringWithFormat:@"%@:%@", hp, tok[@"m"]] : hp;
-        if (tok[@"s"]) time = [time stringByAppendingFormat:@":%@", tok[@"s"]];
+        time = tok[@"m"] ? [NSString stringWithFormat:@"%@:mm", hp] : hp;   /* minutes and seconds after an hour have two digits */
+        if (tok[@"s"]) time = [time stringByAppendingString:@":ss"];
         if (twelve) time = [time stringByAppendingString:@" a"];
     } else if (tok[@"m"]) time = tok[@"s"] ? [NSString stringWithFormat:@"%@:%@", tok[@"m"], tok[@"s"]] : tok[@"m"];
     if (ds.length && time) return [NSString stringWithFormat:@"%@ %@", ds, time];

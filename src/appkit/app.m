@@ -638,6 +638,10 @@ static id mw_target_in_window(NSWindow *w, SEL a) {
 - (void)orderFrontCharacterPalette:(id)s { }
 - (void)registerForRemoteNotifications { }
 - (void)registerServicesMenuSendTypes:(NSArray *)s returnTypes:(NSArray *)r { }
+/* the object that answers Services requests (ponytail: kept; no other app sends them) */
+static id g_services_provider;
+- (id)servicesProvider { return g_services_provider; }
+- (void)setServicesProvider:(id)p { g_services_provider = p; }
 - (void)enumerateWindowsWithOptions:(NSUInteger)o usingBlock:(void (^)(NSWindow *, BOOL *))b {
     BOOL stop = NO;
     for (NSWindow *w in [self windows]) { b(w, &stop); if (stop) break; }
@@ -647,6 +651,7 @@ static id mw_target_in_window(NSWindow *w, SEL a) {
 - (void)setAppearance:(NSAppearance *)a { [a retain]; [_appearance release]; _appearance = a; }
 @end
 
+void NSUpdateDynamicServices(void) { }   /* no Services menu to rebuild */
 int NSApplicationMain(int argc, const char *argv[]) {
     /* the principal class from Info.plist if any, else NSApplication; then the main nib (menus, the delegate, windows) */
     Class c = nil;

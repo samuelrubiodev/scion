@@ -880,11 +880,17 @@ typedef NSString *NSURLFileResourceType NS_TYPED_ENUM NS_SWIFT_NAME(URLFileResou
 typedef NSString *NSURLThumbnailDictionaryItem NS_TYPED_EXTENSIBLE_ENUM NS_SWIFT_NAME(URLThumbnailDictionaryItem);
 typedef NSString *NSURLFileProtectionType NS_TYPED_ENUM NS_SWIFT_NAME(URLFileProtection);
 typedef NSString *NSURLUbiquitousItemDownloadingStatus NS_TYPED_ENUM NS_SWIFT_NAME(URLUbiquitousItemDownloadingStatus);
+FOUNDATION_EXPORT NSURLUbiquitousItemDownloadingStatus const NSURLUbiquitousItemDownloadingStatusNotDownloaded,
+    NSURLUbiquitousItemDownloadingStatusDownloaded, NSURLUbiquitousItemDownloadingStatusCurrent;
 typedef NSString *NSURLUbiquitousSharedItemRole NS_TYPED_ENUM NS_SWIFT_NAME(URLUbiquitousSharedItemRole);
 typedef NSString *NSURLUbiquitousSharedItemPermissions NS_TYPED_ENUM NS_SWIFT_NAME(URLUbiquitousSharedItemPermissions);
 typedef NSString *NSCalendarIdentifier NS_TYPED_ENUM NS_SWIFT_NAME(NSCalendar.Identifier);
 typedef NSString *NSLocaleKey NS_TYPED_ENUM NS_SWIFT_NAME(NSLocale.Key);
 typedef NSString *NSFileAttributeKey NS_TYPED_EXTENSIBLE_ENUM NS_SWIFT_NAME(FileAttributeKey);
+FOUNDATION_EXPORT NSFileAttributeKey const NSFileSystemSize, NSFileSystemFreeSize, NSFileSystemNodes, NSFileSystemFreeNodes;
+@interface NSFileManager (MWFileSystem)
+- (nullable NSDictionary<NSFileAttributeKey, id> *)attributesOfFileSystemForPath:(NSString *)p error:(NSError **)e;
+@end
 typedef NSString *NSFileAttributeType NS_TYPED_ENUM NS_SWIFT_NAME(FileAttributeType);
 typedef NSString *NSFileProtectionType NS_TYPED_ENUM NS_SWIFT_NAME(FileProtectionType);
 typedef NSString *NSStringEncodingDetectionOptionsKey NS_TYPED_ENUM NS_SWIFT_NAME(StringEncodingDetectionOptionsKey);
@@ -2093,6 +2099,20 @@ NS_SWIFT_NAME(FileWrapper)
 - (BOOL)readFromURL:(NSURL *)u options:(NSFileWrapperReadingOptions)o error:(NSError **)e;
 - (BOOL)writeToURL:(NSURL *)u options:(NSFileWrapperWritingOptions)o originalContentsURL:(nullable NSURL *)orig error:(NSError **)e;
 @property (nullable, readonly, copy) NSData *serializedRepresentation;
+@end
+/* UniformTypeIdentifiers' type object (implemented in AppKit.dylib; declared here so Swift's UTType can bridge to it) */
+NS_SWIFT_NAME(_UTTypeReference)
+@interface UTType : NSObject <NSCopying>
++ (instancetype)typeWithIdentifier:(NSString *)identifier NS_SWIFT_NAME(_make(identifier:));
++ (nullable instancetype)typeWithFilenameExtension:(NSString *)extension;
+@property(readonly) NSString *identifier;
+@property(nullable, readonly) NSString *preferredFilenameExtension;
+- (BOOL)conformsToType:(UTType *)type;
+@end
+/* drag and drop data (ponytail: it keeps the object or the file's URL; nothing loads it back yet) */
+@interface NSItemProvider : NSObject <NSCopying>
+- (instancetype)init; - (instancetype)initWithObject:(id)object; - (nullable instancetype)initWithContentsOfURL:(NSURL *)u;
+@property (nullable, copy) NSString *suggestedName; @property (readonly, copy) NSArray<NSString *> *registeredTypeIdentifiers;
 @end
 @interface NSFileManager (MWDisplayName) - (NSString *)displayNameAtPath:(NSString *)p; @end
 typedef NS_OPTIONS(NSUInteger, NSKeyValueObservingOptions) { NSKeyValueObservingOptionNew = 1, NSKeyValueObservingOptionOld = 2,

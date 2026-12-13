@@ -600,16 +600,16 @@ extension View {
     @inlinable public func fixedSize(horizontal: Bool, vertical: Bool) -> some View { modifier(_FixedSizeLayout(horizontal: horizontal, vertical: vertical)) }
     @inlinable public func fixedSize() -> some View { fixedSize(horizontal: true, vertical: true) }
     public func layoutPriority(_ value: Double) -> some View { modifier(_MWWrap { n, _ in n.priority = value; return n }) }
-    public func offset(_ offset: CGSize) -> some View { modifier(_MWWrap { n, _ in _MWOffsetNode(n, offset) }) }
-    public func offset(x: CGFloat = 0, y: CGFloat = 0) -> some View { offset(CGSize(width: x, height: y)) }
-    public func aspectRatio(_ aspectRatio: CGFloat? = nil, contentMode: ContentMode) -> some View {
-        modifier(_MWWrap { n, _ in _MWAspectNode(n, ratio: aspectRatio ?? (n.traits["aspect"] as? CGFloat) ?? 1, fit: contentMode == .fit) })
+    @inlinable public func offset(_ offset: CGSize) -> some View { return modifier(_OffsetEffect(offset: offset)) }
+    @inlinable public func offset(x: CGFloat = 0, y: CGFloat = 0) -> some View { return offset(CGSize(width: x, height: y)) }
+    @inlinable public func aspectRatio(_ aspectRatio: CGFloat? = nil, contentMode: ContentMode) -> some View {
+        return modifier(_AspectRatioLayout(aspectRatio: aspectRatio, contentMode: contentMode))
     }
-    public func aspectRatio(_ aspectRatio: CGSize, contentMode: ContentMode) -> some View {
-        self.aspectRatio(aspectRatio.width / max(aspectRatio.height, 1), contentMode: contentMode)
+    @inlinable public func aspectRatio(_ aspectRatio: CGSize, contentMode: ContentMode) -> some View {
+        return self.aspectRatio(aspectRatio.width / aspectRatio.height, contentMode: contentMode)
     }
-    public func scaledToFit() -> some View { aspectRatio(nil, contentMode: .fit) }
-    public func scaledToFill() -> some View { aspectRatio(nil, contentMode: .fill) }
+    @inlinable public func scaledToFit() -> some View { return aspectRatio(contentMode: .fit) }
+    @inlinable public func scaledToFill() -> some View { return aspectRatio(contentMode: .fill) }
 }
 @frozen public enum ContentMode: Hashable, CaseIterable, Sendable { case fit, fill }
 
@@ -656,7 +656,9 @@ extension View {
     public func compositingGroup() -> some View { self }
     public func drawingGroup(opaque: Bool = false, colorMode: ColorRenderingMode = .nonLinear) -> some View { self }
     public func zIndex(_ value: Double) -> some View { self }
-    public func ignoresSafeArea(_ regions: SafeAreaRegions = .all, edges: Edge.Set = .all) -> some View { self }
+    @inlinable public func ignoresSafeArea(_ regions: SafeAreaRegions = .all, edges: Edge.Set = .all) -> some View {
+        return modifier(_SafeAreaRegionsIgnoringLayout(regions: regions, edges: edges))
+    }
     public func edgesIgnoringSafeArea(_ edges: Edge.Set) -> some View { self }
     public func help<S>(_ text: S) -> some View where S: StringProtocol { modifier(_MWWrap { n, _ in n.help = String(text); return n }) }
     public func help(_ text: Text) -> some View { modifier(_MWWrap { n, _ in n.help = text._mwPlain; return n }) }
@@ -739,6 +741,12 @@ public protocol PreferenceKey {
     associatedtype Value
     static var defaultValue: Self.Value { get }
     static func reduce(value: inout Self.Value, nextValue: () -> Self.Value)
+    static var _isReadableByHost: Bool { get }
+    static var _includesRemovedValues: Bool { get }
+}
+extension PreferenceKey {
+    public static var _isReadableByHost: Bool { false }
+    public static var _includesRemovedValues: Bool { false }
 }
 @frozen public struct _PreferenceWritingModifier<Key>: ViewModifier where Key: PreferenceKey {
     public var value: Key.Value
@@ -752,7 +760,16 @@ extension View {
     @inlinable public func preference<K>(key: K.Type = K.self, value: K.Value) -> some View where K: PreferenceKey {
         modifier(_PreferenceWritingModifier<K>(value: value))
     }
-    public func onPreferenceChange<K>(_ key: K.Type = K.self, perform action: @escaping (K.Value) -> Void) -> some View where K: PreferenceKey, K.Value: Equatable { self }
+    @inlinable public func onPreferenceChange<K>(_ key: K.Type = K.self, perform action: @escaping (K.Value) -> Void) -> some View where K: PreferenceKey, K.Value: Equatable {
+        return modifier(_PreferenceActionModifier<K>(action: action))
+    }
+}
+/// ponytail: preferences are not gathered, so the action does not run
+@frozen public struct _PreferenceActionModifier<Key>: ViewModifier, _MWModifier where Key: PreferenceKey, Key.Value: Equatable {
+    public var action: (Key.Value) -> Void
+    @inlinable public init(action: @escaping (Key.Value) -> Void) { self.action = action }
+    public typealias Body = Never
+    func _mwModify(_ c: _MWContext, _ content: @escaping (_MWContext) -> [_MWNode]) -> [_MWNode] { content(c) }
 }
 @usableFromInline struct PreferredColorSchemeKey: PreferenceKey {
     @usableFromInline typealias Value = ColorScheme?
@@ -795,4 +812,49 @@ extension SubscriptionView: _MWResolvable {
         if let col = style as? Color { e.foregroundColor = col } else if let p = style as? _MWPaint { e.foregroundColor = Color(p._mwColor(EnvironmentValues())) }
         return content(c.with(env: e))
     }
+}
+
+// MARK: - Apple's modifiers behind inlinable view methods (apps compiled against Apple's SwiftUI build these)
+
+@frozen public struct _OffsetEffect: ViewModifier, Equatable, _MWModifier {
+    public var offset: CGSize
+    @inlinable public init(offset: CGSize) { self.offset = offset }
+    public var animatableData: CGSize.AnimatableData {
+        get { offset.animatableData }
+        set { offset.animatableData = newValue }
+    }
+    public typealias Body = Never
+    func _mwModify(_ c: _MWContext, _ content: @escaping (_MWContext) -> [_MWNode]) -> [_MWNode] {
+        let o = offset
+        return content(c).map { _MWOffsetNode($0, o) }
+    }
+}
+@frozen public struct _AspectRatioLayout: ViewModifier, _MWModifier {
+    public var aspectRatio: CGFloat?
+    public var contentMode: ContentMode
+    @inlinable public init(aspectRatio: CGFloat? = nil, contentMode: ContentMode) { self.aspectRatio = aspectRatio; self.contentMode = contentMode }
+    public typealias AnimatableData = EmptyAnimatableData
+    public typealias Body = Never
+    func _mwModify(_ c: _MWContext, _ content: @escaping (_MWContext) -> [_MWNode]) -> [_MWNode] {
+        let r = aspectRatio, fit = contentMode == .fit
+        return content(c).map { n in _MWAspectNode(n, ratio: r ?? (n.traits["aspect"] as? CGFloat) ?? 1, fit: fit) }
+    }
+}
+/// ponytail: the view is laid out within the safe area all the same
+@frozen public struct _SafeAreaRegionsIgnoringLayout: ViewModifier, _MWModifier {
+    public var regions: SafeAreaRegions
+    public var edges: Edge.Set
+    @inlinable internal init(regions: SafeAreaRegions, edges: Edge.Set) { self.regions = regions; self.edges = edges }
+    public typealias AnimatableData = EmptyAnimatableData
+    public typealias Body = Never
+    func _mwModify(_ c: _MWContext, _ content: @escaping (_MWContext) -> [_MWNode]) -> [_MWNode] { content(c) }
+}
+@frozen public struct _CoordinateSpaceModifier<Name>: ViewModifier, Equatable, _MWModifier where Name: Hashable {
+    public var name: Name
+    @inlinable public init(name: Name) { self.name = name }
+    public typealias Body = Never
+    func _mwModify(_ c: _MWContext, _ content: @escaping (_MWContext) -> [_MWNode]) -> [_MWNode] { content(c) }
+}
+extension View {
+    @inlinable public func coordinateSpace<T>(name: T) -> some View where T: Hashable { return modifier(_CoordinateSpaceModifier(name: name)) }
 }

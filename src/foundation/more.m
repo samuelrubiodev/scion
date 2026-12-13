@@ -1647,6 +1647,24 @@ NSRange NSUnionRange(NSRange a, NSRange b) {
     return NSMakeRange(s, e - s);
 }
 
+/* ======================================================================= NSItemProvider (drag and drop data) */
+@implementation NSItemProvider { id _object; NSString *_name; }
+- (instancetype)initWithObject:(id)o { if ((self = [super init])) _object = [o retain]; return self; }
+- (instancetype)initWithContentsOfURL:(NSURL *)u {
+    if (!u) { [self release]; return nil; }
+    self = [self initWithObject:u]; _name = [[[u lastPathComponent] stringByDeletingPathExtension] copy]; return self;
+}
+- (void)dealloc { [_object release]; [_name release]; [super dealloc]; }
+- (id)copyWithZone:(NSZone *)z { return [self retain]; }
+- (NSString *)suggestedName { return _name; }
+- (void)setSuggestedName:(NSString *)n { [_name release]; _name = [n copy]; }
+- (NSArray<NSString *> *)registeredTypeIdentifiers {
+    if ([_object isKindOfClass:[NSURL class]]) return @[[_object isFileURL] ? @"public.file-url" : @"public.url"];
+    if ([_object isKindOfClass:[NSString class]]) return @[@"public.utf8-plain-text"];
+    return _object ? @[@"public.data"] : @[];
+}
+@end
+
 /* ======================================================================= NSFileWrapper (regular files and folders) */
 @implementation NSFileWrapper { NSData *_data; NSMutableDictionary *_children; NSString *_filename, *_preferred; NSDictionary *_attrs; }
 - (instancetype)initWithURL:(NSURL *)u options:(NSFileWrapperReadingOptions)o error:(NSError **)e {

@@ -2,6 +2,37 @@
 
 ## Unreleased
 
+- CoreLocation: `CLLocationManager` (authorization, `requestLocation`, continuous updates with the distance filter,
+  delegate callbacks on the main queue) and `CLLocation` (distances, archiving), with the host's location: GeoClue on
+  Linux (through libgio when it is installed), or `SCION_LOCATION="lat,lon[,accuracy[,altitude]]"` on any host (`off`:
+  denied). `CLGeocoder` answers "no result". Tests: `CoreLocation` and `CoreLocation denied`.
+
+- Foundation's async `URLSession.data(for:delegate:)` and `data(from:delegate:)`: the Foundation overlay is built once
+  more after `_Concurrency` (`FOUNDATION_ONLY=1 src/build_swift_overlays.sh`), with `src/swift/FoundationAsync.swift`.
+  PureMac's update check uses it; PureMac now has no missing imports.
+
+- PureMac 3.4.0 (SwiftUI, Charts, CryptoKit; x86_64 and arm64) opens its main window: two test cases, run by the
+  Swift workflow.
+
+- What PureMac calls at launch: `NSApplication.servicesProvider`, `NSUpdateDynamicServices`,
+  `attributesOfFileSystemForPath:` (`NSFileSystemSize`, `NSFileSystemFreeSize`...), the iCloud download states,
+  `rewinddir`, `proc_listallpids` and `proc_pidpath` (this process only), and `getattrlist` failing cleanly
+  (preserving real `host_statistics(64)` and `proc_pidinfo` from `#59`).
+
+- Foundation for PureMac: `Date.FormatStyle` (`.dateTime` with `year()`, `month()`, `day()`, `hour()`, `minute()`,
+  `second()`; `formatted(date:time:)`, `formatted()`), percent formats with a precision, `BinaryInteger.formatted()`,
+  `Locale.Language`, localized strings with interpolations (`"\(count) files"` looks up `"%lld files"`), and
+  `CGContext.draw(_:in:byTiling:)`. `UTType` bridges to Objective-C. CryptoKit, a new framework: `SHA256`.
+  Templates give two-digit minutes and seconds after an hour (`"jm"` -> `h:mm a`).
+
+- SwiftUI for desktop apps (PureMac): `HSplitView`, `DisclosureGroup`, `ViewThatFits`, `Stepper`, `Gradient` and
+  `LinearGradient` (painted with its first color for now), `FileDocument` with `fileExporter` (a save panel), a progress
+  view with a label, `Text(_:format:)`, `task(id:)`, `alert(item:)`, `confirmationDialog`, `AccessibilityFocusState`,
+  the inset table and unified toolbar styles, text selection, move and exit commands, `onDrag`, `openWindow`,
+  `controlActiveState` and more environment values. `offset`, `aspectRatio`, `ignoresSafeArea`, `coordinateSpace`,
+  `listRowBackground` and `onPreferenceChange` are now inlinable with Apple's modifier types, as apps expect. Apps that
+  link `libswiftUniformTypeIdentifiers.dylib` get Scion's `UniformTypeIdentifiers`; Foundation has `NSItemProvider`.
+
 - Swift Charts: a new framework, `Charts`, with Apple's names: `Chart`, `LineMark` and `PointMark` over numbers, dates
   or categories, series, `foregroundStyle`, `symbol`, `symbolSize`, `lineStyle`, the app's own axis marks (`AxisMarks`,
   `AxisGridLine`, `AxisTick`, `AxisValueLabel`) and `chartXScale`/`chartYScale` domains: what PureMac uses.

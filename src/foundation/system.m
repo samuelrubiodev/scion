@@ -2,6 +2,8 @@
  * NSThread, locks, NSAutoreleasePool, NSUserDefaults, helpers and the CoreFoundation basics. MRC. */
 #import "internal.h"
 #include "../hostcalls.h"
+struct statvfs { unsigned long f_bsize, f_frsize; unsigned int f_blocks, f_bfree, f_bavail, f_files, f_ffree, f_favail; unsigned long f_fsid, f_flag, f_namemax; }; /* Darwin's */
+int statvfs(const char *, struct statvfs *);
 
 typedef struct DIR DIR;
 int stat(const char *, struct dstat *); int mkdir(const char *, int); int rmdir(const char *); int unlink(const char *);
@@ -343,6 +345,12 @@ NSString *const NSProcessInfoThermalStateDidChangeNotification = @"NSProcessInfo
 /* ================================================================ NSFileManager */
 NSString *const NSFileSize = @"NSFileSize", *const NSFileType = @"NSFileType", *const NSFileTypeDirectory = @"NSFileTypeDirectory";
 NSString *const NSFileTypeRegular = @"NSFileTypeRegular", *const NSFileModificationDate = @"NSFileModificationDate";
+NSString *const NSFileSystemSize = @"NSFileSystemSize", *const NSFileSystemFreeSize = @"NSFileSystemFreeSize";
+NSString *const NSFileSystemNodes = @"NSFileSystemNodes", *const NSFileSystemFreeNodes = @"NSFileSystemFreeNodes";
+/* iCloud download states: local files are always current */
+NSString *const NSURLUbiquitousItemDownloadingStatusNotDownloaded = @"NSURLUbiquitousItemDownloadingStatusNotDownloaded";
+NSString *const NSURLUbiquitousItemDownloadingStatusDownloaded = @"NSURLUbiquitousItemDownloadingStatusDownloaded";
+NSString *const NSURLUbiquitousItemDownloadingStatusCurrent = @"NSURLUbiquitousItemDownloadingStatusCurrent";
 #define S_IFMT 0170000
 #define S_IFDIR 0040000
 static BOOL fail(NSError **e, NSString *p) { if (e) *e = mw_posix_error(errno, p); return NO; }
@@ -390,6 +398,12 @@ static BOOL fail(NSError **e, NSString *p) { if (e) *e = mw_posix_error(errno, p
     for (NSString *c in [self contentsOfDirectoryAtPath:a error:e])
         if (![self copyItemAtPath:[a stringByAppendingPathComponent:c] toPath:[b stringByAppendingPathComponent:c] error:e]) return NO;
     return YES;
+}
+- (NSDictionary *)attributesOfFileSystemForPath:(NSString *)p error:(NSError **)e {
+    struct statvfs s;
+    if (statvfs([p fileSystemRepresentation], &s)) { fail(e, p); return nil; }
+    return @{NSFileSystemSize: @((unsigned long long)s.f_blocks * s.f_frsize), NSFileSystemFreeSize: @((unsigned long long)s.f_bavail * s.f_frsize),
+             NSFileSystemNodes: @((unsigned long long)s.f_files), NSFileSystemFreeNodes: @((unsigned long long)s.f_ffree)};
 }
 - (NSDictionary *)attributesOfItemAtPath:(NSString *)p error:(NSError **)e {
     struct dstat st;

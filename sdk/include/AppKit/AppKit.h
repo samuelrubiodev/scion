@@ -744,6 +744,8 @@ APPKIT_EXTERN NSNotificationName const NSViewFrameDidChangeNotification, NSViewB
 @end
 APPKIT_EXTERN NSApplication *NSApp;
 int NSApplicationMain(int argc, const char *argv[]);
+APPKIT_EXTERN void NSUpdateDynamicServices(void);
+@interface NSApplication (MWServices) @property (nullable, assign) id servicesProvider; @end
 /* trackpad feedback (there is none to give: performing a pattern does nothing) */
 typedef NS_ENUM(NSInteger, NSHapticFeedbackPattern) { NSHapticFeedbackPatternGeneric = 0, NSHapticFeedbackPatternAlignment, NSHapticFeedbackPatternLevelChange };
 typedef NS_ENUM(NSUInteger, NSHapticFeedbackPerformanceTime) { NSHapticFeedbackPerformanceTimeDefault = 0, NSHapticFeedbackPerformanceTimeNow, NSHapticFeedbackPerformanceTimeDrawCompleted };

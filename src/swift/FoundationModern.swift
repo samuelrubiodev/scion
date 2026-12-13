@@ -168,6 +168,49 @@ extension FloatingPointParseStrategy: ParseStrategy {
 extension FormatStyle where Self == FloatingPointFormatStyle<Double> {
     public static var number: FloatingPointFormatStyle<Double> { .init() }
 }
+public enum NumberFormatStyleConfiguration {
+    public struct Precision: Codable, Hashable, Sendable {
+        let fraction: ClosedRange<Int>
+        public static func fractionLength(_ val: Int) -> Precision { Precision(fraction: val...val) }
+        public static func fractionLength<R>(_ limits: R) -> Precision where R: RangeExpression, R.Bound == Int {
+            let r = limits.relative(to: 0..<100)
+            return Precision(fraction: r.lowerBound...Swift.max(r.lowerBound, r.upperBound - 1))
+        }
+    }
+}
+extension FloatingPointFormatStyle {
+    public struct Percent: Codable, Hashable, Sendable {
+        public var locale: Locale
+        var fraction: ClosedRange<Int> = 0...2
+        public init(locale: Locale = .autoupdatingCurrent) { self.locale = locale }
+        public func precision(_ p: NumberFormatStyleConfiguration.Precision) -> FloatingPointFormatStyle<Value>.Percent {
+            var s = self; s.fraction = p.fraction; return s
+        }
+    }
+}
+extension FloatingPointFormatStyle.Percent: FormatStyle {
+    /// ponytail: '.' as the decimal separator whatever the locale
+    public func format(_ value: Value) -> String {
+        var s = String(format: "%.\(fraction.upperBound)f", Double(value) * 100)
+        if s.contains(".") {   // drop trailing zeros down to the minimum length
+            while s.hasSuffix("0"), s.count - 1 - (s.firstIndex(of: ".").map { s.distance(from: s.startIndex, to: $0) } ?? 0) > fraction.lowerBound { s.removeLast() }
+            if s.hasSuffix(".") { s.removeLast() }
+        }
+        return s + "%"
+    }
+}
+extension FormatStyle where Self == FloatingPointFormatStyle<Double>.Percent {
+    public static var percent: FloatingPointFormatStyle<Double>.Percent { .init() }
+}
+extension BinaryInteger {
+    /// the number with grouping separators, as Apple's default integer format (ponytail: ',' whatever the locale)
+    public func formatted() -> String {
+        let d = String(self.magnitude), neg = self < 0
+        var out = ""
+        for (i, ch) in d.enumerated() { if i > 0 && (d.count - i) % 3 == 0 { out.append(",") }; out.append(ch) }
+        return neg ? "-" + out : out
+    }
+}
 extension FormatStyle where Self == FloatingPointFormatStyle<Float> {
     public static var number: FloatingPointFormatStyle<Float> { .init() }
 }
@@ -213,7 +256,7 @@ extension Date {
         }
     }
 }
-extension Date.ISO8601FormatStyle: FormatStyle {
+extension Date.ISO8601FormatStyle: Foundation.FormatStyle {
     public func format(_ value: Date) -> String {
         var cal = Calendar(identifier: .gregorian)
         cal.timeZone = timeZone
@@ -240,7 +283,132 @@ extension Date.ISO8601FormatStyle: ParseableFormatStyle {
     public var parseStrategy: Date.ISO8601FormatStyle { self }
 }
 extension FormatStyle where Self == Date.ISO8601FormatStyle {
+    @_disfavoredOverload public static var iso8601: Date.ISO8601FormatStyle { .init() }
+}
+extension ParseableFormatStyle where Self == Date.ISO8601FormatStyle {
     public static var iso8601: Date.ISO8601FormatStyle { .init() }
+}
+/// ponytail: the full date and time whichever fields are picked
+extension Date.ISO8601FormatStyle {
+    public func year() -> Date.ISO8601FormatStyle { self }
+    public func month() -> Date.ISO8601FormatStyle { self }
+    public func day() -> Date.ISO8601FormatStyle { self }
+}
+extension Date {
+    /// a date as the user's locale writes it: a date and time style, or the fields picked (day(), hour()...)
+    public struct FormatStyle: Codable, Hashable, Sendable {
+        var template = ""
+        var dateStyle: DateStyle?
+        var timeStyle: TimeStyle?
+        public var locale: Locale
+        public var timeZone: TimeZone
+        public var calendar: Calendar
+        public init(date: DateStyle? = nil, time: TimeStyle? = nil, locale: Locale = .autoupdatingCurrent, calendar: Calendar = .autoupdatingCurrent,
+                    timeZone: TimeZone = .autoupdatingCurrent) {
+            dateStyle = date; timeStyle = time; self.locale = locale; self.calendar = calendar; self.timeZone = timeZone
+        }
+        public struct DateStyle: Codable, Hashable, Sendable {
+            let style: UInt
+            public static var omitted: DateStyle { DateStyle(style: 0) }
+            public static var numeric: DateStyle { DateStyle(style: 1) }
+            public static var abbreviated: DateStyle { DateStyle(style: 2) }
+            public static var long: DateStyle { DateStyle(style: 3) }
+            public static var complete: DateStyle { DateStyle(style: 4) }
+        }
+        public struct TimeStyle: Codable, Hashable, Sendable {
+            let style: UInt
+            public static var omitted: TimeStyle { TimeStyle(style: 0) }
+            public static var shortened: TimeStyle { TimeStyle(style: 1) }
+            public static var standard: TimeStyle { TimeStyle(style: 2) }
+            public static var complete: TimeStyle { TimeStyle(style: 4) }
+        }
+        /// each field is a DateFormatter template piece
+        public struct Symbol: Hashable, Sendable {
+            public struct Year: Codable, Hashable, Sendable {
+                let t: String
+                public static var defaultDigits: Year { Year(t: "y") }
+                public static var twoDigits: Year { Year(t: "yy") }
+            }
+            public struct Month: Codable, Hashable, Sendable {
+                let t: String
+                public static var defaultDigits: Month { Month(t: "M") }
+                public static var twoDigits: Month { Month(t: "MM") }
+                public static var abbreviated: Month { Month(t: "MMM") }
+                public static var wide: Month { Month(t: "MMMM") }
+                public static var narrow: Month { Month(t: "MMMMM") }
+            }
+            public struct Day: Codable, Hashable, Sendable {
+                let t: String
+                public static var defaultDigits: Day { Day(t: "d") }
+                public static var twoDigits: Day { Day(t: "dd") }
+            }
+            public struct Weekday: Codable, Hashable, Sendable {
+                let t: String
+                public static var abbreviated: Weekday { Weekday(t: "EEE") }
+                public static var wide: Weekday { Weekday(t: "EEEE") }
+            }
+            public struct Hour: Codable, Hashable, Sendable {
+                let t: String
+                public struct AMPMStyle: Codable, Hashable, Sendable {
+                    let shown: Bool
+                    public static var omitted: AMPMStyle { AMPMStyle(shown: false) }
+                    public static var narrow: AMPMStyle { AMPMStyle(shown: true) }
+                    public static var abbreviated: AMPMStyle { AMPMStyle(shown: true) }
+                    public static var wide: AMPMStyle { AMPMStyle(shown: true) }
+                }
+                public static func defaultDigits(amPM: AMPMStyle) -> Hour { Hour(t: amPM.shown ? "j" : "H") }
+                public static func twoDigits(amPM: AMPMStyle) -> Hour { Hour(t: amPM.shown ? "jj" : "HH") }
+            }
+            public struct Minute: Codable, Hashable, Sendable {
+                let t: String
+                public static var defaultDigits: Minute { Minute(t: "m") }
+                public static var twoDigits: Minute { Minute(t: "mm") }
+            }
+            public struct Second: Codable, Hashable, Sendable {
+                let t: String
+                public static var defaultDigits: Second { Second(t: "s") }
+                public static var twoDigits: Second { Second(t: "ss") }
+            }
+        }
+        func adding(_ t: String) -> FormatStyle { var s = self; s.template += t; return s }
+        public func year(_ format: Symbol.Year = .defaultDigits) -> FormatStyle { adding(format.t) }
+        public func month(_ format: Symbol.Month = .defaultDigits) -> FormatStyle { adding(format.t) }
+        public func day(_ format: Symbol.Day = .defaultDigits) -> FormatStyle { adding(format.t) }
+        public func weekday(_ format: Symbol.Weekday = .abbreviated) -> FormatStyle { adding(format.t) }
+        public func hour(_ format: Symbol.Hour = .defaultDigits(amPM: .abbreviated)) -> FormatStyle { adding(format.t) }
+        public func minute(_ format: Symbol.Minute = .defaultDigits) -> FormatStyle { adding(format.t) }
+        public func second(_ format: Symbol.Second = .defaultDigits) -> FormatStyle { adding(format.t) }
+        public func locale(_ locale: Locale) -> FormatStyle { var s = self; s.locale = locale; return s }
+    }
+    public func formatted() -> String { Date.FormatStyle(date: .numeric, time: .shortened).format(self) }
+    public func formatted(date: FormatStyle.DateStyle, time: FormatStyle.TimeStyle) -> String { Date.FormatStyle(date: date, time: time).format(self) }
+    public func formatted<F>(_ format: F) -> F.FormatOutput where F: Foundation.FormatStyle, F.FormatInput == Date { format.format(self) }
+}
+extension Date.FormatStyle: Foundation.FormatStyle {
+    public func format(_ value: Date) -> String {
+        let f = DateFormatter()
+        f.locale = locale; f.timeZone = timeZone; f.calendar = calendar
+        if !template.isEmpty {
+            f.dateFormat = DateFormatter.dateFormat(fromTemplate: template, options: 0, locale: locale) ?? template
+        } else if dateStyle == nil && timeStyle == nil {
+            f.dateStyle = .short; f.timeStyle = .short
+        } else {
+            f.dateStyle = DateFormatter.Style(rawValue: dateStyle?.style ?? 0) ?? .none
+            f.timeStyle = DateFormatter.Style(rawValue: timeStyle?.style ?? 0) ?? .none
+        }
+        return f.string(from: value)
+    }
+}
+extension FormatStyle where Self == Date.FormatStyle {
+    public static var dateTime: Date.FormatStyle { Date.FormatStyle() }
+}
+extension Locale {
+    public struct Language: Hashable, Codable, Sendable {
+        let identifier: String
+        public init(identifier: String) { self.identifier = identifier }
+        public var minimalIdentifier: String { identifier }
+        public var characterDirection: Locale.LanguageDirection { NSLocale.characterDirection(forLanguage: identifier) }
+    }
 }
 
 // MARK: - URLs
@@ -284,23 +452,63 @@ extension URL {
 // MARK: - localized strings
 
 extension String {
-    /// a string to look up in a bundle's tables (ponytail: interpolations become part of the key, as text)
+    /// a string to look up in a bundle's tables: interpolations become format specifiers in the key ("%lld", "%@"),
+    /// filled in after the lookup
     public struct LocalizationValue: Equatable, Hashable, Sendable, Codable, ExpressibleByStringInterpolation {
         let key: String
+        var values: [String] = []
         public init(_ value: String) { key = value }
         public init(stringLiteral value: String) { key = value }
-        public init(stringInterpolation: DefaultStringInterpolation) { key = String(stringInterpolation: stringInterpolation) }
+        public init(stringInterpolation: StringInterpolation) { key = stringInterpolation.key; values = stringInterpolation.values }
+        public struct StringInterpolation: StringInterpolationProtocol, Sendable {
+            var key = "", values: [String] = []
+            public init(literalCapacity: Int, interpolationCount: Int) {}
+            public mutating func appendLiteral(_ literal: String) { key += literal.replacingOccurrences(of: "%", with: "%%") }
+            public mutating func appendInterpolation(_ string: String) { key += "%@"; values.append(string) }
+            public mutating func appendInterpolation<T>(_ value: T, specifier: String) where T: _FormatSpecifiable {
+                key += specifier; values.append(String(format: specifier, value._arg))
+            }
+            public mutating func appendInterpolation<T>(_ value: T) where T: _FormatSpecifiable { appendInterpolation(value, specifier: value._specifier) }
+            @_disfavoredOverload public mutating func appendInterpolation<T>(_ value: T) { appendInterpolation(String(describing: value)) }
+        }
+        /// the looked-up format with the interpolated values in place of its specifiers, in order
+        func filled(_ format: String) -> String {
+            if values.isEmpty { return format }
+            var out = "", i = format.startIndex, k = 0
+            while i < format.endIndex {
+                let ch = format[i]; i = format.index(after: i)
+                guard ch == "%", i < format.endIndex else { out.append(ch); continue }
+                if format[i] == "%" { out.append("%"); i = format.index(after: i); continue }
+                while i < format.endIndex, "0123456789$.-+ #lhqLzjt".contains(format[i]) { i = format.index(after: i) }
+                if i < format.endIndex { i = format.index(after: i) }
+                out += k < values.count ? values[k] : ""; k += 1
+            }
+            return out
+        }
     }
     public init(localized keyAndValue: String.LocalizationValue, table: String? = nil, bundle: Bundle? = nil, locale: Locale = .current, comment: StaticString? = nil) {
-        self = (bundle ?? .main).localizedString(forKey: keyAndValue.key, value: keyAndValue.key, table: table)
+        self = keyAndValue.filled((bundle ?? .main).localizedString(forKey: keyAndValue.key, value: keyAndValue.key, table: table))
     }
     public init(localized key: StaticString, defaultValue: String.LocalizationValue, table: String? = nil, bundle: Bundle? = nil, locale: Locale = .current, comment: StaticString? = nil) {
-        self = (bundle ?? .main).localizedString(forKey: "\(key)", value: defaultValue.key, table: table)
+        self = defaultValue.filled((bundle ?? .main).localizedString(forKey: "\(key)", value: defaultValue.key, table: table))
     }
     public func localized(table: String? = nil, bundle: Bundle? = nil, locale: Locale = .current, comment: StaticString? = nil) -> String {
         (bundle ?? .main).localizedString(forKey: self, value: self, table: table)
     }
 }
+
+/// a value that can be interpolated into a localized string with a printf specifier
+public protocol _FormatSpecifiable: Equatable {
+    associatedtype _Arg: CVarArg
+    var _arg: Self._Arg { get }
+    var _specifier: String { get }
+}
+extension Int: _FormatSpecifiable { public var _arg: Int { self }; public var _specifier: String { "%lld" } }
+extension Int32: _FormatSpecifiable { public var _arg: Int32 { self }; public var _specifier: String { "%d" } }
+extension Int64: _FormatSpecifiable { public var _arg: Int64 { self }; public var _specifier: String { "%lld" } }
+extension UInt: _FormatSpecifiable { public var _arg: UInt { self }; public var _specifier: String { "%llu" } }
+extension Double: _FormatSpecifiable { public var _arg: Double { self }; public var _specifier: String { "%lf" } }
+extension Float: _FormatSpecifiable { public var _arg: Float { self }; public var _specifier: String { "%f" } }
 
 // MARK: - URLRequest
 

@@ -1,13 +1,16 @@
 // tables.swift: a SwiftUI Table with sortable columns and a selection, a text field with a format style, and the
 // Foundation, os, UniformTypeIdentifiers and Symbols APIs of macOS 12-14 that real apps use (Whisky): sort comparators,
 // FloatingPointFormatStyle, Date.ISO8601FormatStyle, URL(filePath:) and appending(path:), String(localized:),
-// URLRequest, key-path KVO, Logger, UTType. Prints "TABLES OK" when everything matches.
+// URLRequest, key-path KVO, Logger, UTType; and what PureMac adds: Date.FormatStyle, percent and integer formats,
+// interpolated localized strings, Locale.Language, UTType bridging, CryptoKit's SHA256. Prints "TABLES OK" when
+// everything matches.
 import SwiftUI
 @_spi(ScionTest) import SwiftUI
 import AppKit
 import os
 import UniformTypeIdentifiers
 import Symbols
+import CryptoKit
 
 struct Bottle: Identifiable {
     let id: Int
@@ -110,6 +113,26 @@ enum Test {
         let custom2 = UTType(exportedAs: "com.example.bottle", conformingTo: .data)
         ok(custom2.identifier == "com.example.bottle" && custom2.conforms(to: .data) && UTType.exe.preferredFilenameExtension == "exe", "UTType")
         ok(UTType.applicationBundle.conforms(to: .directory) && !UTType.gzip.conforms(to: .text), "UTType conformance")
+        let en = Date.FormatStyle(locale: Locale(identifier: "en_US"), timeZone: TimeZone(secondsFromGMT: 0)!)
+        let dt = en.year().month(.abbreviated).day().format(d)
+        ok(dt == "Jan 1, 1971", "Date.FormatStyle fields (\(dt))")
+        let tm = en.hour().minute().format(d)
+        ok(tm == "1:01 AM", "Date.FormatStyle time fields (\(tm))")
+        ok(!d.formatted().isEmpty && !d.formatted(date: .abbreviated, time: .omitted).isEmpty && !d.formatted(.dateTime).isEmpty, "Date.formatted")
+        let pct = (0.256).formatted(.percent.precision(.fractionLength(1)))
+        ok(pct == "25.6%" && FloatingPointFormatStyle<Double>.Percent().format(0.5) == "50%", "percent format (\(pct))")
+        ok((1234567).formatted() == "1,234,567" && (-5).formatted() == "-5", "BinaryInteger.formatted (\((1234567).formatted()))")
+        let n = 3, who = "Wine"
+        let loc = String(localized: "\(n) bottles for \(who)")
+        ok(loc == "3 bottles for Wine", "String(localized:) with interpolations (\(loc))")
+        ok(Locale.Language(identifier: "ar").characterDirection == .rightToLeft && Locale.Language(identifier: "en").characterDirection == .leftToRight, "Locale.Language")
+        ok((UTType.plainText as AnyObject).description == "public.plain-text", "UTType bridges to Objective-C")
+        let hex = SHA256.hash(data: Data("abc".utf8)).map { String(format: "%02x", $0) }.joined()
+        ok(hex == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", "SHA256 (\(hex))")
+        var sha = SHA256()
+        for _ in 0..<1000 { sha.update(data: Data(repeating: 0x61, count: 1000)) }
+        let big = sha.finalize().map { String(format: "%02x", $0) }.joined()
+        ok(big == "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0", "SHA256 over many blocks (\(big.prefix(16)))")
         ok(SymbolEffectOptions.default == .default && ReplaceSymbolEffect() == ReplaceSymbolEffect(), "Symbols")
 
         print(failures.isEmpty ? "TABLES OK" : "TABLES: \(failures.count) FAILURES: \(failures.joined(separator: "; "))")

@@ -299,6 +299,13 @@ static A hc_close(A fd, A, A, A, A, A) {
 }
 static A hc_lseek(A fd, A off, A whence, A, A, A) {
     auto f = fd_get(fd); if (!f) return -D_EBADF;
+    if (f->kind == FD_DIR) {   /* rewinddir: start the listing again */
+        if (off || whence) return -D_EINVAL;
+        std::lock_guard<std::mutex> dl(f->dir_mu);
+        if (f->find != INVALID_HANDLE_VALUE) FindClose(f->find);
+        f->find = INVALID_HANDLE_VALUE; f->find_done = false;
+        return 0;
+    }
     if (GetFileType(f->h) != FILE_TYPE_DISK) return -D_ESPIPE;
     LARGE_INTEGER d; d.QuadPart = off; LARGE_INTEGER out;
     if (!SetFilePointerEx(f->h, d, &out, whence == 0 ? FILE_BEGIN : whence == 1 ? FILE_CURRENT : FILE_END)) return err_from_win();

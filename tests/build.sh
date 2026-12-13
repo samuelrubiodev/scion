@@ -61,6 +61,7 @@ for t in foundation foundation2 exceptions regex invocations urlsession task mem
 for t in autolayout asset_catalog; do prog ${t}2 objc/$t.m "$OBJC -fobjc-arc" "$FW"; done
 prog quartzcore objc/quartzcore.m "$OBJC -fobjc-arc" "$FW"
 prog events_locale objc/events_locale.m "$OBJC -fobjc-arc" "$FW"
+prog location objc/location.m "$OBJC -fobjc-arc" "$FW"
 for t in status_item table_views; do prog $t objc/$t.m "$OBJC -fno-objc-arc" "$FW"; done
 # AppKit, GameController (ARC, like real apps)
 for t in appkit dialogs drawing controls perf_lifecycle shortcuts tooltips tis_keyboard perf_mem autolayout autolayout_bench autolayout_solver coretext framework_integration window_focus hotkey_lifecycle attributed_controls hotkey_persistence; do prog $t appkit/$t.m "$OBJC -fobjc-arc" "$FW"; done
@@ -97,7 +98,7 @@ finish
 if [ -n "$SWIFT_TC" ] && [ -d out/swift ]; then
   for a in x86_64 arm64; do
     for t in language combine system foundation; do sh $T/swift/swiftc.sh $a $O/swift_${t}_$a $T/swift/$t.swift; done
-    for t in concurrency swiftui navigation animation layout toolbar keyframes transitions shapes forms tables charts; do sh $T/swift/swiftc.sh $a $O/swift_${t}_$a $T/swift/$t.swift -parse-as-library; done   # @main
+    for t in concurrency swiftui navigation animation layout toolbar keyframes transitions shapes forms tables charts desktop; do sh $T/swift/swiftc.sh $a $O/swift_${t}_$a $T/swift/$t.swift -parse-as-library; done   # @main
     sh $T/swift/swiftc.sh $a $W/Sample_$a $T/swift/plist.swift
   done
   mkdir -p $O/Sample.app/Contents/MacOS   # a universal binary: the runner picks the architecture with SCION_ARCH

@@ -19,9 +19,7 @@ architectures unless noted.
 | [Itsycal](https://www.mowglii.com/itsycal/) 0.15.15 | AppKit, menu bar | status icon, its calendar popover, images from `Assets.car` |
 | [Reminders MenuBar](https://github.com/DamascenoRafael/reminders-menubar) 2.2.0 | SwiftUI, menu bar | status icon and its SwiftUI popover |
 | [Whisky](https://github.com/Whisky-App/Whisky) 2.3.5 | SwiftUI (macOS 14), arm64, Sparkle | opens its main window |
-
-Being worked on: [PureMac](https://github.com/momenbasel/PureMac) 3.4.0, a SwiftUI window app that uses Charts (the
-Swift workflow reports what Scion still lacks for it).
+| [PureMac](https://github.com/momenbasel/PureMac) 3.4.0 | SwiftUI (macOS 13), Charts, CryptoKit, x86_64 and arm64 | opens its main window |
 
 If you get another app running, please add it here (and, if it can be fetched from an official release, to
 `tests/apps/fetch.sh` and `tests/cases.txt`).
@@ -76,10 +74,16 @@ If you get another app running, please add it here (and, if it can be fetched fr
   `onSubmit`, `searchable`, `safeAreaInset`, `FocusState`, the two-value `onChange`, `StrokeShapeView`) and tables
   (`Table`, `TableColumn`, with a selection; clicking a column title does not sort yet), with Foundation's sort
   comparators, `FloatingPointFormatStyle`, `Date.ISO8601FormatStyle`, `URL(filePath:)`, `URLRequest`, key-path KVO,
-  `os.Logger`, `UniformTypeIdentifiers` (`UTType`) and `Symbols`; Swift Charts (`Chart`, line and point marks over
+  `os.Logger`, `UniformTypeIdentifiers` (`UTType`) and `Symbols`; `Date.FormatStyle`, percent formats,
+  interpolated `String(localized:)`, `Locale.Language` and CryptoKit's `SHA256` (no async `URLSession` yet); Swift Charts (`Chart`, line and point marks over
   numbers, dates or categories, series, colors, symbols, the app's own axis marks and scale domains; no bar, area,
-  rule or sector marks yet). Focus,
+  rule or sector marks yet); desktop pieces (`HSplitView`, `DisclosureGroup`, `ViewThatFits`, `Stepper`,
+  `FileDocument` with `fileExporter`, `Text(_:format:)`, `task(id:)`; gradients are painted with their first color, and
+  split views cannot be resized yet). Focus, accessibility focus, move and exit commands, `openWindow`,
   context menus, symbol variants and matched geometry are accepted but do nothing yet. Scion answers availability checks as macOS 14.6.
+- **Location:** CoreLocation (`CLLocationManager`: authorization, one-shot and continuous updates, the distance filter;
+  `CLLocation`), with the host's location: GeoClue on Linux, or `SCION_LOCATION` (see [environment.md](environment.md)).
+  Not there yet: Windows' location service, geocoding (`CLGeocoder` finds nothing), heading, regions and visits.
 - **Input and sound:** keyboard, mouse, XInput controllers with rumble (GameController, CoreHaptics), raw input
   (`GCKeyboard`, `GCMouse`), audio output (AudioUnit, AudioQueue), `NSSound` with WAV files (no AIFF, MP3 or AAC
   yet, nor the system's named sounds).

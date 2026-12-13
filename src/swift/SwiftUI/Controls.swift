@@ -645,8 +645,14 @@ extension Slider: _MWResolvable {
 public struct ProgressView<Label, CurrentValueLabel>: View where Label: View, CurrentValueLabel: View {
     let fraction: Double?
     let title: String?
+    var labelView: AnyView? = nil
     public typealias Body = Never
     public var body: Never { _primitive("ProgressView") }
+}
+extension ProgressView {
+    public init<V>(value: V?, total: V = 1.0, @ViewBuilder label: () -> Label) where CurrentValueLabel == EmptyView, V: BinaryFloatingPoint {
+        fraction = value.map { Double($0 / total) }; title = nil; labelView = AnyView(label())
+    }
 }
 extension ProgressView where CurrentValueLabel == EmptyView {
     public init() where Label == EmptyView { fraction = nil; title = nil }
@@ -693,6 +699,7 @@ extension ProgressView: _MWResolvable {
             }
         }
         if let t = title { return [_MWStackNode(.vertical, spacing: 6, cross: .center, [bar, _mwText(t, c.env)])] }
+        if let l = labelView { return [_MWStackNode(.vertical, spacing: 4, cross: .leading, _mwResolve(l, c.child("label")) + [bar])] }
         return [bar]
     }
 }
@@ -772,8 +779,15 @@ extension ListStyle where Self == SidebarListStyle { public static var sidebar: 
 extension ListStyle where Self == InsetListStyle { public static var inset: InsetListStyle { InsetListStyle() } }
 extension View {
     public func listStyle<S>(_ style: S) -> some View where S: ListStyle { self }
-    public func listRowBackground<V>(_ view: V?) -> some View where V: View { self }
+    @inlinable public func listRowBackground<V>(_ view: V?) -> some View where V: View {
+        return _trait(ListRowBackgroundTraitKey.self, view.map { AnyView($0) })
+    }
     public func listRowSeparator(_ visibility: Visibility, edges: VerticalEdge.Set = .all) -> some View { self }
+}
+/// ponytail: rows keep the list's own background
+@usableFromInline internal struct ListRowBackgroundTraitKey: _ViewTraitKey {
+    @inlinable internal static var defaultValue: AnyView? { nil }
+    @usableFromInline internal typealias Value = AnyView?
 }
 @frozen public enum Visibility: Hashable, CaseIterable, Sendable { case automatic, visible, hidden }
 
@@ -981,6 +995,16 @@ extension View {
         alert(isPresented: isPresented) { Alert(title: Text(titleKey)) }
     }
     public func alert<A, M>(_ titleKey: LocalizedStringKey, isPresented: Binding<Bool>, @ViewBuilder actions: () -> A, @ViewBuilder message: () -> M) -> some View where A: View, M: View {
+        alert(isPresented: isPresented) { Alert(title: Text(titleKey)) }
+    }
+    public func alert<Item>(item: Binding<Item?>, content: (Item) -> Alert) -> some View where Item: Identifiable {
+        let shown = Binding<Bool>(get: { item.wrappedValue != nil }, set: { if !$0 { item.wrappedValue = nil } })
+        let a = item.wrappedValue.map(content)
+        return alert(isPresented: shown) { a ?? Alert(title: Text("")) }
+    }
+    /// ponytail: an alert with the title (the actions' buttons are not shown yet)
+    public func confirmationDialog<A, M>(_ titleKey: LocalizedStringKey, isPresented: Binding<Bool>, titleVisibility: Visibility = .automatic,
+                                         @ViewBuilder actions: () -> A, @ViewBuilder message: () -> M) -> some View where A: View, M: View {
         alert(isPresented: isPresented) { Alert(title: Text(titleKey)) }
     }
     public func sheet<Content>(isPresented: Binding<Bool>, onDismiss: (() -> Void)? = nil, @ViewBuilder content: @escaping () -> Content) -> some View where Content: View {
@@ -1204,10 +1228,15 @@ extension View {
     public func accessibilityAddTraits(_ traits: AccessibilityTraits) -> ModifiedContent<Self, AccessibilityAttachmentModifier> { modifier(AccessibilityAttachmentModifier()) }
     public func accessibilityIdentifier(_ identifier: String) -> ModifiedContent<Self, AccessibilityAttachmentModifier> { modifier(AccessibilityAttachmentModifier()) }
     public func accessibilityHint(_ hint: Text) -> ModifiedContent<Self, AccessibilityAttachmentModifier> { modifier(AccessibilityAttachmentModifier()) }
+    public func accessibilityHint(_ hintKey: LocalizedStringKey) -> ModifiedContent<Self, AccessibilityAttachmentModifier> { modifier(AccessibilityAttachmentModifier()) }
+    public func accessibilityValue(_ valueDescription: Text) -> ModifiedContent<Self, AccessibilityAttachmentModifier> { modifier(AccessibilityAttachmentModifier()) }
 }
 extension ModifiedContent where Modifier == AccessibilityAttachmentModifier {
     public func accessibilityValue<S>(_ valueDescription: S) -> ModifiedContent<Content, Modifier> where S: StringProtocol { self }
     public func accessibilityValue(_ valueDescription: Text) -> ModifiedContent<Content, Modifier> { self }
     public func accessibilityLabel<S>(_ label: S) -> ModifiedContent<Content, Modifier> where S: StringProtocol { self }
     public func accessibilityHint<S>(_ hint: S) -> ModifiedContent<Content, Modifier> where S: StringProtocol { self }
+    public func accessibilityHint(_ hintKey: LocalizedStringKey) -> ModifiedContent<Content, Modifier> { self }
+    public func accessibilityAddTraits(_ traits: AccessibilityTraits) -> ModifiedContent<Content, Modifier> { self }
+    public func accessibilityIdentifier(_ identifier: String) -> ModifiedContent<Content, Modifier> { self }
 }

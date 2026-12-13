@@ -1,5 +1,6 @@
 // concurrency.swift: Swift Concurrency (async/await, Task, TaskGroup, actors, AsyncStream, Task.sleep, cancellation,
-// continuations and MainActor). Prints "CONCURRENCY OK" when every check passes.
+// continuations, MainActor and Foundation's async URLSession). Prints "CONCURRENCY OK" when every check passes.
+import Foundation
 var failures = 0
 func ok(_ c: Bool, _ what: String) { if !c { print("FAIL: \(what)"); failures += 1 } }
 
@@ -60,6 +61,11 @@ func slow() async throws -> Int {
 
         async let a = twice(1), b = twice(2)
         ok(await a + b == 6, "async let")
+
+        do {   // nothing listens on port 1: the async data(from:) throws the connection error
+            _ = try await URLSession.shared.data(from: URL(string: "http://127.0.0.1:1/")!)
+            ok(false, "URLSession.data(from:) on a closed port throws")
+        } catch { ok((error as NSError).domain == NSURLErrorDomain, "URLSession.data(from:) throws a URL error (\(error))") }
 
         print(failures == 0 ? "CONCURRENCY OK" : "CONCURRENCY: \(failures) FAILURES")
     }

@@ -98,7 +98,10 @@ HC hc_close(A fd, A, A, A, A, A) {
     net_fd_closed((int)fd);
     return chk(close((int)fd));
 }
-HC hc_lseek(A fd, A off, A whence, A, A, A) { return chk(lseek((int)fd, off, (int)whence)); }
+HC hc_lseek(A fd, A off, A whence, A, A, A) {
+    { std::lock_guard<std::mutex> l(g_dirmu); g_dirs.erase((int)fd); }   /* rewinddir: drop the buffered entries too */
+    return chk(lseek((int)fd, off, (int)whence));
+}
 static void fill_stat(struct dstat *d, const struct stat &s) {
     memset(d, 0, sizeof *d);
     d->dev = (int32_t)s.st_dev; d->mode = (uint16_t)s.st_mode; d->nlink = (uint16_t)s.st_nlink; d->ino = s.st_ino;
