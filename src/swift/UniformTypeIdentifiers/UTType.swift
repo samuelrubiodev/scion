@@ -55,36 +55,47 @@ public struct UTType: Hashable, Sendable, Codable, CustomStringConvertible, Cust
         try c.encode(identifier, forKey: .identifier)
     }
 
-    public static let item = UTType(id: "public.item")
-    public static let content = UTType(id: "public.content", parents: ["public.item"])
-    public static let data = UTType(id: "public.data", parents: ["public.item"])
-    public static let directory = UTType(id: "public.directory", parents: ["public.item"])
-    public static let folder = UTType(id: "public.folder", parents: ["public.directory"])
-    public static let package = UTType(id: "com.apple.package", parents: ["public.directory"])
-    public static let bundle = UTType(id: "com.apple.bundle", parents: ["public.directory"])
-    public static let application = UTType(id: "com.apple.application", parents: ["public.executable"])
-    public static let applicationBundle = UTType(id: "com.apple.application-bundle", ext: "app", parents: ["com.apple.application", "com.apple.bundle", "com.apple.package"])
-    public static let executable = UTType(id: "public.executable", parents: ["public.item"])
-    public static let unixExecutable = UTType(id: "public.unix-executable", parents: ["public.data", "public.executable"])
-    public static let exe = UTType(id: "com.microsoft.windows-executable", ext: "exe", mime: "application/x-msdownload", parents: ["public.data", "public.executable"])
-    public static let archive = UTType(id: "public.archive", parents: ["public.data"])
-    public static let zip = UTType(id: "public.zip-archive", ext: "zip", mime: "application/zip", parents: ["public.archive"])
-    public static let gzip = UTType(id: "org.gnu.gnu-zip-archive", ext: "gz", mime: "application/x-gzip", parents: ["public.archive"])
-    public static let diskImage = UTType(id: "public.disk-image", parents: ["public.archive"])
-    public static let text = UTType(id: "public.text", parents: ["public.data", "public.content"])
-    public static let plainText = UTType(id: "public.plain-text", ext: "txt", mime: "text/plain", parents: ["public.text"])
-    public static let utf8PlainText = UTType(id: "public.utf8-plain-text", parents: ["public.plain-text"])
-    public static let json = UTType(id: "public.json", ext: "json", mime: "application/json", parents: ["public.text"])
-    public static let xml = UTType(id: "public.xml", ext: "xml", mime: "application/xml", parents: ["public.text"])
-    public static let propertyList = UTType(id: "com.apple.property-list", ext: "plist", parents: ["public.data"])
-    public static let image = UTType(id: "public.image", parents: ["public.data", "public.content"])
-    public static let png = UTType(id: "public.png", ext: "png", mime: "image/png", parents: ["public.image"])
-    public static let jpeg = UTType(id: "public.jpeg", ext: "jpeg", mime: "image/jpeg", parents: ["public.image"])
-    public static let pdf = UTType(id: "com.adobe.pdf", ext: "pdf", mime: "application/pdf", parents: ["public.data", "public.content"])
-    public static let url = UTType(id: "public.url", parents: ["public.data"])
-    public static let fileURL = UTType(id: "public.file-url", parents: ["public.url"])
-    public static let symbolicLink = UTType(id: "public.symlink", parents: ["public.item"])
+    public static var item: UTType { UTType(id: "public.item") }
+    public static var content: UTType { UTType(id: "public.content", parents: ["public.item"]) }
+    public static var data: UTType { UTType(id: "public.data", parents: ["public.item"]) }
+    public static var directory: UTType { UTType(id: "public.directory", parents: ["public.item"]) }
+    public static var folder: UTType { UTType(id: "public.folder", parents: ["public.directory"]) }
+    public static var package: UTType { UTType(id: "com.apple.package", parents: ["public.directory"]) }
+    public static var bundle: UTType { UTType(id: "com.apple.bundle", parents: ["public.directory"]) }
+    public static var application: UTType { UTType(id: "com.apple.application", parents: ["public.executable"]) }
+    public static var applicationBundle: UTType { UTType(id: "com.apple.application-bundle", ext: "app", parents: ["com.apple.application", "com.apple.bundle", "com.apple.package"]) }
+    public static var executable: UTType { UTType(id: "public.executable", parents: ["public.item"]) }
+    public static var unixExecutable: UTType { UTType(id: "public.unix-executable", parents: ["public.data", "public.executable"]) }
+    public static var exe: UTType { UTType(id: "com.microsoft.windows-executable", ext: "exe", mime: "application/x-msdownload", parents: ["public.data", "public.executable"]) }
+    public static var archive: UTType { UTType(id: "public.archive", parents: ["public.data"]) }
+    public static var zip: UTType { UTType(id: "public.zip-archive", ext: "zip", mime: "application/zip", parents: ["public.archive"]) }
+    public static var gzip: UTType { UTType(id: "org.gnu.gnu-zip-archive", ext: "gz", mime: "application/x-gzip", parents: ["public.archive"]) }
+    public static var diskImage: UTType { UTType(id: "public.disk-image", parents: ["public.archive"]) }
+    public static var text: UTType { UTType(id: "public.text", parents: ["public.data", "public.content"]) }
+    public static var plainText: UTType { UTType(id: "public.plain-text", ext: "txt", mime: "text/plain", parents: ["public.text"]) }
+    public static var utf8PlainText: UTType { UTType(id: "public.utf8-plain-text", parents: ["public.plain-text"]) }
+    public static var json: UTType { UTType(id: "public.json", ext: "json", mime: "application/json", parents: ["public.text"]) }
+    public static var xml: UTType { UTType(id: "public.xml", ext: "xml", mime: "application/xml", parents: ["public.text"]) }
+    public static var propertyList: UTType { UTType(id: "com.apple.property-list", ext: "plist", parents: ["public.data"]) }
+    public static var image: UTType { UTType(id: "public.image", parents: ["public.data", "public.content"]) }
+    public static var png: UTType { UTType(id: "public.png", ext: "png", mime: "image/png", parents: ["public.image"]) }
+    public static var jpeg: UTType { UTType(id: "public.jpeg", ext: "jpeg", mime: "image/jpeg", parents: ["public.image"]) }
+    public static var pdf: UTType { UTType(id: "com.adobe.pdf", ext: "pdf", mime: "application/pdf", parents: ["public.data", "public.content"]) }
+    public static var url: UTType { UTType(id: "public.url", parents: ["public.data"]) }
+    public static var fileURL: UTType { UTType(id: "public.file-url", parents: ["public.url"]) }
+    public static var symbolicLink: UTType { UTType(id: "public.symlink", parents: ["public.item"]) }
     static let known: [UTType] = [item, content, data, directory, folder, package, bundle, application, applicationBundle,
         executable, unixExecutable, exe, archive, zip, gzip, diskImage, text, plainText, utf8PlainText, json, xml,
         propertyList, image, png, jpeg, pdf, url, fileURL, symbolicLink]
+}
+/// UTType crosses to Objective-C as the type object of the same identifier (NSSavePanel's allowedContentTypes...)
+extension UTType: _ObjectiveCBridgeable {
+    public func _bridgeToObjectiveC() -> _UTTypeReference { _UTTypeReference._make(identifier: identifier) }
+    public static func _forceBridgeFromObjectiveC(_ source: _UTTypeReference, result: inout UTType?) { result = UTType(source.identifier) ?? UTType(id: source.identifier) }
+    public static func _conditionallyBridgeFromObjectiveC(_ source: _UTTypeReference, result: inout UTType?) -> Bool {
+        _forceBridgeFromObjectiveC(source, result: &result); return true
+    }
+    public static func _unconditionallyBridgeFromObjectiveC(_ source: _UTTypeReference?) -> UTType {
+        source.map { UTType($0.identifier) ?? UTType(id: $0.identifier) } ?? .data
+    }
 }

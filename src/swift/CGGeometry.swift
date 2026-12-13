@@ -1,4 +1,4 @@
-// CGPoint, CGSize, CGVector, CGRect and CGAffineTransform helpers of the Swift 5.4 CoreGraphics overlay (lines 233-545 of CoreGraphics.swift)
+// CGPoint, CGSize, CGVector, CGRect and CGAffineTransform helpers of the Swift 5.4 CoreGraphics overlay (lines 233-545 of CoreGraphics.swift), and CGContext.draw(_:in:byTiling:)
 import CoreGraphics
 //===----------------------------------------------------------------------===//
 // CGGeometry
@@ -345,4 +345,18 @@ extension CGAffineTransform {
   @_alwaysEmitIntoClient public func rotated(by angle: CGFloat) -> CGAffineTransform { CGAffineTransformRotate(self, angle) }
   @_alwaysEmitIntoClient public func inverted() -> CGAffineTransform { CGAffineTransformInvert(self) }
   @_alwaysEmitIntoClient public func concatenating(_ t2: CGAffineTransform) -> CGAffineTransform { CGAffineTransformConcat(self, t2) }
+}
+
+extension CGContext {
+  /// draws an image in a rectangle, or repeats it from that rectangle over the clipped area (byTiling)
+  public func draw(_ image: CGImage, in rect: CGRect, byTiling: Bool = false) {
+    guard byTiling, rect.width > 0, rect.height > 0 else { return CGContextDrawImage(self, rect, image) }
+    let clip = CGContextGetClipBoundingBox(self)
+    var y = rect.minY - ((rect.minY - clip.minY) / rect.height).rounded(.up) * rect.height
+    while y < clip.maxY {
+      var x = rect.minX - ((rect.minX - clip.minX) / rect.width).rounded(.up) * rect.width
+      while x < clip.maxX { CGContextDrawImage(self, CGRect(x: x, y: y, width: rect.width, height: rect.height), image); x += rect.width }
+      y += rect.height
+    }
+  }
 }
