@@ -17,6 +17,8 @@ static int fails;
 - (void)notice:(NSNotification *)n { self.hits++; self.last = n.userInfo[@"k"]; }
 - (void)tic:(NSTimer *)t { self.hits++; }
 @end
+@interface SelfRemover : NSObject @end   /* removes itself as an observer when it goes, as Swift deinits do */
+@implementation SelfRemover - (void)dealloc { [NSNotificationCenter.defaultCenter removeObserver:self]; } @end
 @interface MyOp : NSOperation @property int *counter; @end
 @implementation MyOp - (void)main { (*self.counter)++; } @end
 
@@ -71,6 +73,17 @@ int main(void) {
         CHECK(proc_pidinfo(getpid(), 4, 0, pti, sizeof pti) == 96 && pti[1] > (1u << 20) && pti[2] > 0);
         mach_task_basic_info_data_t tb; mach_msg_type_number_t tbc = MACH_TASK_BASIC_INFO_COUNT;
         CHECK(task_info(mach_task_self(), MACH_TASK_BASIC_INFO, (task_info_t)&tb, &tbc) == 0 && tb.resident_size > (1u << 20));
+        double la[3] = {-1, -1, -1};
+        CHECK(getloadavg(la, 3) == 3 && la[0] >= 0);
+        host_basic_info_data_t hb; mach_msg_type_number_t hbc = HOST_BASIC_INFO_COUNT;
+        CHECK(host_info(mach_host_self(), HOST_BASIC_INFO, (host_info_t)&hb, &hbc) == 0 && hbc == HOST_BASIC_INFO_COUNT && hb.max_mem == memsize && hb.logical_cpu == (int)ncpu);
+        processor_set_name_t pset; struct processor_set_load_info pl; mach_msg_type_number_t plc = PROCESSOR_SET_LOAD_INFO_COUNT;
+        CHECK(processor_set_default(mach_host_self(), &pset) == 0 && processor_set_statistics(pset, PROCESSOR_SET_LOAD_INFO, (processor_set_info_t)&pl, &plc) == 0 && pl.thread_count > 0);
+        int mib[4]; size_t mibn = 4, ncpu2 = 0, nsz = sizeof ncpu2; int ncpu3 = 0; nsz = 4;
+        CHECK(sysctlnametomib("hw.ncpu", mib, &mibn) == 0 && mibn == 2 && sysctl(mib, 2, &ncpu3, &nsz, NULL, 0) == 0 && ncpu3 == (int)ncpu);
+        (void)ncpu2;
+        pid_t me = 0;
+        CHECK(pid_for_task(mach_task_self(), &me) == 0 && me == getpid());
         struct rusage ru;
         CHECK(getrusage(RUSAGE_SELF, &ru) == 0 && ru.ru_utime.tv_sec * 1000000 + ru.ru_utime.tv_usec > 0 && ru.ru_maxrss > 0);
         /* the volume's size and free space */
@@ -83,6 +96,16 @@ int main(void) {
         CHECK(proc_pidpath(getpid(), path, sizeof path) > 0 && strstr(path, "foundation2"));
         NSString *dir = [NSTemporaryDirectory() stringByAppendingPathComponent:@"rewind"];
         [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:NULL];
+        {   /* NSFileHandle's throwing forms */
+            NSString *f = [dir stringByAppendingPathComponent:@"handle"];
+            [[NSFileManager defaultManager] createFileAtPath:f contents:nil attributes:nil];
+            NSFileHandle *h = [NSFileHandle fileHandleForUpdatingAtPath:f];
+            NSError *e = nil; unsigned long long off = 9;
+            CHECK([h writeData:[@"hello" dataUsingEncoding:NSUTF8StringEncoding] error:&e] && [h getOffset:&off error:&e] && off == 5);
+            CHECK([h seekToOffset:1 error:&e] && [[h readDataUpToLength:3 error:&e] isEqualToData:[@"ell" dataUsingEncoding:NSUTF8StringEncoding]]);
+            CHECK([h truncateAtOffset:2 error:&e] && [h seekToOffset:0 error:&e] && [[h readDataToEndOfFileAndReturnError:&e] length] == 2);
+            CHECK([h closeAndReturnError:&e] && !e);
+        }
         [@"x" writeToFile:[dir stringByAppendingPathComponent:@"a"] atomically:NO encoding:NSUTF8StringEncoding error:NULL];
         DIR *dp = opendir(dir.fileSystemRepresentation); int first = 0, again = 0;
         while (readdir(dp)) first++;
@@ -153,6 +176,13 @@ int main(void) {
         CHECK(a.hits == 2 && blocks == 2);
         @autoreleasepool { Listener *temp = [Listener new]; [nc addObserver:temp selector:@selector(notice:) name:@"Event" object:nil]; }
         [nc postNotificationName:@"Event" object:nil];   /* the observer is gone: must not crash (weak reference) */
+        CHECK(YES);
+        id tok2;
+        @autoreleasepool {
+            SelfRemover *held = [SelfRemover new];
+            tok2 = [nc addObserverForName:@"Event" object:nil queue:nil usingBlock:^(NSNotification *note) { (void)held; }];
+        }
+        [nc removeObserver:tok2];   /* frees the block, whose object removes itself: no deadlock on the center's lock */
         CHECK(YES);
 
         /* NSOperationQueue */

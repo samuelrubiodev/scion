@@ -205,6 +205,8 @@ struct dstats {
     uint64_t self_resident, self_virtual, self_user, self_system, self_resident_peak;
     double load[3];
     uint32_t self_threads, pad;
+    /* the battery: percent charged (-1: none), charging, on mains power, minutes left on battery (-1: unknown) */
+    int32_t bat_percent, bat_charging, bat_ac, bat_minutes;
 };
 /* posix_spawn: a Mach-O program runs in a new scion, anything else natively (Windows: an .exe, found on PATH for
  * /bin, /usr/bin... paths). File actions run in order; Windows hands the child its descriptors 0-2 only. */

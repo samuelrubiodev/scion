@@ -729,6 +729,14 @@ static NSString *mw_nib_path(NSString *name, NSBundle *b) {
 /* the main nib named in Info.plist, with the application as File's Owner */
 void mw_load_main_nib(void) {
     NSString *main = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"NSMainNibFile"];
+    NSString *sb = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"NSMainStoryboardFile"];
+    if (![main length] && [sb length]) {
+        /* a main storyboard: its compiled folder names the main menu's nib (which holds the app delegate);
+           ponytail: no NSStoryboard, so an initial window controller is not instantiated */
+        NSString *d = [[NSBundle mainBundle] pathForResource:sb ofType:@"storyboardc"];
+        NSString *menu = d ? [NSDictionary dictionaryWithContentsOfFile:[d stringByAppendingPathComponent:@"Info.plist"]][@"NSStoryboardMainMenu"] : nil;
+        if ([menu isKindOfClass:[NSString class]]) main = [d stringByAppendingPathComponent:[menu stringByAppendingPathExtension:@"nib"]];
+    }
     if (![main length]) return;
     if (![[NSBundle mainBundle] loadNibNamed:main owner:NSApp topLevelObjects:NULL]) NSLog(@"Unable to load nib file: %@, exiting", main);
 }

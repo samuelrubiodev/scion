@@ -298,7 +298,7 @@ bool host_map_segment(void *dst, uint64_t len, const std::string &path, uint64_t
 }
 void *low_alloc(size_t n, DWORD, DWORD) { return low_map(n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0); }
 /* host_mem_query: a copy of /proc/self/maps, parsed again when an answer would come from a region that guest code
- * unmapped or reprotected since (or the address is not in the copy). Reading it again on every change made threads
+ * unmapped or reprotected since, from an inaccessible one, or the address is not in the copy. Reading it again on every change made threads
  * that start and end all the time queue up behind each other on the mutex. */
 struct MapRegion { uint64_t lo, hi; int prot; };
 static std::mutex g_maps_mu;
@@ -330,6 +330,9 @@ bool host_mem_query(uint64_t a, uint64_t *lo, uint64_t *hi, int *prot) {
         bool stale = false;
         for (auto &d : g_maps_dirty) if (d.first < it->hi && it->lo < d.second) { stale = true; break; }
         if (stale) continue;
+        /* an inaccessible region may since have been opened by the host itself (malloc grows a thread's arena with
+           mprotect), which marks nothing dirty: look again before answering no */
+        if (!pass && !(it->prot & D_PROT_READ)) continue;
         *lo = it->lo; *hi = it->hi; *prot = it->prot; return true;
     }
     return false;

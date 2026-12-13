@@ -702,6 +702,24 @@ extension Publishers {
         }
     }
 
+    public struct CombineLatest3<A: Publisher, B: Publisher, C: Publisher>: Publisher where A.Failure == B.Failure, B.Failure == C.Failure {
+        public typealias Output = (A.Output, B.Output, C.Output)
+        public typealias Failure = A.Failure
+        public let a: A
+        public let b: B
+        public let c: C
+        public init(_ a: A, _ b: B, _ c: C) { self.a = a; self.b = b; self.c = c }
+        public func receive<S>(subscriber: S) where S: Subscriber, C.Failure == S.Failure, S.Input == (A.Output, B.Output, C.Output) {
+            let f = _Fan(subscriber, count: 3)
+            var la: A.Output?, lb: B.Output?, lc: C.Output?
+            subscriber.receive(subscription: f)
+            func emit() { if let x = la, let y = lb, let z = lc { f.emit((x, y, z)) } }
+            f.attach(a, 0) { la = $0; emit() }
+            f.attach(b, 1) { lb = $0; emit() }
+            f.attach(c, 2) { lc = $0; emit() }
+        }
+    }
+
     final public class Autoconnect<Upstream: ConnectablePublisher>: Publisher {
         public typealias Output = Upstream.Output
         public typealias Failure = Upstream.Failure
@@ -841,6 +859,7 @@ extension Publisher {
     }
     public func merge<P>(with other: P) -> Publishers.Merge<Self, P> where P: Publisher, Self.Failure == P.Failure, Self.Output == P.Output { Publishers.Merge(self, other) }
     public func combineLatest<P>(_ other: P) -> Publishers.CombineLatest<Self, P> where P: Publisher, Self.Failure == P.Failure { Publishers.CombineLatest(self, other) }
+    public func combineLatest<P, Q>(_ p: P, _ q: Q) -> Publishers.CombineLatest3<Self, P, Q> where P: Publisher, Q: Publisher, Self.Failure == P.Failure, P.Failure == Q.Failure { Publishers.CombineLatest3(self, p, q) }
     public func debounce<S>(for dueTime: S.SchedulerTimeType.Stride, scheduler: S, options: S.SchedulerOptions? = nil) -> Publishers.Debounce<Self, S> where S: Scheduler {
         Publishers.Debounce(upstream: self, dueTime: dueTime, scheduler: scheduler, options: options)
     }

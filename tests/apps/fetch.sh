@@ -24,6 +24,9 @@ npm_bin() {  # npm_bin PACKAGE VERSION FILE-IN-PACKAGE OUT
 # .github/workflows/swift.yml, which also reports the imports Scion still lacks for PureMac)
 [ -d Whisky.app ] || { get https://github.com/Whisky-App/Whisky/releases/download/v2.3.5/Whisky.zip whisky.zip && unzip -oq whisky.zip && rm -rf whisky.zip __MACOSX; }
 [ -d PureMac.app ] || { get https://github.com/momenbasel/PureMac/releases/download/v3.4.0/PureMac-3.4.0.zip puremac.zip && unzip -oq puremac.zip && rm -rf puremac.zip __MACOSX; }
+# eul 1.6.2 (MIT): SwiftUI menu bar system monitor (CPU, memory, network, battery); the Swift workflow reports what
+# Scion still lacks for it
+[ -d eul.app ] || { get https://github.com/gao-sun/eul/releases/download/v1.6.2/eul.app.zip eul.zip && unzip -oq eul.zip && rm -rf eul.zip __MACOSX; }
 # Hex Fiend 2.18.1 (BSD-2-Clause): document-based AppKit app
 if [ ! -d "Hex Fiend.app" ]; then
   get https://github.com/HexFiend/HexFiend/releases/download/v2.18.1/Hex_Fiend_2.18.1.dmg hexfiend.dmg

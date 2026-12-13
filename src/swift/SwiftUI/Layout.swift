@@ -648,14 +648,23 @@ extension View {
     public func bold(_ isActive: Bool = true) -> some View { fontWeight(isActive ? .bold : nil) }
     public func italic(_ isActive: Bool = true) -> some View { self }
     public func hidden() -> some View { modifier(_MWWrap { n, _ in n.isHidden = true; return n }) }
-    public func shadow(color: Color = Color(.sRGBLinear, white: 0, opacity: 0.33), radius: CGFloat, x: CGFloat = 0, y: CGFloat = 0) -> some View { self }
-    public func blur(radius: CGFloat, opaque: Bool = false) -> some View { self }
-    public func brightness(_ amount: Double) -> some View { self }
+    @inlinable public func shadow(color: Color = Color(.sRGBLinear, white: 0, opacity: 0.33), radius: CGFloat, x: CGFloat = 0, y: CGFloat = 0) -> some View {
+        modifier(_ShadowEffect(color: color, radius: radius, offset: CGSize(width: x, height: y)))
+    }
+    @inlinable public func blur(radius: CGFloat, opaque: Bool = false) -> some View { modifier(_BlurEffect(radius: radius, opaque: opaque)) }
+    @inlinable public func brightness(_ amount: Double) -> some View { modifier(_BrightnessEffect(amount: amount)) }
     public func saturation(_ amount: Double) -> some View { self }
     public func colorMultiply(_ color: Color) -> some View { self }
     public func compositingGroup() -> some View { self }
     public func drawingGroup(opaque: Bool = false, colorMode: ColorRenderingMode = .nonLinear) -> some View { self }
-    public func zIndex(_ value: Double) -> some View { self }
+    @inlinable public func zIndex(_ value: Double) -> some View { _trait(ZIndexTraitKey.self, value) }
+    @inlinable public func position(_ position: CGPoint) -> some View { modifier(_PositionLayout(position: position)) }
+    @inlinable public func position(x: CGFloat = 0, y: CGFloat = 0) -> some View { position(CGPoint(x: x, y: y)) }
+    @_alwaysEmitIntoClient public func rotation3DEffect(_ angle: Angle, axis: (x: CGFloat, y: CGFloat, z: CGFloat), anchor: UnitPoint = .center, anchorZ: CGFloat = 0, perspective: CGFloat = 1) -> some View {
+        modifier(_Rotation3DEffect(angle: angle, axis: axis, anchor: anchor, anchorZ: anchorZ, perspective: perspective))
+    }
+    public func focusable(_ isFocusable: Bool = true) -> some View { self }
+    public func focusable(_ isFocusable: Bool = true, onFocusChange: @escaping (_ isFocused: Bool) -> Void = { _ in }) -> some View { self }
     @inlinable public func ignoresSafeArea(_ regions: SafeAreaRegions = .all, edges: Edge.Set = .all) -> some View {
         return modifier(_SafeAreaRegionsIgnoringLayout(regions: regions, edges: edges))
     }
@@ -727,6 +736,10 @@ extension View {
         func apply(_ n: _MWNode) { if case .tagged(let v) = self { n.tag = AnyHashable(v) } }
     }
     @inlinable static var defaultValue: TagValueTraitKey<V>.Value { .untagged }
+}
+@usableFromInline struct ZIndexTraitKey: _ViewTraitKey {   /* ponytail: recorded, siblings still draw in order */
+    @inlinable static var defaultValue: Double { 0.0 }
+    @usableFromInline typealias Value = Double
 }
 @usableFromInline struct ListRowInsetsTraitKey: _ViewTraitKey {
     @inlinable static var defaultValue: EdgeInsets? { nil }
@@ -857,4 +870,75 @@ extension SubscriptionView: _MWResolvable {
 }
 extension View {
     @inlinable public func coordinateSpace<T>(name: T) -> some View where T: Hashable { return modifier(_CoordinateSpaceModifier(name: name)) }
+}
+
+// visual effects the drawing here has no means for (CoreGraphics draws no shadows or filters): the view as it is.
+// ponytail: blur, brightness and shadow change nothing
+@frozen public struct _BlurEffect: ViewModifier, Equatable, _MWModifier {
+    public var radius: CGFloat
+    public var isOpaque: Bool
+    @inlinable public init(radius: CGFloat, opaque: Bool) { self.radius = radius; self.isOpaque = opaque }
+    public var animatableData: CGFloat { get { radius } set { radius = newValue } }
+    public typealias Body = Never
+    func _mwModify(_ c: _MWContext, _ content: @escaping (_MWContext) -> [_MWNode]) -> [_MWNode] { content(c) }
+}
+@frozen public struct _BrightnessEffect: ViewModifier, Equatable, _MWModifier {
+    public var amount: Double
+    @inlinable public init(amount: Double) { self.amount = amount }
+    public var animatableData: Double { get { amount } set { amount = newValue } }
+    public typealias Body = Never
+    func _mwModify(_ c: _MWContext, _ content: @escaping (_MWContext) -> [_MWNode]) -> [_MWNode] { content(c) }
+}
+@frozen public struct _ShadowEffect: ViewModifier, Equatable, _MWModifier {
+    public var color: Color
+    public var radius: CGFloat
+    public var offset: CGSize
+    @inlinable public init(color: Color, radius: CGFloat, offset: CGSize) { self.color = color; self.radius = radius; self.offset = offset }
+    public typealias Body = Never
+    func _mwModify(_ c: _MWContext, _ content: @escaping (_MWContext) -> [_MWNode]) -> [_MWNode] { content(c) }
+}
+/// a rotation in 3D seen face on: each axis shrinks by the cosine of how far it turns (180 degrees mirrors)
+@frozen public struct _Rotation3DEffect: ViewModifier, Equatable, _MWModifier {
+    public var angle: Angle
+    public var axis: (x: CGFloat, y: CGFloat, z: CGFloat)
+    public var anchor: UnitPoint
+    public var anchorZ: CGFloat
+    public var perspective: CGFloat
+    @_alwaysEmitIntoClient public init(angle: Angle, axis: (x: CGFloat, y: CGFloat, z: CGFloat), anchor: UnitPoint = .center, anchorZ: CGFloat = 0, perspective: CGFloat = 1) {
+        self.angle = angle; self.axis = axis; self.anchor = anchor; self.anchorZ = anchorZ; self.perspective = perspective
+    }
+    public static func == (a: _Rotation3DEffect, b: _Rotation3DEffect) -> Bool {
+        a.angle == b.angle && a.axis == b.axis && a.anchor == b.anchor && a.anchorZ == b.anchorZ && a.perspective == b.perspective
+    }
+    public typealias Body = Never
+    func _mwModify(_ c: _MWContext, _ content: @escaping (_MWContext) -> [_MWNode]) -> [_MWNode] {
+        let l = (axis.x * axis.x + axis.y * axis.y + axis.z * axis.z).squareRoot()
+        guard l > 0 else { return content(c) }
+        let cs = CGFloat(cos(angle.radians)), nx = axis.x / l, ny = axis.y / l
+        let scale = CGSize(width: cs + nx * nx * (1 - cs), height: cs + ny * ny * (1 - cs))
+        return content(c).map { _MWTransformNode($0, angle: 0, scale: scale, anchor: anchor) }
+    }
+}
+/// the view centred at a point of the space it is offered, which it takes whole
+@frozen public struct _PositionLayout: ViewModifier, _MWModifier {
+    public var position: CGPoint
+    @inlinable public init(position: CGPoint) { self.position = position }
+    public typealias Body = Never
+    func _mwModify(_ c: _MWContext, _ content: @escaping (_MWContext) -> [_MWNode]) -> [_MWNode] {
+        let p = position
+        return content(c).map { _MWPositionNode($0, p) }
+    }
+}
+final class _MWPositionNode: _MWNode {
+    let at: CGPoint
+    init(_ n: _MWNode, _ at: CGPoint) { self.at = at; super.init([n]) }
+    override func size(_ p: _MWProposal) -> CGSize {
+        let s = children[0].size(p)
+        return CGSize(width: p.width.map { $0.isFinite ? $0 : s.width } ?? s.width, height: p.height.map { $0.isFinite ? $0 : s.height } ?? s.height)
+    }
+    override func place(_ r: CGRect) {
+        frame = r
+        let s = children[0].size(_MWProposal(r.size))
+        children[0].place(CGRect(x: r.minX + at.x - s.width / 2, y: r.minY + at.y - s.height / 2, width: s.width, height: s.height))
+    }
 }

@@ -175,12 +175,17 @@ static BOOL scan_signed(NSScanner *s, long long *v) {
 
 /* ================================================================ NSFileHandle (blocking; a readability handler is
  * called from a thread that reads ahead; ponytail: no notifications) */
+NSString *const NSFileHandleDataAvailableNotification = @"NSFileHandleDataAvailableNotification";
+NSString *const NSFileHandleReadCompletionNotification = @"NSFileHandleReadCompletionNotification";
+NSString *const NSFileHandleReadToEndOfFileCompletionNotification = @"NSFileHandleReadToEndOfFileCompletionNotification";
+NSString *const NSFileHandleNotificationDataItem = @"NSFileHandleNotificationDataItem";
 @implementation NSFileHandle { int _fd; BOOL _close, _eof, _watching; NSMutableData *_pending; id _rh; }
 static NSFileHandle *std_handle(int fd) { static NSFileHandle *h[3]; if (!h[fd]) h[fd] = [[NSFileHandle alloc] initWithFileDescriptor:fd closeOnDealloc:NO]; return h[fd]; }
 + (NSFileHandle *)fileHandleWithStandardInput { return std_handle(0); }
 + (NSFileHandle *)fileHandleWithStandardOutput { return std_handle(1); }
 + (NSFileHandle *)fileHandleWithStandardError { return std_handle(2); }
 + (instancetype)fileHandleForReadingAtPath:(NSString *)p { int fd = open([p fileSystemRepresentation], 0); return fd < 0 ? nil : [[[self alloc] initWithFileDescriptor:fd closeOnDealloc:YES] autorelease]; }
++ (instancetype)fileHandleForUpdatingAtPath:(NSString *)p { int fd = open([p fileSystemRepresentation], 2); return fd < 0 ? nil : [[[self alloc] initWithFileDescriptor:fd closeOnDealloc:YES] autorelease]; }
 + (instancetype)fileHandleForWritingAtPath:(NSString *)p { int fd = open([p fileSystemRepresentation], 1); return fd < 0 ? nil : [[[self alloc] initWithFileDescriptor:fd closeOnDealloc:YES] autorelease]; }
 - (instancetype)initWithFileDescriptor:(int)fd closeOnDealloc:(BOOL)c { _fd = fd; _close = c; return self; }
 - (instancetype)initWithFileDescriptor:(int)fd { return [self initWithFileDescriptor:fd closeOnDealloc:NO]; }
@@ -214,6 +219,40 @@ static NSFileHandle *std_handle(int fd) { static NSFileHandle *h[3]; if (!h[fd])
     }
     free(buf);
 }
+/* the notifying reads: a thread of their own reads, the notification is posted on the main thread. With a
+   readability handler watching, that handler already gets the data: waiting for it adds nothing */
+typedef struct dqueue *mw_dq; extern struct dqueue _dispatch_main_q;
+void dispatch_async(mw_dq, void (^)(void)); mw_dq dispatch_get_global_queue(long, unsigned long);
+- (void)_mwBackground:(int)kind modes:(NSArray *)m {   /* 0: data available, 1: read, 2: read to the end */
+    @synchronized(self) { if (kind == 0 && _watching) return; }
+    [self retain];
+    dispatch_async(dispatch_get_global_queue(0, 0), ^{
+        NSData *d = nil;
+        if (kind == 2) d = [[self readDataToEndOfFile] retain];
+        else {
+            BOOL have; @synchronized(self) { have = [_pending length] || _eof; }
+            if (!have) {   /* waits for data, kept for -availableData */
+                char buf[65536]; long r = read(_fd, buf, sizeof buf);
+                @synchronized(self) {
+                    if (r > 0) { if (!_pending) _pending = [[NSMutableData alloc] init]; [_pending appendBytes:buf length:(NSUInteger)r]; }
+                    else _eof = YES;
+                }
+            }
+            if (kind == 1) d = [[self availableData] retain];
+        }
+        NSString *name = kind == 2 ? NSFileHandleReadToEndOfFileCompletionNotification : kind == 1 ? NSFileHandleReadCompletionNotification : NSFileHandleDataAvailableNotification;
+        dispatch_async(&_dispatch_main_q, ^{
+            [[NSNotificationCenter defaultCenter] postNotificationName:name object:self userInfo:d ? @{NSFileHandleNotificationDataItem: d} : nil];
+            [d release]; [self release];
+        });
+    });
+}
+- (void)waitForDataInBackgroundAndNotify { [self _mwBackground:0 modes:nil]; }
+- (void)waitForDataInBackgroundAndNotifyForModes:(NSArray *)m { [self _mwBackground:0 modes:m]; }
+- (void)readInBackgroundAndNotify { [self _mwBackground:1 modes:nil]; }
+- (void)readInBackgroundAndNotifyForModes:(NSArray *)m { [self _mwBackground:1 modes:m]; }
+- (void)readToEndOfFileInBackgroundAndNotify { [self _mwBackground:2 modes:nil]; }
+- (void)readToEndOfFileInBackgroundAndNotifyForModes:(NSArray *)m { [self _mwBackground:2 modes:m]; }
 - (void)writeData:(NSData *)d {
     const char *b = [d bytes]; NSUInteger n = [d length];
     while (n) { long w = write(_fd, b, n); if (w <= 0) mw_raise("NSFileHandleOperationException", "writeData: failed"); b += w; n -= (NSUInteger)w; }
@@ -234,6 +273,23 @@ static NSFileHandle *std_handle(int fd) { static NSFileHandle *h[3]; if (!h[fd])
 - (unsigned long long)offsetInFile { return (unsigned long long)lseek(_fd, 0, 1); }
 - (void)synchronizeFile { fsync(_fd); }
 - (void)closeFile { if (_fd >= 0) close(_fd); _fd = -1; }
+- (void)truncateFileAtOffset:(unsigned long long)o { ftruncate(_fd, (long)o); lseek(_fd, (long)o, 0); }
+/* the throwing forms (macOS 10.15; Swift's close(), readToEnd(), write(contentsOf:)...): errors from errno */
+int ftruncate(int, long);
+static BOOL fh_ok(BOOL ok, NSError **e) { if (!ok && e) *e = mw_posix_error(errno, nil); return ok; }
+- (BOOL)closeAndReturnError:(NSError **)e { BOOL ok = _fd < 0 || close(_fd) == 0; _fd = -1; return fh_ok(ok, e); }
+- (NSData *)readDataToEndOfFileAndReturnError:(NSError **)e { errno = 0; NSData *d = [self readDataToEndOfFile]; return fh_ok(errno == 0 || [d length], e) ? d : nil; }
+- (NSData *)readDataUpToLength:(NSUInteger)n error:(NSError **)e { errno = 0; NSData *d = [self readDataOfLength:n]; return fh_ok(errno == 0 || [d length], e) ? d : nil; }
+- (BOOL)writeData:(NSData *)d error:(NSError **)e {
+    const char *b = [d bytes]; NSUInteger n = [d length];
+    while (n) { long w = write(_fd, b, n); if (w <= 0) return fh_ok(NO, e); b += w; n -= (NSUInteger)w; }
+    return YES;
+}
+- (BOOL)getOffset:(unsigned long long *)o error:(NSError **)e { long r = lseek(_fd, 0, 1); if (r >= 0 && o) *o = (unsigned long long)r; return fh_ok(r >= 0, e); }
+- (BOOL)seekToEndReturningOffset:(unsigned long long *)o error:(NSError **)e { long r = lseek(_fd, 0, 2); if (r >= 0 && o) *o = (unsigned long long)r; return fh_ok(r >= 0, e); }
+- (BOOL)seekToOffset:(unsigned long long)o error:(NSError **)e { return fh_ok(lseek(_fd, (long)o, 0) >= 0, e); }
+- (BOOL)truncateAtOffset:(unsigned long long)o error:(NSError **)e { return fh_ok(ftruncate(_fd, (long)o) == 0 && lseek(_fd, (long)o, 0) >= 0, e); }
+- (BOOL)synchronizeAndReturnError:(NSError **)e { return fh_ok(fsync(_fd) == 0, e); }
 @end
 
 

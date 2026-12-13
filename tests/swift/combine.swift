@@ -27,6 +27,11 @@ let cv = CurrentValueSubject<Int, Never>(1)
 cv.combineLatest(Just("x")).map { "\($0)\($1)" }.sink { pairs.append($0) }.store(in: &bag)
 cv.send(2)
 ok(pairs == ["1x", "2x"], "combineLatest + CurrentValueSubject")
+var triples: [String] = []
+let t1 = PassthroughSubject<Int, Never>(), t2 = PassthroughSubject<String, Never>(), t3 = PassthroughSubject<Bool, Never>()
+Publishers.CombineLatest3(t1, t2, t3).map { "\($0)\($1)\($2)" }.sink { triples.append($0) }.store(in: &bag)
+t1.send(1); t2.send("a"); t3.send(true); t1.send(2)
+ok(triples == ["1atrue", "2atrue"], "CombineLatest3 (\(triples))")
 
 var deduped: [Int] = []
 [1, 1, 2, 2, 3].publisher.removeDuplicates().dropFirst().sink { deduped.append($0) }.store(in: &bag)

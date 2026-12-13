@@ -5,6 +5,10 @@ on:
   pull_request:
   workflow_dispatch:
 
+permissions:
+  contents: read
+  actions: read
+
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
@@ -62,20 +66,31 @@ jobs:
           fi
           bash src/build_metal.sh --linux
 
-      # The Metal host DLLs and the Swift libraries take hours to build; CI reuses them from the latest release when
-      # there is one, and otherwise skips the tests that need them.
-      - name: Reuse the Metal and Swift libraries of the latest release
+      # The Metal host DLLs and the Swift libraries take hours to build; CI reuses them from the latest successful
+      # heavy.yml run in this repo first, falling back to the latest release with a *windows-x64.zip asset.
+      - name: Reuse the Metal and Swift libraries of heavy build or latest release
         id: release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if ! gh release download --repo "$GITHUB_REPOSITORY" --pattern '*windows-x64.zip' --dir /tmp/release 2>/dev/null; then
-            gh release download --repo "inigo99/scion" --pattern '*windows-x64.zip' --dir /tmp/release 2>/dev/null || true
+          run=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow heavy.yml --status success --limit 1 --json databaseId -q '.[0].databaseId // empty' 2>/dev/null || true)
+          if [ -n "$run" ]; then
+            gh run download "$run" --repo "$GITHUB_REPOSITORY" --dir /tmp/heavy 2>/dev/null || true
+            cp /tmp/heavy/scion-metal/*.dll bin/ 2>/dev/null || true
+            cp --update=none /tmp/heavy/scion-swift/*.dylib bin/lib/ 2>/dev/null || true
           fi
-          if ls /tmp/release/*.zip >/dev/null 2>&1; then
-            unzip -q /tmp/release/*.zip -d /tmp/release/x
-            cp --update=none /tmp/release/x/*/scion-metal.dll /tmp/release/x/*/scion-msl.dll bin/ || true
-            cp --update=none /tmp/release/x/*/lib/*.dylib bin/lib/ || true
+          if [ ! -f bin/scion-metal.dll ] || [ ! -f bin/lib/libswiftCore.dylib ]; then
+            for repo in "$GITHUB_REPOSITORY" "inigo99/scion"; do
+              tag=$(gh api "repos/$repo/releases?per_page=10" --jq '[.[] | select(.assets[]?.name | endswith("windows-x64.zip"))][0].tag_name // empty' 2>/dev/null || true)
+              if [ -n "$tag" ] && gh release download "$tag" --repo "$repo" --pattern '*windows-x64.zip' --dir /tmp/release 2>/dev/null; then
+                break
+              fi
+            done
+            if ls /tmp/release/*.zip >/dev/null 2>&1; then
+              unzip -q /tmp/release/*.zip -d /tmp/release/x
+              cp --update=none /tmp/release/x/*/scion-metal.dll /tmp/release/x/*/scion-msl.dll bin/ || true
+              cp --update=none /tmp/release/x/*/lib/*.dylib bin/lib/ || true
+            fi
           fi
           [ -f bin/scion-metal.dll ] || echo "skip=Metal|MSL|AppKit|2D drawing" >> "$GITHUB_OUTPUT"
 

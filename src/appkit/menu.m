@@ -67,6 +67,22 @@ void mw_menu_mark_dirty(void) { g_dirty = YES; }
 /* ======================================================================= NSMenu */
 @interface NSMenu () { NSMutableArray *_items; NSMenu *_sup; NSPopUpButton *_popup; } @end
 @implementation NSMenu
+/* NSAppearanceCustomization: kept, and followed by nothing (menus are drawn by the host) */
+- (NSAppearance *)appearance { return objc_getAssociatedObject(self, "mw_appearance"); }
+- (void)setAppearance:(NSAppearance *)a { objc_setAssociatedObject(self, "mw_appearance", a, OBJC_ASSOCIATION_RETAIN_NONATOMIC); }
+- (NSAppearance *)effectiveAppearance { return self.appearance ?: self.supermenu ? self.supermenu.effectiveAppearance : [NSApp effectiveAppearance]; }
+/* the size it would pop up at: a row per item, separators thinner, as wide as the longest title */
+- (NSSize)size {
+    CGFloat w = 0, h = 8;
+    NSDictionary *a = @{NSFontAttributeName: [NSFont menuFontOfSize:0]};
+    for (NSMenuItem *i in [self itemArray]) {
+        if (i.isHidden) continue;
+        if (i.isSeparatorItem) { h += 11; continue; }
+        if (i.view) { h += i.view.frame.size.height; w = MAX(w, i.view.frame.size.width); continue; }
+        h += 22; w = MAX(w, [i.title sizeWithAttributes:a].width + 60);
+    }
+    return NSMakeSize(MAX(w, 100), h);
+}
 + (void)setMenuBarVisible:(BOOL)f { }
 + (BOOL)menuBarVisible { return YES; }
 + (void)popUpContextMenu:(NSMenu *)m withEvent:(NSEvent *)e forView:(NSView *)v { mw_popup(m, v.window ? v.window : e.window, e.locationInWindow); }

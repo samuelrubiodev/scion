@@ -46,7 +46,7 @@ icons after a few seconds and quit. That is how the third-party apps are checked
 | Swift tests | `SWIFT_TC` and Scion's Swift build (`out/swift`) | see [building.md](building.md). On GitHub, `.github/workflows/swift.yml` builds Combine and SwiftUI and runs these tests (native host and Wine) whenever Swift code changes, with the Swift runtime and overlays cached between runs. |
 | class-dump | `git` and network | GPLv2, cloned and built in a temporary folder by `tests/apps/class-dump.sh`; not part of Scion |
 | Metal sample shaders | `deps/indium` (`scripts/fetch-deps.sh`) | Apple's sample `.metallib` files from Indium's tests, copied at build time |
-| Third-party apps | `tests/apps/fetch.sh` (curl, tar, unzip; 7z for Hex Fiend's `.dmg`) | esbuild 0.28.2, Biome 2.6.2, SwiftFormat 0.64.5, Itsycal 0.15.15, Reminders MenuBar 2.2.0, Hex Fiend 2.18.1, Whisky 2.3.5, PureMac 3.4.0, downloaded from their official releases into `out/tests/apps`. None of them is redistributed by Scion. The Swift workflow fetches Whisky and PureMac: it runs the Whisky and PureMac cases, and reports what PureMac prints and the imports Scion still lacks for it. |
+| Third-party apps | `tests/apps/fetch.sh` (curl, tar, unzip; 7z for Hex Fiend's `.dmg`) | esbuild 0.28.2, Biome 2.6.2, SwiftFormat 0.64.5, Itsycal 0.15.15, Reminders MenuBar 2.2.0, Hex Fiend 2.18.1, Whisky 2.3.5, PureMac 3.4.0, eul 1.6.2, downloaded from their official releases into `out/tests/apps`. None of them is redistributed by Scion. The Swift workflow fetches Whisky, PureMac and eul: it runs their cases, and reports what PureMac and eul print and the imports Scion still lacks for them. |
 
 ## Running under Wine
 

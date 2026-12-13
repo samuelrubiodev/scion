@@ -74,6 +74,7 @@ int faccessat(int dirfd, const char *p, int mode, int flags) {
 int64_t _scion_metal(int op, uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e) { return H(metal, op, a, b, c, d, e); } /* Metal.framework -> host */
 int64_t _scion_ui(int op, uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e) { return H(ui, op, a, b, c, d, e); } /* AppKit, GameController, AudioToolbox -> host */
 int64_t _scion_location(void *l, int timeout_ms) { return H(proc, PROC_LOCATION, l, timeout_ms); } /* CoreLocation -> host */
+int64_t _scion_stats(void *s) { return H(proc, PROC_STATS, s); } /* IOKit's power sources -> host */
 int64_t _scion_net(int op, uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e) { return H(net, op, a, b, c, d, e); } /* Foundation's URLSession -> host */
 int fsync(int fd) { return 0; }   /* ponytail: writes go straight to the OS; no explicit flush */
 int access(const char *p, int mode) { return faccessat(D_AT_FDCWD, p, mode, 0); }
@@ -283,6 +284,19 @@ int sysctlbyname(const char *name, void *old, size_t *oldlen, void *nw, size_t n
     if (!strcmp(name, "kern.osrelease")) return sysout(old, oldlen, "23.6.0", 7);
     if (!strcmp(name, "hw.ncpu") || !strcmp(name, "hw.logicalcpu")) return v = (int)H(ncpu), sysout(old, oldlen, &v, 4);
     if (!strcmp(name, "hw.pagesize")) return v = PAGE, sysout(old, oldlen, &v, 4);
+    return fail(D_ENOENT);
+}
+/* the names sysctl() answers by number */
+int sysctlnametomib(const char *name, int *mib, size_t *n) {
+    static const struct { const char *s; int a, b; } t[] = {
+        {"hw.ncpu", CTL_HW, HW_NCPU}, {"hw.pagesize", CTL_HW, HW_PAGESIZE}, {"hw.memsize", CTL_HW, HW_MEMSIZE},
+        {"kern.osrelease", CTL_KERN, KERN_OSRELEASE} };
+    for (size_t i = 0; i < sizeof t / sizeof *t; i++)
+        if (!strcmp(name, t[i].s)) {
+            if (*n < 2) return fail(D_ENOMEM);
+            mib[0] = t[i].a; mib[1] = t[i].b; *n = 2;
+            return 0;
+        }
     return fail(D_ENOENT);
 }
 
@@ -546,6 +560,48 @@ int host_processor_info(uint32_t host, int flavor, uint32_t *ncpu, void **info, 
     *ncpu = n; *info = t; *count = n * 4;
     return KERN_SUCCESS;
 }
+int getloadavg(double *l, int n) {
+    struct dstats s = host_stats();
+    if (n > 3) n = 3;
+    for (int i = 0; i < n; i++) l[i] = s.load[i];
+    return n < 0 ? -1 : n;
+}
+/* HOST_BASIC_INFO (1): max/avail CPUs, memory (32-bit), CPU type and subtype, threadtype, physical CPUs (current,
+ * max), logical CPUs (current, max), memory (64-bit, packed at 4 bytes) */
+int host_info(uint32_t host, int flavor, void *info, uint32_t *count) {
+    if (flavor != 1 || *count < 10) return KERN_INVALID_ARGUMENT;
+    uint32_t n = (uint32_t)H(ncpu), *w = info;
+    uint64_t mem = host_stats().mem_total;
+    if (!n) n = 1;
+#ifdef __x86_64__
+    uint32_t type = 0x01000007, sub = 3;
+#else
+    uint32_t type = 0x0100000c, sub = 0;
+#endif
+    uint32_t v[10] = { n, n, mem > 0x80000000u ? 0x80000000u : (uint32_t)mem, type, sub, 0, n, n, n, n };
+    memcpy(w, v, sizeof v);
+    if (*count >= 12) { memcpy(w + 10, &mem, 8); *count = 12; } else *count = 10;
+    return KERN_SUCCESS;
+}
+/* the default processor set; its load (PROCESSOR_SET_LOAD_INFO = 4: tasks, threads, load and mach factor x1000)
+ * counts this process alone. Its tasks need the privileged host port, which no process here holds */
+int processor_set_default(uint32_t host, uint32_t *pset) { *pset = 0x404; return KERN_SUCCESS; }
+int processor_set_statistics(uint32_t pset, int flavor, void *info, uint32_t *count) {
+    if (flavor != 4 || *count < 4) return KERN_INVALID_ARGUMENT;
+    struct dstats s = host_stats();
+    uint32_t *w = info;
+    w[0] = 1; w[1] = s.self_threads; w[2] = (uint32_t)(s.load[0] * 1000); w[3] = 0;
+    *count = 4;
+    return KERN_SUCCESS;
+}
+int host_processor_sets(uint32_t host, uint32_t **sets, uint32_t *count) { return KERN_FAILURE; }
+int host_processor_set_priv(uint32_t host, uint32_t name, uint32_t *pset) { return KERN_INVALID_ARGUMENT; }
+int processor_set_tasks(uint32_t pset, uint32_t **tasks, uint32_t *count) { return KERN_INVALID_ARGUMENT; }
+int pid_for_task(uint32_t task, int *pid) {
+    if (task != mach_task_self_) return KERN_FAILURE;
+    *pid = getpid();
+    return KERN_SUCCESS;
+}
 uint32_t mach_thread_self(void) { return self()->port; }
 int pthread_main_np(void) { return self()->port == 0x1000; } /* the first thread registered: the main one */
 uint32_t mach_host_self(void) { return 0x303; }
@@ -682,8 +738,9 @@ void free(void *p) {
     if (!p) return;
     struct mhdr *h = (struct mhdr *)p - 1;
     if (h->cls == NCLS) { munmap(h, h->size + sizeof *h); return; }
+    if (h->cls & 0x100) __builtin_trap();   /* freed twice: stop here (with a backtrace), not later in malloc */
     H(lock, &malloc_lock, 0);
-    *(void **)h = freelist[h->cls]; freelist[h->cls] = h;
+    *(void **)h = freelist[h->cls]; freelist[h->cls] = h; h->cls |= 0x100;
     H(lock, &malloc_lock, 1);
 }
 void *calloc(size_t a, size_t b) {

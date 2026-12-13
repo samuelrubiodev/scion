@@ -20,6 +20,7 @@ architectures unless noted.
 | [Reminders MenuBar](https://github.com/DamascenoRafael/reminders-menubar) 2.2.0 | SwiftUI, menu bar | status icon and its SwiftUI popover |
 | [Whisky](https://github.com/Whisky-App/Whisky) 2.3.5 | SwiftUI (macOS 14), arm64, Sparkle | opens its main window |
 | [PureMac](https://github.com/momenbasel/PureMac) 3.4.0 | SwiftUI (macOS 13), Charts, CryptoKit, x86_64 and arm64 | opens its main window |
+| [eul](https://github.com/gao-sun/eul) 1.6.2 | SwiftUI menu bar app, IOKit, x86_64 and arm64 | shows its icon (no SMC: no temperatures or fans) |
 
 If you get another app running, please add it here (and, if it can be fetched from an official release, to
 `tests/apps/fetch.sh` and `tests/cases.txt`).
@@ -30,7 +31,9 @@ If you get another app running, please add it here (and, if it can be fetched fr
   inside bundles; thread-local variables; Objective-C, Swift, C++, Go and Rust programs.
 - **System:** files and directories, memory (`mmap`, `mprotect`, `mach_vm_*`, `vm_remap`), threads, locks, condition
   variables, Mach thread control, signals (with `sigaltstack`), GCD (queues, groups, semaphores, sources), clocks,
-  `sysctl` basics.
+  `sysctl` basics, the machine's memory, CPU and load (`host_statistics`, `host_info`, `processor_set_statistics`,
+  `getloadavg`). IOKit: an empty I/O Registry (no SMC, sensors or devices) and real power sources (the host's
+  battery, `IOPSCopyPowerSourcesInfo`).
 - **Networking:** BSD sockets (TCP and UDP, IPv4 and IPv6, Unix-domain on Linux), name resolution (`getaddrinfo`),
   non-blocking I/O with `poll`, `select`, kqueue (read, write and user events) and GCD read and write sources. HTTP
   and HTTPS with `URLSession` (data, upload and download tasks, completion handlers or a delegate), `NSURLConnection`
@@ -38,7 +41,8 @@ If you get another app running, please add it here (and, if it can be fetched fr
   certificates and compression. Cookies (`NSHTTPCookieStorage`, kept between runs), redirects with the redirect
   delegate, and HTTP Basic authentication answered by the task's delegate or `NSURLCredentialStorage`.
 - **Child processes:** `posix_spawn` (file actions, working directory, environment), `waitpid`, `kill`, `system`,
-  `popen` and `NSTask` / Swift's `Process` (pipes, termination handler, readability handlers). A macOS program runs in
+  `popen` and `NSTask` / Swift's `Process` (pipes, termination handler, readability handlers, `NSFileHandle`'s
+  background reads and throwing methods). A macOS program runs in
   a new scion; anything else runs natively: on Linux any program, on Windows an `.exe`, where `/usr/bin/<name>` and
   the like find `<name>.exe` on the `PATH` and `/bin/sh -c` falls back to `cmd.exe` when there is no `sh.exe`.
   `exec*` run the new program as a child and end with its status.
@@ -49,7 +53,8 @@ If you get another app running, please add it here (and, if it can be fetched fr
 - **AppKit:** windows, views, controls (buttons, switches, sliders, segmented controls, text fields and an
   `NSTextView` with styled text, selection and clicking), menus and key equivalents, context menus, file dialogs, Auto Layout, stack views, view-based table views,
   status items and popovers, documents, compiled nibs, asset catalogs, images (PNG, JPEG, ICNS and more through WIC),
-  CoreGraphics drawing, `MTKView`, `CVDisplayLink`.
+  CoreGraphics drawing, `MTKView`, `CVDisplayLink`; a main storyboard's menu and app delegate (not its windows yet).
+  CoreBluetooth and IOBluetooth answer that there is no Bluetooth; WidgetKit's reloads do nothing.
 - **Text:** attributed strings with runs of attributes (`NSAttributedString`, `CFAttributedString`), drawn and measured
   with their fonts, colors, underlines, backgrounds and paragraph styles (alignment, indents, spacing, line heights,
   wrapping and truncation). CoreText: fonts and descriptors, lines, runs, typesetters, framesetters and frames, and
@@ -79,7 +84,8 @@ If you get another app running, please add it here (and, if it can be fetched fr
   numbers, dates or categories, series, colors, symbols, the app's own axis marks and scale domains; no bar, area,
   rule or sector marks yet); desktop pieces (`HSplitView`, `DisclosureGroup`, `ViewThatFits`, `Stepper`,
   `FileDocument` with `fileExporter`, `Text(_:format:)`, `task(id:)`; gradients are painted with their first color, and
-  split views cannot be resized yet). Focus, accessibility focus, move and exit commands, `openWindow`,
+  split views cannot be resized yet), `GestureState`, `position`, `zIndex` (recorded, not yet used for drawing order) and
+  `rotation3DEffect` (seen face on); blur, brightness and shadows are accepted but not drawn. Focus, accessibility focus, move and exit commands, `openWindow`,
   context menus, symbol variants and matched geometry are accepted but do nothing yet. Scion answers availability checks as macOS 14.6.
 - **Location:** CoreLocation (`CLLocationManager`: authorization, one-shot and continuous updates, the distance filter;
   `CLLocation`), with the host's location: GeoClue on Linux, or `SCION_LOCATION` (see [environment.md](environment.md)).

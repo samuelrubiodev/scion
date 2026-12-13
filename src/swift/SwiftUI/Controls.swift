@@ -1125,6 +1125,52 @@ extension View {
     public func highPriorityGesture<T>(_ gesture: T, including mask: GestureMask = .all) -> some View where T: Gesture { self.gesture(gesture, including: mask) }
 }
 
+/// a value that follows a gesture while it runs and goes back to its initial value when it ends
+@propertyWrapper @frozen public struct GestureState<Value>: DynamicProperty {
+    fileprivate var state: State<Value>
+    fileprivate let reset: (Binding<Value>) -> Void
+    public init(wrappedValue: Value) { self.init(wrappedValue: wrappedValue, resetTransaction: Transaction()) }
+    public init(wrappedValue: Value, resetTransaction: Transaction) {
+        state = State(wrappedValue: wrappedValue); reset = { $0.wrappedValue = wrappedValue }
+    }
+    public init(wrappedValue: Value, reset: @escaping (Value, inout Transaction) -> Void) {
+        state = State(wrappedValue: wrappedValue)
+        self.reset = { b in var t = Transaction(); reset(b.wrappedValue, &t); b.wrappedValue = wrappedValue }
+    }
+    public var wrappedValue: Value { state.wrappedValue }
+    public var projectedValue: GestureState<Value> { self }
+}
+extension GestureState: _MWDynamic {
+    mutating func _mwBind(_ c: _MWContext, key: String) { state._mwBind(c, key: key) }
+}
+@frozen public struct GestureStateGesture<Base, State>: Gesture, _MWGesture where Base: Gesture {
+    public typealias Value = Base.Value
+    public var base: Base
+    public var state: GestureState<State>
+    public var body: (GestureStateGesture<Base, State>.Value, inout State, inout Transaction) -> Void
+    @inlinable public init(base: Base, state: GestureState<State>, body: @escaping (GestureStateGesture<Base, State>.Value, inout State, inout Transaction) -> Void) {
+        self.base = base; self.state = state; self.body = body
+    }
+    public typealias Body = Never
+    func _mwInstall(_ t: _MWTapNode) {
+        (base as? _MWGesture)?._mwInstall(t)
+        guard Value.self == DragGesture.Value.self else { return }   /* ponytail: drags only, the gesture with a running value */
+        let b = state.state.projectedValue, update = body, reset = state.reset, prev = t.onDrag
+        t.onDrag = { s, p, end in
+            prev?(s, p, end)
+            if end { reset(b); return }
+            var v = b.wrappedValue, tr = Transaction()
+            update(DragGesture.Value(time: Date(), location: p, startLocation: s) as! Value, &v, &tr)
+            b.wrappedValue = v
+        }
+    }
+}
+extension Gesture {
+    @inlinable public func updating<State>(_ state: GestureState<State>, body: @escaping (Self.Value, inout State, inout Transaction) -> Void) -> GestureStateGesture<Self, State> {
+        GestureStateGesture(base: self, state: state, body: body)
+    }
+}
+
 // MARK: - keyboard shortcuts
 
 public struct KeyEquivalent: Hashable, ExpressibleByExtendedGraphemeClusterLiteral {

@@ -511,13 +511,11 @@ static void set_size_limit(NSWindow *w, uint32_t wid, int what, NSSize s, CGFloa
      * real native destruction (UI_W_CLOSE) happens in -dealloc. */
     if (_wid) ui(UI_WINDOW_SET, _wid, UI_W_SHOW, 0, 0, 0);
     [g_windows_list() removeObjectIdenticalTo:self];
-    BOOL willAutoRel = _releasedWhenClosed && !_didReleaseOnClose;
-    if (willAutoRel) {
-        _didReleaseOnClose = YES;
-        [self autorelease];
-    }
-    UI_DIAG("Window close: wid=%u releasedWhenClosed=%d autoreleased=%d title=%s",
-            _wid, (int)_releasedWhenClosed, (int)willAutoRel, _title ? [_title UTF8String] : "");
+    /* ponytail: "released when closed" gives up no reference of its creator's: code built with ARC releases its own,
+       and both would free the window twice (once more for each object, a notification say, still holding it). Code
+       that relies on it leaks the window instead */
+    UI_DIAG("Window close: wid=%u releasedWhenClosed=%d autoreleased=0 title=%s",
+            _wid, (int)_releasedWhenClosed, _title ? [_title UTF8String] : "");
     [self release];
     BOOL any = NO;
     for (NSWindow *w in g_windows_list()) if (w.isVisible) { any = YES; break; }

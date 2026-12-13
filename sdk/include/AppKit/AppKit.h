@@ -642,6 +642,9 @@ APPKIT_EXTERN NSNotificationName const NSViewFrameDidChangeNotification, NSViewB
 /* ============================================================================================ NSMenu */
 @interface NSMenu : NSObject <NSCopying>
 - (instancetype)initWithTitle:(NSString *)t;
+@property(nullable, strong) NSAppearance *appearance;
+@property(readonly, strong) NSAppearance *effectiveAppearance;
+@property(readonly) NSSize size;
 @property(copy) NSString *title;
 @property(nullable, readonly, assign) NSMenu *supermenu;
 @property(copy) NSArray<NSMenuItem *> *itemArray NS_SWIFT_NAME(items);

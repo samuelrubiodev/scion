@@ -320,7 +320,7 @@ func _mwInstallMenus(_ s: _MWSceneList) {
         _mwSetUp()
     }
     private func _mwSetUp() {
-        host.resolveRoot = { [unowned self] c in _mwResolve(self._rootView, c) }
+        host.resolveRoot = { [weak self] c in self.map { _mwResolve($0._rootView, c) } ?? [] }   /* the host can outlive it (a pending update) */
         host.autoresizingMask = NSAutoresizingMaskOptions(rawValue: 18)
         addSubview(host)
         host.update()

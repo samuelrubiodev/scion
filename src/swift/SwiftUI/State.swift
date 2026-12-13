@@ -321,6 +321,7 @@ private struct _PresentationKey: EnvironmentKey { static var defaultValue: Bindi
 private struct _DismissKey: EnvironmentKey { static var defaultValue: DismissAction { DismissAction(action: {}) } }
 private struct _OpenURLKey: EnvironmentKey { static var defaultValue: OpenURLAction { OpenURLAction(handler: { NSWorkspace.shared.open($0); return .handled }) } }
 private struct _ScenePhaseKey: EnvironmentKey { static var defaultValue: ScenePhase { .active } }
+private struct _MinimumScaleFactorKey: EnvironmentKey { static var defaultValue: CGFloat { 1 } }
 
 extension EnvironmentValues {
     public var font: Font? { get { self[_FontKey.self] } set { self[_FontKey.self] = newValue } }
@@ -339,6 +340,7 @@ extension EnvironmentValues {
     public var dismiss: DismissAction { get { self[_DismissKey.self] } set { self[_DismissKey.self] = newValue } }
     public var openURL: OpenURLAction { get { self[_OpenURLKey.self] } set { self[_OpenURLKey.self] = newValue } }
     public var scenePhase: ScenePhase { get { self[_ScenePhaseKey.self] } set { self[_ScenePhaseKey.self] = newValue } }
+    public var minimumScaleFactor: CGFloat { get { self[_MinimumScaleFactorKey.self] } set { self[_MinimumScaleFactorKey.self] = newValue } }
 }
 
 public enum ColorScheme: CaseIterable, Hashable, Sendable {
@@ -387,6 +389,7 @@ extension View {
     public func lineLimit(_ number: Int?) -> some View { environment(\.lineLimit, number) }
     public func controlSize(_ controlSize: ControlSize) -> some View { environment(\.controlSize, controlSize) }
     public func truncationMode(_ mode: Text.TruncationMode) -> some View { environment(\.truncationMode, mode) }
+    @inlinable public func minimumScaleFactor(_ factor: CGFloat) -> some View { environment(\.minimumScaleFactor, factor) }
     public func multilineTextAlignment(_ alignment: TextAlignment) -> some View { environment(\.multilineTextAlignment, alignment) }
 }
 
