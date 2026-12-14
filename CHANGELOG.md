@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- Windows x64: async signal injection no longer touches a thread inside a kernel transition
+  (`CONTEXT_EXCEPTION_ACTIVE`), and DF is clear in the signal trampoline.
+
+- The Mach-O loader releases each image's file mapping once it is linked (`host_unmap_file`), so its pages are no
+  longer kept resident for the whole run.
+
+- Smaller Swift libraries: `llvm-strip-18 -x` drops local symbols from each slice before `lipo`.
+
 - CoreLocation on Windows: the location comes from Windows' location service (the WinRT `Geolocator`), when the
   privacy settings let desktop apps use it. New test: `CoreLocation host service` (whatever the host answers, it must
   be consistent).

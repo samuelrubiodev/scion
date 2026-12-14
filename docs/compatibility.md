@@ -54,7 +54,8 @@ If you get another app running, please add it here (and, if it can be fetched fr
   `NSTextView` with styled text, selection and clicking), menus and key equivalents, context menus, file dialogs, Auto Layout, stack views, view-based table views,
   status items and popovers, documents, compiled nibs, asset catalogs, images (PNG, JPEG, ICNS and more through WIC),
   CoreGraphics drawing, `MTKView`, `CVDisplayLink`; a main storyboard's menu and app delegate (not its windows yet).
-  CoreBluetooth and IOBluetooth answer that there is no Bluetooth; WidgetKit's reloads do nothing.
+  The menu bar is a native one on Windows. CoreBluetooth and IOBluetooth answer that there is no Bluetooth;
+  WidgetKit's reloads do nothing.
 - **Text:** attributed strings with runs of attributes (`NSAttributedString`, `CFAttributedString`), drawn and measured
   with their fonts, colors, underlines, backgrounds and paragraph styles (alignment, indents, spacing, line heights,
   wrapping and truncation). CoreText: fonts and descriptors, lines, runs, typesetters, framesetters and frames, and

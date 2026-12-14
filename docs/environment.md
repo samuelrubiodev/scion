@@ -42,6 +42,9 @@ own (`HOME` points to your user profile).
 | Variable | Effect |
 |---|---|
 | `SCION_UI_PROF=1` | AppKit/UI profiler: counts window renders (avg/max/total ms), view/layer invalidations, `updateLayer` calls, and mouse/event coalescing; prints a summary every 5 s and at exit. |
+| `SCION_MEM_PROF=1` | AppKit/ObjC memory and CPU profiler (zero overhead when off): tracks live Objective-C objects, retain/associated/weak/autorelease tables, ObjC method caches, UI windows/text cache/display links, and host memory/VM/heap/CPU/JIT/thread counters; prints to stderr every 5 s and at exit. |
+| `SCION_UI_DIAG=1` | AppKit UI lifecycle, layout, window, toolbar, and control diagnostics (zero overhead when off): logs `[scion-ui-diag]` traces to stderr. |
+| `SCION_KB_DIAG=1` | AppKit keyboard event diagnostics (zero overhead when off): logs `[kb-diag]` traces to stderr on `keyDown`, `keyUp`, and `flagsChanged`. |
 | `SCION_PROF=1` | Host profiler: every millisecond, samples where busy guest threads are (translated code, Scion's libraries, the host, Windows DLLs) and prints a breakdown every 60 s and at exit. |
 | `SCION_SAMPLE=<ms>[,<s>]` | arm64 guests: a histogram of guest program counters, sampled every `<ms>` ms (and printed every `<s>` s). |
 | `SCION_THREAD_DUMP=<s>` | Every `<s>` seconds, where each guest thread is (pc, return address, frame chain by image and offset), with slow memory accesses and newly translated instructions per second. On Linux: arm64 guests, without the per-second counters. |

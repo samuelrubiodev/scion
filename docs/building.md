@@ -26,7 +26,7 @@ sudo apt install libsdl2-dev libfreetype-dev libfontconfig-dev libpng-dev libjpe
 ```
 
 `clang` and `clang++` must be clang 18 or newer. The scripts call versioned LLVM tools (`ld64.lld-18`, `llvm-lipo-18`,
-`llvm-ar-18`, and `clang-20` for the Swift and test-shader parts), which is why both LLVM versions are listed.
+`llvm-ar-18`, `llvm-strip-18`, and `clang-20` for the Swift and test-shader parts), which is why both LLVM versions are listed.
 
 ## 2. Dependencies
 
@@ -86,11 +86,11 @@ linking against Scion's libraries.
 3. Build, in this order:
 
 ```sh
-src/build_swift.sh             # libswiftCore -> out/swift/<arch>, bin/lib
-src/build_swift_overlays.sh    # Darwin, ObjectiveC, Dispatch, CoreFoundation, CoreGraphics, Foundation overlays
-src/build_swift_concurrency.sh # _Concurrency
-FOUNDATION_ONLY=1 src/build_swift_overlays.sh   # Foundation again, now with its async APIs (URLSession.data(for:)...)
-src/build_swiftui.sh           # Scion's Combine, Symbols, UniformTypeIdentifiers, SwiftUI (uses Symbols and UniformTypeIdentifiers), Charts, CryptoKit and WidgetKit
+bash src/build_swift.sh             # libswiftCore -> out/swift/<arch>, bin/lib
+bash src/build_swift_overlays.sh    # Darwin, ObjectiveC, Dispatch, CoreFoundation, CoreGraphics, Foundation overlays
+bash src/build_swift_concurrency.sh # _Concurrency
+FOUNDATION_ONLY=1 bash src/build_swift_overlays.sh   # Foundation again, now with its async APIs (URLSession.data(for:)...)
+bash src/build_swiftui.sh           # Scion's Combine, Symbols, UniformTypeIdentifiers, SwiftUI (uses Symbols and UniformTypeIdentifiers), Charts, CryptoKit and WidgetKit
 ```
 
 Intermediate files go to `out/swift-build`.

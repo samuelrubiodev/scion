@@ -56,7 +56,9 @@ implement the host-call table.
   frameworks; a framework Scion does not ship resolves to libSystem, whose stubs and a flat symbol search
   take over;
 - sets up thread-local variables (TLV), registers Objective-C classes image by image (like dyld's notifications to
-  libobjc) and runs initializers in dependency order, then jumps to `LC_MAIN` or `LC_UNIXTHREAD`.
+  libobjc) and runs initializers in dependency order, then jumps to `LC_MAIN` or `LC_UNIXTHREAD`. Once each image is
+  linked, the loader releases its file mapping (`host_unmap_file`) so the binary's pages are not kept resident for the
+  whole run.
 
 ## Running code
 

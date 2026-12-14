@@ -17,9 +17,12 @@ tests/fuzz/run.sh 60  # fuzz the readers of files that come with an app, 60 s ea
 `tests/build.sh` and `tests/run.sh` work in parallel, `JOBS` at a time (the number of CPUs by default); `run.sh` reports
 in the order of the list, and runs `scion install` / `scion uninstall` last, one after the other.
 
-Both runners read the same list, [`tests/cases.txt`](../tests/cases.txt): one test per line with its name, the output it
-must contain, optional environment variables, and the program with its arguments. `{arch}` runs a line for x86_64 and
-for arm64. A test whose program is missing is reported as skipped, so the optional parts below never fail the run.
+Both runners read the same list, [`tests/cases.txt`](../tests/cases.txt): one test per line with 5 pipe-separated fields
+(`name | expected output | expected exit | environment | program`). `{arch}` runs a line for x86_64 and for arm64. A
+test whose program is missing is reported as skipped, so the optional parts below never fail the run. In `tests/run.sh`,
+each case has a per-test timeout (`SCION_TEST_TIMEOUT`, 180 s by default) and full output from failures is saved under
+`SCION_FAIL_LOG_DIR` (`out/tests/failed-logs` by default); the runner also honors `SCION_CASES`, `SCION_TESTS_DIR`,
+`SCION_STRESS_MATRIX`, `SCION_NO_XVFB`, and `JOBS`.
 
 ## What the suite covers
 
@@ -29,10 +32,12 @@ for arm64. A test whose program is missing is reported as skipped, so the option
 | C++ | `cpp/cxx.cpp` (exceptions, STL, iostream, threads, regex, filesystem), `cpp/threads.cpp` |
 | Objective-C and Foundation | `objc/runtime.m` (no Foundation), `objc/exceptions.m`, `objc/foundation.m`, `objc/foundation2.m`, `objc/regex.m` (cases checked against Python's `re`), `objc/invocations.m` |
 | Metal | `metal/compute.m`, `triangle.m`, `cube.m`, `texture.m` (Apple-compiled sample shaders from Indium's test folder), `ng.m` (modern AIR made by `metal/air/mkmetallib.py`), `msl.m` (MSL compiled at run time), `window.m` (`CAMetalLayer`), `metalfx.m` |
-| AppKit and input | `appkit/appkit.m`, `dialogs.m`, `drawing.m`, `autolayout.m`, `objc/autolayout.m`, `objc/table_views.m`, `objc/status_item.m`, `gamepad/gamepad.m`, `gamepad/keyboard.m`, `audio/audio.c`, `audio/sound.m` |
+| AppKit and input | `appkit/appkit.m`, `dialogs.m`, `drawing.m`, `autolayout.m`, `attributed_controls.m`, `controls.m`, `coretext.m`, `framework_integration.m`, `hotkey_lifecycle.m`, `hotkey_persistence.m`, `perf_lifecycle.m`, `perf_mem.m`, `shortcuts.m`, `tis_keyboard.m`, `tooltips.m`, `window_focus.m`, `autolayout_bench.m`, `autolayout_solver.m`, `objc/autolayout.m`, `objc/table_views.m`, `objc/status_item.m`, `gamepad/gamepad.m`, `gamepad/keyboard.m`, `audio/audio.c`, `audio/sound.m` |
 | Swift | `swift/*.swift`: the language, Concurrency, Combine, SwiftUI (`swiftui.swift`; `navigation.swift`: navigation, grids; `animation.swift`: animations and transitions on a stopped clock; `layout.swift`: an app's own layouts; `toolbar.swift`: toolbars; `keyframes.swift`: phase and keyframe animators; `transitions.swift`: the Transition protocol, CustomAnimation; `shapes.swift`: animatable shapes, views and modifiers; `forms.swift`: group boxes, sections, text fields, onSubmit, onChange and other APIs real apps use; `tables.swift`: tables, format styles and the Foundation, os, UniformTypeIdentifiers and Symbols APIs of macOS 12-14; `charts.swift`: Swift Charts; `desktop.swift`: split views, disclosure groups, steppers, file documents and other desktop-app APIs), the Darwin/Dispatch/Foundation overlays, property lists and bundles (`Sample.app`). `swift/abi.sh` checks that SwiftUI exports Apple's mangled names for the APIs listed in `swift/swiftui-abi.txt`, Charts those in `swift/charts-abi.txt`, and CryptoKit, the Foundation overlay and UniformTypeIdentifiers those in `swift/cryptokit-abi.txt`, `swift/foundation-abi.txt` and `swift/uti-abi.txt`. |
 | Desktop integration | `scion install` / `scion uninstall` of a small app bundle (Start menu on Windows, freedesktop.org on Linux) |
 | Real programs | class-dump (built from source), and the third-party apps below |
+| Runner self-tests | `tests/test_runner.sh`: checks `tests/run.sh` against timeouts, crashes, wrong exit codes, bad result files, and failure log retention (run automatically on native Linux runs) |
+| Stress matrix | `tests/stress_native.sh`: native Linux stress matrix across x86_64/arm64, sequential/parallel jobs, and shared/isolated Xvfb with `SCION_TEST_STRESS=1` (also run when `SCION_STRESS_MATRIX=1`) |
 
 Windows have no user to click them: tests inject input through host hooks (`UI_INJECT`, `UI_PAD_INJECT`,
 `UI_RAW_INJECT`), and `SCION_TEST_GUI` / `SCION_TEST_CLICK` make any GUI app report its windows, documents and status
