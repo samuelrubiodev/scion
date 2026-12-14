@@ -289,6 +289,7 @@ const uint8_t *host_map_file(const std::string &path, size_t *size) {
     if (p == MAP_FAILED) return nullptr;
     *size = (size_t)st.st_size; return (const uint8_t *)p;
 }
+void host_unmap_file(const uint8_t *p, size_t size) { if (p && size) munmap((void *)p, size); }
 bool host_map_segment(void *dst, uint64_t len, const std::string &path, uint64_t off) {
     if (((uint64_t)dst | len | off) & 0xFFF) return false;
     int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC); if (fd < 0) return false;
