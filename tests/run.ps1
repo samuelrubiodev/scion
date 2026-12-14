@@ -106,7 +106,10 @@ function Run-Case([string]$name, [string]$want, [int]$expectedExit, [string]$env
     } elseif ($rc -ne $expectedExit) {
         $logPath = Save-FailLog $idx $name "unexpected exit code $rc (expected $expectedExit)" $rc $expectedExit $dt $cmdLine $out
         Write-Host "FAIL $name (exit $rc, expected $expectedExit, ${dt}s, log: $logPath)" -ForegroundColor Red
-        ($out.TrimEnd() -split "`n" | Select-Object -Last 5) | ForEach-Object { Write-Host "     $_" }
+        # a crash: the first lines say what happened (a Go "fatal error", a signal), the last where it ended
+        $lines = $out.TrimEnd() -split "`n"
+        if ($lines.Count -gt 30) { $lines = @($lines | Select-Object -First 20) + @('     ...') + @($lines | Select-Object -Last 10) }
+        $lines | ForEach-Object { Write-Host "     $_" }
         $script:fail++
     } elseif ($out.Contains($want)) {
         Write-Host "OK   $name (${dt}s)" -ForegroundColor Green

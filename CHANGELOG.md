@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- CoreLocation on Windows: the location comes from Windows' location service (the WinRT `Geolocator`), when the
+  privacy settings let desktop apps use it. New test: `CoreLocation host service` (whatever the host answers, it must
+  be consistent).
+
 - eul 1.6.2 (a SwiftUI system monitor in the menu bar) shows its icon on x86_64 and arm64: two test cases, run by the
   Swift workflow. What it needed:
   - Main storyboards: `NSMainStoryboardFile` loads the storyboard's main menu nib, which holds the app delegate.
