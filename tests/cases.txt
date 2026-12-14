@@ -29,6 +29,7 @@ URLSession, HTTP {arch}            | URLSESSION OK        | 0   | - | urlsession
 NSTask {arch}                      | TASK OK              | 0   | - | task_{arch}
 CoreLocation {arch}                | LOCATION OK          | 0   | SCION_LOCATION=40.4168,-3.7038,25,650 | location_{arch}
 CoreLocation denied {arch}         | LOCATION OK          | 0   | SCION_LOCATION=off | location_{arch} off
+CoreLocation host service {arch}   | LOCATION OK          | 0   | -  | location_{arch} host
 NSRegularExpression {arch}         | REGEX OK             | 0   | - | regex_{arch}
 NSInvocation, NSUndoManager {arch} | INVOCATIONS OK       | 0   | - | invocations_{arch}
 QuartzCore, CountedSet, DateComponents {arch} | QUARTZCORE OK        | 0   | - | quartzcore_{arch}

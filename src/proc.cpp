@@ -454,6 +454,64 @@ static int64_t geoclue(dlocation *l, int timeout_ms) {
     }
 }
 #endif
+#ifdef _WIN32
+/* Windows' location service: the WinRT Geolocator, through its ABI (vtable slots from Windows.Devices.Geolocation's
+ * IDL; MinGW has no header for it) and combase.dll, loaded when first needed. A desktop program gets a position when
+ * Settings > Privacy > Location lets desktop apps use it; otherwise the operation fails with E_ACCESSDENIED. */
+template<class F> static F slot(void *o, int i) { return (F)(*(void ***)o)[i]; }
+static void release(void *o) { if (o) slot<ULONG (WINAPI *)(void *)>(o, 2)(o); }
+static int64_t winrt_location(dlocation *l, int timeout_ms) {
+    static HMODULE cb = LoadLibraryW(L"combase.dll");
+    if (!cb) return -D_EACCES;
+    auto ro_init = (HRESULT (WINAPI *)(int))(void *)GetProcAddress(cb, "RoInitialize");
+    auto get_factory = (HRESULT (WINAPI *)(void *, REFIID, void **))(void *)GetProcAddress(cb, "RoGetActivationFactory");
+    auto mkstr = (HRESULT (WINAPI *)(const WCHAR *, UINT32, void **))(void *)GetProcAddress(cb, "WindowsCreateString");
+    auto delstr = (HRESULT (WINAPI *)(void *))(void *)GetProcAddress(cb, "WindowsDeleteString");
+    if (!ro_init || !get_factory || !mkstr || !delstr) return -D_EACCES;
+    ro_init(1 /* RO_INIT_MULTITHREADED; S_FALSE or RPC_E_CHANGED_MODE when the thread already is */);
+    static const GUID IID_IActivationFactory = {0x00000035, 0, 0, {0xc0, 0, 0, 0, 0, 0, 0, 0x46}};
+    static const GUID IID_IAsyncInfo = {0x00000036, 0, 0, {0xc0, 0, 0, 0, 0, 0, 0, 0x46}};
+    static const GUID IID_IGeolocator = {0xa9c3bf62, 0x4524, 0x4989, {0x8a, 0xa9, 0xde, 0x01, 0x9d, 0x2e, 0x55, 0x1f}};
+    const wchar_t *cls = L"Windows.Devices.Geolocation.Geolocator";
+    void *name = nullptr, *factory = nullptr, *insp = nullptr, *geo = nullptr, *op = nullptr, *info = nullptr, *pos = nullptr, *coord = nullptr;
+    int64_t r = -D_EACCES; int pstatus = 0;
+    if (mkstr(cls, (UINT32)wcslen(cls), &name) == S_OK && get_factory(name, IID_IActivationFactory, &factory) == S_OK
+        && slot<HRESULT (WINAPI *)(void *, void **)>(factory, 6)(factory, &insp) == S_OK      /* ActivateInstance */
+        && slot<HRESULT (WINAPI *)(void *, REFIID, void **)>(insp, 0)(insp, IID_IGeolocator, &geo) == S_OK
+        && slot<HRESULT (WINAPI *)(void *, int *)>(geo, 12)(geo, &pstatus) == S_OK            /* LocationStatus */
+        && pstatus != 3 && pstatus != 5                       /* Disabled (by the privacy settings), NotAvailable */
+        && (timeout_ms > 0 || (r = -60, false))               /* only asking whether there is a location service */
+        && slot<HRESULT (WINAPI *)(void *, void **)>(geo, 13)(geo, &op) == S_OK               /* GetGeopositionAsync */
+        && slot<HRESULT (WINAPI *)(void *, REFIID, void **)>(op, 0)(op, IID_IAsyncInfo, &info) == S_OK) {
+        int status = 0;   /* AsyncStatus: Started, Completed, Canceled, Error */
+        for (int waited = 0; slot<HRESULT (WINAPI *)(void *, int *)>(info, 7)(info, &status) == S_OK && status == 0; waited += 50) {
+            if (waited >= timeout_ms) { slot<HRESULT (WINAPI *)(void *)>(info, 9)(info); r = -60; break; }   /* Cancel */
+            Sleep(50);
+        }
+        if (status == 1 && slot<HRESULT (WINAPI *)(void *, void **)>(op, 8)(op, &pos) == S_OK          /* GetResults */
+            && slot<HRESULT (WINAPI *)(void *, void **)>(pos, 6)(pos, &coord) == S_OK) {           /* Coordinate */
+            auto num = [&](int i) { double d = 0; slot<HRESULT (WINAPI *)(void *, double *)>(coord, i)(coord, &d); return d; };
+            auto opt = [&](int i, double dflt) {   /* IReference<double>, null when unknown */
+                void *ref = nullptr; double d = dflt;
+                if (slot<HRESULT (WINAPI *)(void *, void **)>(coord, i)(coord, &ref) == S_OK && ref) {
+                    slot<HRESULT (WINAPI *)(void *, double *)>(ref, 6)(ref, &d); release(ref);
+                }
+                return d;
+            };
+            l->lat = num(6); l->lon = num(7); l->alt = opt(8, 0); l->hacc = num(9); l->vacc = opt(10, -1);
+            l->course = opt(11, -1); l->speed = opt(12, -1);
+            if (l->course != l->course) l->course = -1;   /* NaN while not moving */
+            int64_t t = 0; slot<HRESULT (WINAPI *)(void *, int64_t *)>(coord, 13)(coord, &t);
+            if (t) l->time_ms = (t - 116444736000000000LL) / 10000;   /* DateTime: 100 ns since 1601 */
+            r = 0;
+        }
+    }
+    release(coord); release(pos); release(info); release(op); release(geo); release(insp); release(factory);
+    if (name) delstr(name);
+    return r;
+}
+#endif
+
 static int64_t proc_location(dlocation *l, int timeout_ms) {
     if (timeout_ms < 0) timeout_ms = 0;
     if (timeout_ms > 30000) timeout_ms = 30000;
@@ -466,8 +524,7 @@ static int64_t proc_location(dlocation *l, int timeout_ms) {
         return 0;
     }
 #ifdef _WIN32
-    (void)timeout_ms;
-    return -D_EACCES;   /* ponytail: Windows' location service (WinRT Geolocator) is not used yet: SCION_LOCATION only */
+    return winrt_location(l, timeout_ms);
 #else
     return geoclue(l, timeout_ms);
 #endif

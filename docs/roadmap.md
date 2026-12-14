@@ -28,7 +28,7 @@ These are the areas where work has the most effect. Each is self-contained enoug
 
 **Linux** (`src/host_linux.cpp`, `src/ui_linux.cpp`)
 - A menu bar, status items in the tray (StatusNotifierItem), HiDPI, a Flatpak or AppImage.
-- CoreLocation on Windows (the WinRT `Geolocator`), geocoding, heading.
+- CoreLocation: geocoding, heading.
 
 **Run more apps**
 - Networking: WebSockets and a URL cache in `URLSession`; `Network.framework`; GCD sources on Windows pipes. Sockets,
