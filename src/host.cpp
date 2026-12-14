@@ -148,6 +148,7 @@ const uint8_t *host_map_file(const std::string &path, size_t *size) {
     if (p) *size = (size_t)n.QuadPart;
     return p;
 }
+void host_unmap_file(const uint8_t *p, size_t) { free((void *)p); }
 /* ponytail: Windows maps views only at 64 KB-aligned free addresses, not over the image's allocation: copied */
 bool host_map_segment(void *, uint64_t, const std::string &, uint64_t) { return false; }
 void *low_alloc(size_t n, DWORD type, DWORD prot) {
