@@ -49,6 +49,7 @@ ov() {
     -module-name $n -module-link-name swift$n -emit-library -emit-module -emit-module-path $O/$n.swiftmodule -o $O/libswift$n.dylib \
     -Xlinker -install_name -Xlinker /usr/lib/swift/libswift$n.dylib -Xlinker --error-limit=0 '"$@"' > $B/$n-$a.log 2>&1 \
     || { echo "compilation failed ($n, $a): $B/$n-$a.log"; grep -m5 "error" $B/$n-$a.log; exit 1; }
+  llvm-strip-18 -x $O/libswift$n.dylib
 }
 # FOUNDATION_ONLY=1: rebuild only the Foundation overlay (FOUNDATION_ARCHS: its architectures)
 for a in $([ -z "${FOUNDATION_ONLY:-}" ] && echo x86_64 arm64); do
