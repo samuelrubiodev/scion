@@ -193,7 +193,7 @@ static std::shared_ptr<Fd> fd_get(int64_t fd) {
 /* for net.cpp */
 uintptr_t host_fd_socket(int fd) {
     std::lock_guard<std::mutex> l(g_fdmu);
-    return fd >= 0 && fd < (int)g_fds.size() && g_fds[fd] && g_fds[fd]->kind == FD_SOCK ? g_fds[fd]->sock : ~(uintptr_t)0;
+    return fd >= 0 && fd < (int64_t)g_fds.size() && g_fds[fd] && g_fds[fd]->kind == FD_SOCK ? g_fds[fd]->sock : ~(uintptr_t)0;
 }
 int host_fd_add_socket(uintptr_t s, std::shared_ptr<void> owner) { Fd f; f.kind = FD_SOCK; f.sock = s; f.sock_owner = std::move(owner); return fd_alloc(std::move(f)); }
 HANDLE host_fd_handle(int fd) {   /* proc.cpp: what a child gets for descriptor fd */
@@ -615,6 +615,7 @@ struct alignas(64) SigFrameX86 {
 };
 extern "C" void sigtramp_x86();
 asm(".globl sigtramp_x86\nsigtramp_x86:\n"
+    " cld\n"
     " mov (%rsp), %rax\n mov 8(%rsp), %rdi\n mov 16(%rsp), %rsi\n mov 24(%rsp), %rdx\n mov %rsp, %rbx\n"
     " call *%rax\n"                       /* SysV: rbx survives the handler */
     " mov 24(%rbx), %rcx\n mov %rbx, %rsp\n and $-16, %rsp\n sub $32, %rsp\n"
@@ -638,7 +639,7 @@ static bool redirect_x86(CONTEXT *c, int sig, int code, uint64_t addr, struct gt
     m.r8 = c->R8; m.r9 = c->R9; m.r10 = c->R10; m.r11 = c->R11; m.r12 = c->R12; m.r13 = c->R13; m.r14 = c->R14; m.r15 = c->R15;
     m.rip = c->Rip; m.rflags = c->EFlags; m.cs = 0x2b;
     c->Rsp = (uint64_t)f; c->Rip = (uint64_t)sigtramp_x86;
-    if (t) t->in_handler++;
+    if (t) __atomic_fetch_add(&t->in_handler, 1, __ATOMIC_ACQ_REL);
     return true;
 }
 /* Our own context restore (instead of RtlRestoreContext, whose checks differ between Windows versions and
@@ -665,7 +666,7 @@ static bool redirect_x86(CONTEXT *c, int sig, int code, uint64_t addr, struct gt
 }
 extern "C" void hc_sigreturn_entry(struct ducontext *uc) {
     SigFrameX86 *f = (SigFrameX86 *)((uint8_t *)uc - offsetof(SigFrameX86, uc_));
-    if (struct gthread *t = cur_gthread(); t && t->in_handler > 0) t->in_handler--;
+    if (struct gthread *t = cur_gthread(); t && __atomic_load_n(&t->in_handler, __ATOMIC_ACQUIRE) > 0) __atomic_fetch_sub(&t->in_handler, 1, __ATOMIC_ACQ_REL);
     struct dmcontext_x86 &m = f->mc; CONTEXT &c = f->ctx;
     c.Rax = m.rax; c.Rbx = m.rbx; c.Rcx = m.rcx; c.Rdx = m.rdx; c.Rdi = m.rdi; c.Rsi = m.rsi; c.Rbp = m.rbp; c.Rsp = m.rsp;
     c.R8 = m.r8; c.R9 = m.r9; c.R10 = m.r10; c.R11 = m.r11; c.R12 = m.r12; c.R13 = m.r13; c.R14 = m.r14; c.R15 = m.r15;
@@ -737,6 +738,34 @@ static HostThread *ht_acquire_by_gt(struct gthread *t);
 static std::mutex g_pendmu;
 static std::vector<std::pair<HostThread *, int>> g_pend;
 static HANDLE g_pump_ev;
+#ifndef CONTEXT_EXCEPTION_ACTIVE
+#define CONTEXT_EXCEPTION_ACTIVE    0x08000000L
+#endif
+#ifndef CONTEXT_SERVICE_ACTIVE
+#define CONTEXT_SERVICE_ACTIVE      0x10000000L
+#endif
+#ifndef CONTEXT_EXCEPTION_REQUEST
+#define CONTEXT_EXCEPTION_REQUEST   0x40000000L
+#endif
+#ifndef CONTEXT_EXCEPTION_REPORTING
+#define CONTEXT_EXCEPTION_REPORTING 0x80000000L
+#endif
+static bool running_on_wine() {
+    static const bool wine = []() {
+        HMODULE nt = GetModuleHandleA("ntdll.dll");
+        return nt && GetProcAddress(nt, "wine_get_version") != nullptr;
+    }();
+    return wine;
+}
+/* Windows x64 SuspendThread + GetThreadContext can observe a thread mid-exception or mid-syscall
+ * (or in a kernel transition where exception reporting was not populated), in which case
+ * SetThreadContext corrupts resumed register state (CoreCLR IsContextSafeToRedirect / Go #79249).
+ * Wine < 10.0 does not set CONTEXT_EXCEPTION_REPORTING, so only require it on native Windows. */
+static bool context_safe_to_redirect(const CONTEXT &c) {
+    if (c.ContextFlags & (CONTEXT_EXCEPTION_ACTIVE | CONTEXT_SERVICE_ACTIVE)) return false;
+    if (!running_on_wine() && !(c.ContextFlags & CONTEXT_EXCEPTION_REPORTING)) return false;
+    return true;
+}
 static bool try_inject_x86(HostThread *ht, int sig) {
     if (!ht || ht->os_exited.load(std::memory_order_acquire)) return true; /* thread exited: drop */
     struct gthread *t = ht->gt;
@@ -745,13 +774,22 @@ static bool try_inject_x86(HostThread *ht, int sig) {
     /* POSIX blocks a signal while its handler runs: never nest an async frame inside an unfinished one.
      * ponytail: a handler that siglongjmps out leaves in_handler set (async signals then stay queued);
      * track the full signal mask if a real program needs that. */
-    if (t->in_handler > 0) return false;
+    if (__atomic_load_n(&t->in_handler, __ATOMIC_ACQUIRE) > 0) return false;
     if (SuspendThread(h) == (DWORD)-1) return true; /* thread gone: drop */
-    CONTEXT c; c.ContextFlags = CONTEXT_ALL;
+    alignas(16) CONTEXT c = {};
+    c.ContextFlags = CONTEXT_FULL | CONTEXT_SEGMENTS | CONTEXT_EXCEPTION_REQUEST;
     bool done = false;
-    if (!ht->os_exited.load(std::memory_order_acquire) && t->in_handler == 0 && GetThreadContext(h, &c) && guest_pc(c.Rip)) {
+    if (!ht->os_exited.load(std::memory_order_acquire) &&
+        __atomic_load_n(&t->in_handler, __ATOMIC_ACQUIRE) == 0 &&
+        GetThreadContext(h, &c) && context_safe_to_redirect(c) && guest_pc(c.Rip)) {
         if (redirect_x86(&c, sig, 0, 0, t)) {
-            if (!SetThreadContext(h, &c)) { t->in_handler--; TRACE("SetThreadContext failed (%lu)\n", GetLastError()); ResumeThread(h); return false; }
+            c.ContextFlags = CONTEXT_CONTROL;
+            if (!SetThreadContext(h, &c)) {
+                __atomic_fetch_sub(&t->in_handler, 1, __ATOMIC_ACQ_REL);
+                TRACE("SetThreadContext failed (%lu)\n", GetLastError());
+                ResumeThread(h);
+                return false;
+            }
             TRACE("signal %d injected into thread %llu rip=%llx\n", sig, (unsigned long long)t->tid, (unsigned long long)c.Rip);
         }
         done = true;
