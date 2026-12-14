@@ -126,17 +126,28 @@ static int fold(int c) { return c < 128 ? tolower(c) : c; }
 - (NSData *)dataUsingEncoding:(NSStringEncoding)e allowLossyConversion:(BOOL)l { return [self dataUsingEncoding:e]; }
 
 /* identity */
+/* hash and equality read the characters in chunks on the stack: no copy of the whole string on the heap */
+#define CHUNK 128
 - (NSUInteger)hash {
-    NSUInteger n; unichar *u = mw_chars(self, &n); uint64_t h = 1469598103934665603ull;
-    for (NSUInteger i = 0; i < n; i++) h = (h ^ u[i]) * 1099511628211ull;
-    free(u); return (NSUInteger)h;
+    NSUInteger n = [self length]; uint64_t h = 1469598103934665603ull; unichar u[CHUNK];
+    for (NSUInteger p = 0; p < n; p += CHUNK) {
+        NSUInteger k = n - p < CHUNK ? n - p : CHUNK;
+        [self getCharacters:u range:NSMakeRange(p, k)];
+        for (NSUInteger i = 0; i < k; i++) h = (h ^ u[i]) * 1099511628211ull;
+    }
+    return (NSUInteger)h;
 }
 - (BOOL)isEqualToString:(NSString *)o {
     if (o == self) return YES;
     if (!o) return NO;
-    NSUInteger a = [self length]; if ([o length] != a) return NO;
-    NSUInteger n1, n2; unichar *u = mw_chars(self, &n1), *v = mw_chars(o, &n2);
-    BOOL eq = !memcmp(u, v, a * 2); free(u); free(v); return eq;
+    NSUInteger n = [self length]; if ([o length] != n) return NO;
+    unichar u[CHUNK], v[CHUNK];
+    for (NSUInteger p = 0; p < n; p += CHUNK) {
+        NSUInteger k = n - p < CHUNK ? n - p : CHUNK;
+        [self getCharacters:u range:NSMakeRange(p, k)]; [o getCharacters:v range:NSMakeRange(p, k)];
+        if (memcmp(u, v, k * 2)) return NO;
+    }
+    return YES;
 }
 - (BOOL)isEqual:(id)o { return o == self || ([o isKindOfClass:[NSString class]] && [self isEqualToString:o]); }
 - (id)copyWithZone:(NSZone *)z { return [[NSString alloc] initWithString:self]; }
@@ -397,7 +408,11 @@ uintptr_t __CFConstantStringClassReference[12];
 + (void)load { memcpy(__CFConstantStringClassReference, (void *)self, 40); mw_foundation_load(); }
 - (NSUInteger)length { return (NSUInteger)_len; }
 - (unichar)characterAtIndex:(NSUInteger)i { return (_info & 0x10) ? ((const unichar *)_str)[i] : ((const unsigned char *)_str)[i]; }
-- (void)getCharacters:(unichar *)b range:(NSRange)r { for (NSUInteger i = 0; i < r.length; i++) b[i] = [self characterAtIndex:r.location + i]; }
+- (void)getCharacters:(unichar *)b range:(NSRange)r {
+    if (_info & 0x10) { memcpy(b, (const unichar *)_str + r.location, r.length * 2); return; }
+    const unsigned char *c = (const unsigned char *)_str + r.location;
+    for (NSUInteger i = 0; i < r.length; i++) b[i] = c[i];
+}
 - (const char *)UTF8String {
     if (!(_info & 0x10)) return (const char *)_str;
     return mw_utf16_to_utf8((const unichar *)_str, (NSUInteger)_len, 0); /* ponytail: UTF-16 literals leak one buffer per call */
