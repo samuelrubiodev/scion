@@ -130,7 +130,10 @@ static const char *parse_commands(Image *im, size_t n, uint64_t *lo, uint64_t *h
                 for (uint32_t k = 0; k < s->nsects; k++)
                     if (sc[k].addr < s->vmaddr || !in(sc[k].addr - s->vmaddr, sc[k].size, s->vmsize)) return "section outside its segment";
             }
-            im->segs.push_back(s);
+            ImageSeg is;
+            is.seg = *s;
+            if (s->maxprot && s->nsects) is.sects.assign(sc, sc + s->nsects);
+            im->segs.push_back(std::move(is));
             if (!s->maxprot && !s->initprot && !strncmp(s->segname, "__PAGEZERO", 16)) continue;
             *lo = std::min(*lo, s->vmaddr); *hi = std::max(*hi, s->vmaddr + s->vmsize);
         } else if (cmd == LC_DYLD_INFO_ONLY) {
@@ -165,31 +168,47 @@ static const char *parse_commands(Image *im, size_t n, uint64_t *lo, uint64_t *h
     if (*hi - *lo > (1ull << 36)) return "image too large";
     return nullptr;
 }
+void release_image_file(Image &im) {
+    if (im.file) host_unmap_file(im.file, im.file_size);
+    im.file = nullptr;
+    im.file_size = 0;
+    im.mh = nullptr;
+    im.di = nullptr;
+    im.chained = nullptr;
+    im.exports = nullptr;
+}
+Image::~Image() { release_image_file(*this); }
 static std::string g_load_err;   /* why map_image refused the last file */
-/* ponytail: a refused file stays mapped (the program usually stops there) */
 Image *map_image(const std::string &path, uint32_t want) {
     Image *im = new Image;
     g_load_err = "no " + std::string(want == CPU_ARM64 ? "arm64 " : want ? "x86_64 " : "") + "Mach-O slice";
     im->path = path;
     size_t n = 0;
-    if (!(im->file = host_map_file(path, &im->file_size))) { g_load_err = "cannot read the file"; delete im; return nullptr; }
-    if (!(im->mh = (uint8_t *)pick_slice(im->file, im->file_size, want, &n))) { delete im; return nullptr; }
+    auto fail = [&](const char *err = nullptr) -> Image * {
+        if (err) g_load_err = err;
+        release_image_file(*im);
+        delete im;
+        return nullptr;
+    };
+    if (!(im->file = host_map_file(path, &im->file_size))) return fail("cannot read the file");
+    if (!(im->mh = (uint8_t *)pick_slice(im->file, im->file_size, want, &n))) return fail();
     uint64_t lo, hi;
-    if (const char *err = parse_commands(im, n, &lo, &hi)) { g_load_err = err; delete im; return nullptr; }
+    if (const char *err = parse_commands(im, n, &lo, &hi)) return fail(err);
     if (!im->unixthread && im->entry) {
-        for (seg64 *s : im->segs) if (!strncmp(s->segname, "__TEXT", 16)) im->entry += s->vmaddr; /* LC_MAIN is an offset */
+        for (const ImageSeg &is : im->segs) if (!strncmp(is.seg.segname, "__TEXT", 16)) im->entry += is.seg.vmaddr; /* LC_MAIN is an offset */
     }
-    if (im->entry && (im->entry < lo || im->entry >= hi)) { g_load_err = "entry point outside the image"; delete im; return nullptr; }
+    if (im->entry && (im->entry < lo || im->entry >= hi)) return fail("entry point outside the image");
     /* ponytail: one RWX mapping per image; per-segment VirtualProtect when W^X matters */
     uint64_t len = hi - lo;
     im->base = (uint8_t *)image_alloc(lo, len);
-    if (!im->base) { g_load_err = "could not map " + std::to_string(len) + " bytes"; delete im; return nullptr; }
+    if (!im->base) { g_load_err = "could not map " + std::to_string(len) + " bytes"; return fail(); }
     im->slide = (int64_t)((uint64_t)im->base - lo);
     im->size = len;
     g_images.push_back(im);
     publish_image_ranges();
     /* segments: whole pages mapped from the file (copy-on-write, loaded on first touch), the rest copied */
-    for (seg64 *s : im->segs) {
+    for (const ImageSeg &is : im->segs) {
+        const seg64 *s = &is.seg;
         if (!s->filesize || !s->maxprot) continue;
         uint64_t off = (uint64_t)(im->mh - im->file) + s->fileoff, whole = s->filesize & ~0xFFFull;
         if (whole && !host_map_segment((void *)im->vm(s->vmaddr), whole, path, off)) whole = 0;
@@ -358,7 +377,7 @@ static bool advance_addr(uint64_t &addr, uint64_t delta) {
 }
 static const char *do_rebase(Image &im, Rd r) {
     uint64_t addr = 0;
-    seg64 *cur_seg = nullptr;
+    const seg64 *cur_seg = nullptr;
     auto seg_slot_ok = [&](uint64_t a) {
         if (!slot_ok(im, a)) return false;
         if (cur_seg && (a < cur_seg->vmaddr || cur_seg->vmsize < 8 || a - cur_seg->vmaddr > cur_seg->vmsize - 8)) return false;
@@ -373,7 +392,7 @@ static const char *do_rebase(Image &im, Rd r) {
         case 0x10: break;
         case 0x20:
             if (imm >= im.segs.size()) return "bad segment index";
-            cur_seg = im.segs[imm]; off = r.uleb();
+            cur_seg = &im.segs[imm].seg; off = r.uleb();
             if (off > UINT64_MAX - cur_seg->vmaddr) return "rebase address overflow";
             addr = cur_seg->vmaddr + off;
             break;
@@ -420,7 +439,7 @@ static const char *do_rebase(Image &im, Rd r) {
 
 static const char *do_bind(Image &im, Rd r, bool lazy) {
     uint64_t addr = 0; int64_t addend = 0; const char *sym = ""; bool weak = false; int ord = 0;
-    seg64 *cur_seg = nullptr;
+    const seg64 *cur_seg = nullptr;
     auto bind = [&]() {
         if (!slot_ok(im, addr)) return false;
         if (cur_seg && (addr < cur_seg->vmaddr || cur_seg->vmsize < 8 || addr - cur_seg->vmaddr > cur_seg->vmsize - 8)) return false;
@@ -439,7 +458,7 @@ static const char *do_bind(Image &im, Rd r, bool lazy) {
         case 0x60: addend = r.sleb(); break;
         case 0x70:
             if (imm >= im.segs.size()) return "bad segment index";
-            cur_seg = im.segs[imm]; off = r.uleb();
+            cur_seg = &im.segs[imm].seg; off = r.uleb();
             if (off > UINT64_MAX - cur_seg->vmaddr) return "bind address overflow";
             addr = cur_seg->vmaddr + off;
             break;
@@ -575,7 +594,10 @@ const char *link_image_err(Image &im) {
         if (!err) err = do_bind(im, Rd{m + d->lazy_off, m + d->lazy_off + d->lazy_size}, true);
         /* weak-definition table: only rebind when libSystem provides a stronger definition */
     }
-    if (!err) im.linked = true;
+    if (!err) {
+        im.linked = true;
+        release_image_file(im);
+    }
     return err;
 }
 
@@ -592,13 +614,12 @@ int patch_gs_tsd(Image &im, DWORD tls_idx) {
     if (im.arm) return 0;
     uint32_t newdisp = 0x1480 + 8 * tls_idx;
     int n = 0;
-    for (seg64 *s : im.segs) {
-        if (!s->maxprot) continue;   /* not mapped */
-        sect64 *sc = (sect64 *)(s + 1);
-        for (uint32_t i = 0; i < s->nsects; i++) {
-            if (strncmp(sc[i].sectname, "__text", 16)) continue;
-            if (sc[i].size < 9) continue;
-            uint8_t *p = (uint8_t *)im.vm(sc[i].addr), *e = p + sc[i].size - 9;
+    for (const ImageSeg &is : im.segs) {
+        if (!is.seg.maxprot) continue;   /* not mapped */
+        for (const sect64 &sc : is.sects) {
+            if (strncmp(sc.sectname, "__text", 16)) continue;
+            if (sc.size < 9) continue;
+            uint8_t *p = (uint8_t *)im.vm(sc.addr), *e = p + sc.size - 9;
             for (; p < e; p++)
                 if (p[0] == 0x65 && (p[1] & 0xF8) == 0x48 && (p[2] == 0x8B || p[2] == 0x89 || p[2] == 0xC7) &&
                     (p[3] & 0xC7) == 0x04 && p[4] == 0x25 && *(uint32_t *)(p + 5) == 0x30) {
@@ -613,14 +634,13 @@ int patch_gs_tsd(Image &im, DWORD tls_idx) {
 /* Mach-O thread-local variables: point every descriptor at libSystem's scion_tlv_get_addr with a per-image key */
 static int g_tlv_images;
 void setup_tlv(Image &im) {
-    uint64_t lo = UINT64_MAX, hi = 0; std::vector<sect64 *> descs;
-    for (seg64 *s : im.segs) {
-        if (!s->maxprot) continue;   /* not mapped */
-        sect64 *sc = (sect64 *)(s + 1);
-        for (uint32_t i = 0; i < s->nsects; i++) {
-            uint8_t type = sc[i].flags & 0xFF;
-            if (type == 0x13) descs.push_back(&sc[i]);
-            if (type == 0x11 || type == 0x12) { lo = std::min(lo, sc[i].addr); hi = std::max(hi, sc[i].addr + sc[i].size); }
+    uint64_t lo = UINT64_MAX, hi = 0; std::vector<const sect64 *> descs;
+    for (const ImageSeg &is : im.segs) {
+        if (!is.seg.maxprot) continue;   /* not mapped */
+        for (const sect64 &sc : is.sects) {
+            uint8_t type = sc.flags & 0xFF;
+            if (type == 0x13) descs.push_back(&sc);
+            if (type == 0x11 || type == 0x12) { lo = std::min(lo, sc.addr); hi = std::max(hi, sc.addr + sc.size); }
         }
     }
     if (descs.empty()) return;
@@ -629,7 +649,7 @@ void setup_tlv(Image &im) {
     uint64_t *tmpl = (uint64_t *)g_libsys->syms["_scion_tlv_tmpl"] + 2 * g_tlv_images++;
     tmpl[0] = lo == UINT64_MAX ? 0 : im.vm(lo); tmpl[1] = lo == UINT64_MAX ? 0 : hi - lo;
     uint64_t thunk = g_libsys->syms["_scion_tlv_get_addr"];
-    for (sect64 *d : descs)
+    for (const sect64 *d : descs)
         for (uint64_t *p = (uint64_t *)im.vm(d->addr), *e = p + d->size / 8; p + 2 < e + 1; p += 3) p[0] = thunk, p[1] = key;
     TRACE("TLV: %zu sections, template %llu bytes, key %d\n", descs.size(), (unsigned long long)tmpl[1], key);
 }
@@ -641,22 +661,20 @@ static void init_rec(Image *im, uint64_t *args4, uint64_t objc_hook) {
     im->inited = true;
     for (Image *d : im->deps) if (d) init_rec(d, args4, objc_hook);
     bool has_objc = false;
-    for (seg64 *s : im->segs) {
-        if (!s->maxprot) continue;   /* not mapped */
-        sect64 *sc = (sect64 *)(s + 1);
-        for (uint32_t i = 0; i < s->nsects; i++) if (!strncmp(sc[i].sectname, "__objc_imageinfo", 16)) has_objc = true;
+    for (const ImageSeg &is : im->segs) {
+        if (!is.seg.maxprot) continue;   /* not mapped */
+        for (const sect64 &sc : is.sects) if (!strncmp(sc.sectname, "__objc_imageinfo", 16)) has_objc = true;
     }
     if (has_objc) TRACE("objc: registering %s (hook=%llx)\n", im->path.c_str(), (unsigned long long)objc_hook);
     if (has_objc && objc_hook) { uint64_t a[2] = {im->mh_rt(), (uint64_t)im->slide}; call_guest(objc_hook, a, 2); }
-    for (seg64 *s : im->segs) {
-        if (!s->maxprot) continue;   /* not mapped */
-        sect64 *sc = (sect64 *)(s + 1);
-        for (uint32_t i = 0; i < s->nsects; i++) {
-            uint8_t type = sc[i].flags & 0xFF;
+    for (const ImageSeg &is : im->segs) {
+        if (!is.seg.maxprot) continue;   /* not mapped */
+        for (const sect64 &sc : is.sects) {
+            uint8_t type = sc.flags & 0xFF;
             if (type == 0x9) /* S_MOD_INIT_FUNC_POINTERS */
-                for (uint64_t *f = (uint64_t *)im->vm(sc[i].addr), *e = f + sc[i].size / 8; f < e; f++) call_guest(*f, args4, 4);
+                for (uint64_t *f = (uint64_t *)im->vm(sc.addr), *e = f + sc.size / 8; f < e; f++) call_guest(*f, args4, 4);
             else if (type == 0x16) /* S_INIT_FUNC_OFFSETS */
-                for (uint32_t *f = (uint32_t *)im->vm(sc[i].addr), *e = f + sc[i].size / 4; f < e; f++) call_guest(im->mh_rt() + *f, args4, 4);
+                for (uint32_t *f = (uint32_t *)im->vm(sc.addr), *e = f + sc.size / 4; f < e; f++) call_guest(im->mh_rt() + *f, args4, 4);
         }
     }
 }
@@ -686,6 +704,14 @@ Image *load_dl(const std::string &file, std::string *err) {
     return im;
 }
 void rollback_dl(size_t before) {
-    if (g_images.size() > before) { g_images.resize(before); publish_image_ranges(); }
+    if (g_images.size() > before) {
+        std::vector<Image *> dropped(g_images.begin() + before, g_images.end());
+        g_images.resize(before);
+        publish_image_ranges();
+        for (Image *im : dropped) {
+            release_image_file(*im);
+            delete im;
+        }
+    }
 }
 uint64_t dl_sym(Image *im, const std::string &name) { return find_export(im, name); }

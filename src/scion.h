@@ -39,8 +39,9 @@ std::string win_to_darwin(const std::string &w);
 std::wstring darwin_to_win(const char *p, int dirfd);
 void *low_alloc(size_t n, DWORD type, DWORD prot); /* guest memory below 2^39 (Windows) */
 void *image_alloc(uint64_t at, uint64_t len);    /* an image's RWX mapping, at its address if free */
-/* the whole file, read-only and never unmapped (images live as long as the process); nullptr on failure */
+/* maps the whole file read-only; release with host_unmap_file() once linking completes (or on error); nullptr on failure */
 const uint8_t *host_map_file(const std::string &path, size_t *size);
+void host_unmap_file(const uint8_t *p, size_t size);
 /* the file's [off, off+len) copy-on-write and RWX at dst (inside an image_alloc mapping), page-aligned; false: copy it */
 bool host_map_segment(void *dst, uint64_t len, const std::string &path, uint64_t off);
 /* the mapping around a: [lo, hi) with D_PROT_* bits; false if nothing is mapped there */
@@ -69,15 +70,19 @@ struct dyldinfo { uint32_t cmd, cmdsize, rebase_off, rebase_size, bind_off, bind
 struct linkedit { uint32_t cmd, cmdsize, off, size; };
 #define CPU_X86_64 0x01000007u
 #define CPU_ARM64 0x0100000cu
+struct ImageSeg {
+    seg64 seg;
+    std::vector<sect64> sects;
+};
 struct Image {
     std::string path;
-    const uint8_t *file = nullptr; size_t file_size = 0;   /* host_map_file */
-    uint8_t *mh = nullptr;      /* header inside file */
+    const uint8_t *file = nullptr; size_t file_size = 0;   /* host_map_file; released after link */
+    uint8_t *mh = nullptr;      /* header inside file (nullptr after release_image_file) */
     uint8_t *base = nullptr;    /* mapped address of the lowest segment */
     int64_t slide = 0;
     uint64_t size = 0;
     bool arm = false;
-    std::vector<seg64 *> segs;
+    std::vector<ImageSeg> segs; /* owned copies of LC_SEGMENT_64 + sect64 (decoupled from file) */
     dyldinfo *di = nullptr;
     linkedit *chained = nullptr, *exports = nullptr;
     uint64_t entry = 0; bool unixthread = false;
@@ -90,12 +95,17 @@ struct Image {
     std::vector<Image *> deps;  /* index = library ordinal - 1 */
     bool linked = false;
     bool inited = false;
+    Image() = default;
+    Image(const Image &) = delete;
+    Image &operator=(const Image &) = delete;
+    ~Image();
     uint64_t vm(uint64_t a) const { return a + slide; }
     uint64_t mh_rt() const { /* runtime address of the mach header (start of __TEXT) */
-        for (seg64 *s : segs) if (!strncmp(s->segname, "__TEXT", 16)) return vm(s->vmaddr);
+        for (const ImageSeg &s : segs) if (!strncmp(s.seg.segname, "__TEXT", 16)) return vm(s.seg.vmaddr);
         return 0;
     }
 };
+void release_image_file(Image &im);
 Image *map_image(const std::string &path, uint32_t want);
 Image *load_all(const std::string &main_path);   /* main + dependencies, linked */
 void init_all(Image *main, uint64_t *args4);      /* objc registration + initializers, dependencies first */

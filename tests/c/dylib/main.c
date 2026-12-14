@@ -216,6 +216,38 @@ static int test_dyld_security(void) {
         fprintf(stderr, "FAIL: valid MULTI rebase values mismatch\n");
         return 7;
     }
+
+    /* 7. Post-link introspection (dladdr) must work after im->file is released */
+    Dl_info dli;
+    memset(&dli, 0, sizeof dli);
+    if (!dladdr((void *)s1, &dli) || (uint64_t)dli.dli_fbase != mh_addr || !dli.dli_fname || !dli.dli_sname || strcmp(dli.dli_sname, "s1") != 0) {
+        fprintf(stderr, "FAIL: dladdr after file release\n");
+        return 8;
+    }
+
+    /* 8. Repeated map_image + rollback_dl failure paths must not corrupt image state */
+    for (int iter = 0; iter < 16; iter++) {
+        snprintf(path, sizeof path, "/tmp/scion_dyld_fail_%d_%d.dylib", pid, iter);
+        if (iter & 1) {
+            build_dyldinfo_macho(buf, native_cpu, reb, sizeof reb, NULL, 0);
+            if (write_buf(path, buf, sizeof buf) != 0) return 9;
+        } else {
+            if (write_buf(path, trunc, sizeof trunc) != 0) return 9;
+        }
+        void *fh = dlopen(path, RTLD_NOW);
+        const char *fe = dlerror();
+        unlink(path);
+        if (fh != NULL || fe == NULL) {
+            fprintf(stderr, "FAIL: repeated failed dlopen iter=%d\n", iter);
+            return 9;
+        }
+    }
+    /* Existing loaded image must still resolve cleanly after rollbacks */
+    memset(&dli, 0, sizeof dli);
+    if (!dladdr((void *)s2, &dli) || (uint64_t)dli.dli_fbase != mh_addr || !dli.dli_sname || strcmp(dli.dli_sname, "s2") != 0) {
+        fprintf(stderr, "FAIL: dladdr after rollback_dl loop\n");
+        return 10;
+    }
     return 0;
 }
 
