@@ -23,6 +23,7 @@ fw() {
     -Xlinker -install_name -Xlinker /System/Library/Frameworks/$n.framework/Versions/A/$n -Xlinker --error-limit=0 \
     $MW/src/swift/$n/*.swift '"$@"' > $B/$n-$a.log 2>&1 \
     || { echo "compilation failed ($n, $a): $B/$n-$a.log"; grep -m8 "error" $B/$n-$a.log; exit 1; }
+  llvm-strip-18 -x $O/$n.dylib
 }
 for n in ${ONLY:-Combine Symbols UniformTypeIdentifiers SwiftUI Charts CryptoKit WidgetKit}; do
   # lib$n.dylib: the module's autolink entry is -l$n (Apple's is -framework $n)

@@ -57,6 +57,7 @@ for a in x86_64 arm64; do
     -o $O/libswift_Concurrency.dylib -Xlinker -install_name -Xlinker /usr/lib/swift/libswift_Concurrency.dylib -Xlinker --error-limit=0 \
     $(for f in $SSRC; do echo $C/$f; done) $objs $MW/bin/lib/libc++.1.dylib $MW/bin/lib/libobjc.A.dylib > $B/swift-$a.log 2>&1 \
     || { echo "compilation failed (_Concurrency, $a): $B/swift-$a.log"; grep -m8 "error" $B/swift-$a.log; exit 1; }
+  llvm-strip-18 -x $O/libswift_Concurrency.dylib
 done
 llvm-lipo-18 -create $MW/out/swift/arm64/libswift_Concurrency.dylib $MW/out/swift/x86_64/libswift_Concurrency.dylib -output $MW/bin/lib/libswift_Concurrency.dylib
 echo "OK -> $MW/bin/lib/libswift_Concurrency.dylib"

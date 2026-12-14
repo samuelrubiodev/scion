@@ -64,6 +64,7 @@ EOF
   O=$MW/out/swift/$a; mkdir -p $O
   cp $B/build-$a/core/libswiftCore.dylib $O/libswiftCore.dylib
   llvm-install-name-tool-18 -id /usr/lib/swift/libswiftCore.dylib $O/libswiftCore.dylib
+  llvm-strip-18 -x $O/libswiftCore.dylib
   rm -rf $O/Swift.swiftmodule; cp -r $B/build-$a/core/Swift.swiftmodule $O/
 done
 llvm-lipo-18 -create $MW/out/swift/arm64/libswiftCore.dylib $MW/out/swift/x86_64/libswiftCore.dylib -output $MW/bin/lib/libswiftCore.dylib
