@@ -20,6 +20,7 @@ Go: signals, preemption {arch}     | goroutines: 2999997 2999997 | 0   | - | sig
 # C++ and Objective-C
 C++ {arch}                         | CXX OK               | 0   | - | cxx_{arch}
 thread stress {arch}               | THREADS OK           | 0   | - | threads_{arch} 300
+atomics {arch}                     | ATOMICS OK           | 0   | - | atomics_{arch}
 Objective-C runtime {arch}         | all OK               | 0   | - | runtime_{arch}
 Objective-C exceptions {arch}      | EXCEPTIONS OK        | 0   | - | exceptions_{arch}
 uncaught exception {arch}          | uncaught exception 'NSRangeException' | 134 | - | exceptions_{arch} 1

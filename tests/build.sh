@@ -34,6 +34,8 @@ for a in x86_64 arm64; do
 done
 # C: signals, Mach, GCD, run-time code, vm_remap, sockets, dispatch sources, audio
 prog mach_signals c/mach_signals.c
+prog atomics c/atomics.c
+prog bench bench/bench.m "$OBJC" "$L/Foundation.dylib $L/libobjc.A.dylib"   # not a test: docs/performance.md
 prog gcd c/gcd.c
 prog jit c/jit.c
 prog remap c/remap.c
