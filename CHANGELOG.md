@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+- Windows x64: async signal injection no longer touches a thread inside a kernel transition
+  (`CONTEXT_EXCEPTION_ACTIVE`), and DF is clear in the signal trampoline.
+
+- The Mach-O loader releases each image's file mapping once it is linked (`host_unmap_file`), so its pages are no
+  longer kept resident for the whole run.
+
+- Smaller Swift libraries: `llvm-strip-18 -x` drops local symbols from each slice before `lipo`.
+
+- Objective-C method cache: retired tables are now reclaimed with epochs (EBR), eliminating ~132 KiB retained per
+  cache flush.
+
+- Auto Layout: new weighted least-squares solver with connected components, sparse `LDL^T` factorization, and a plan
+  cache for faster layout on larger windows.
+
+- Hardening: Mach-O rebase/bind loops and malformed chained-fixup variants are rejected, `NSSecureCoding` is enforced
+  on collection unarchiving, `NIBArchive` varints are bounded, and `scion install` validates bundle IDs and paths.
+
 - CoreLocation on Windows: the location comes from Windows' location service (the WinRT `Geolocator`), when the
   privacy settings let desktop apps use it. New test: `CoreLocation host service` (whatever the host answers, it must
   be consistent).

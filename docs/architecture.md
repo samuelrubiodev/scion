@@ -1,11 +1,12 @@
 # Architecture
 
-Scion runs a macOS program inside an ordinary Windows process. There is no virtual machine and no macOS kernel: the
-program's Mach-O binary is loaded into memory, linked against Scion's own implementation of the macOS libraries, and
-started. Those libraries talk to Windows through one narrow interface.
+Scion runs a macOS program inside an ordinary host process—either on Windows x64 (`scion.exe`, built with MinGW) or on
+Linux x86_64 via the native Linux host (`bin/scion`). There is no virtual machine and no macOS kernel: the program's
+Mach-O binary is loaded into memory, linked against Scion's own implementation of the macOS libraries, and started.
+Those libraries talk to the host OS through one narrow interface.
 
 ```
-                         ┌──────────────────────── one Windows process (scion.exe) ────────────────────────┐
+                         ┌─────────────── one host process (scion.exe / bin/scion) ───────────────────────┐
  Some App.app            │                                                                                │
  Contents/MacOS/SomeApp ─┼─► dyld (src/dyld.cpp) maps it, rebases, binds, runs initializers                │
                          │                                                                                │
@@ -17,11 +18,13 @@ started. Those libraries talk to Windows through one narrow interface.
                          │   │ libobjc · libc++ · libSystem (libc, pthreads, GCD, Mach, signals)    │    │
                          │   └───────────────────────────────┬──────────────────────────────────────┘    │
                          │                     host calls (src/hostcalls.h)                               │
-                         │   host side: Windows code       ▼                                              │
-                         │   files · memory · threads · locks · clocks · signals (src/host.cpp)           │
-                         │   windows · input · audio (src/ui.cpp)     arm64 JIT (src/arm64.cpp, dynarmic) │
-                         │   Metal: scion-metal.dll (Indium on Vulkan, AIR → SPIR-V)                      │
-                         │          scion-msl.dll (Metal Shading Language → AIR, with Clang)              │
+                         │   host side: Windows / Linux     ▼                                             │
+                         │   files · memory · threads · locks · clocks · signals                          │
+                         │     (Windows: src/host.cpp; Linux: src/host_linux.cpp)                         │
+                         │   windows · input · audio (src/ui.cpp / src/ui_linux.cpp: Win32 or SDL2/X11,   │
+                         │     FreeType, freedesktop services)      arm64 JIT (src/arm64.cpp, dynarmic)   │
+                         │   Metal: scion-metal.{dll,so} (Indium on Vulkan, AIR → SPIR-V)                 │
+                         │          scion-msl.{dll,so} (Metal Shading Language → AIR, with Clang)         │
                          └────────────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -32,17 +35,19 @@ started. Those libraries talk to Windows through one narrow interface.
 object layouts, calling conventions, symbol names, Objective-C metadata, Swift's runtime ABI. An app compiled by Xcode
 links against these libraries as if they were Apple's, because their exports have the same names and behavior.
 
-**The host side** is `scion.exe` (and two DLLs it loads on demand), an ordinary Windows x64 program built with MinGW.
-It owns everything that needs the operating system.
+**The host side** ships as two native implementations: Windows x64 (`scion.exe` and two DLLs loaded on demand, built
+with MinGW) and Linux x86_64 (`bin/scion` plus `scion-metal.so` / `scion-msl.so`, using `src/host_linux.cpp`,
+`src/ui_linux.cpp`, and `src/install_linux.cpp` with SDL2/X11, FreeType, and freedesktop services). It owns everything
+that needs the operating system.
 
-The two meet in **host calls** (`src/hostcalls.h`): a table of about a hundred functions, each taking up to six integer
+The two meet in **host calls** (`src/hostcalls.h`): a table of about fifty functions, each taking up to six integer
 or pointer arguments and returning an integer (negative values are Darwin `errno`s). No floats, no structs by value, no
 varargs: that keeps one generic thunk enough for both architectures. Windows, input and audio go through one of them
 (`ui`, with its own small protocol in `src/uibridge.h`); Metal goes through another (`metal`, `src/metal/mtlbridge.h`).
 
-This split is the main design rule. The guest libraries never call Windows directly, and the host never needs to know
-about Objective-C, Swift or Mach-O layouts beyond loading them. A future Linux or macOS host would only have to
-implement the host-call table.
+This split is the main design rule. The guest libraries never call the host OS directly, and the host never needs to know
+about Objective-C, Swift or Mach-O layouts beyond loading them. Both the Windows and Linux hosts implement this same
+host-call table, and nothing above the table changes between Windows and Linux.
 
 ## Loading a program (`src/dyld.cpp`)
 
@@ -56,7 +61,9 @@ implement the host-call table.
   frameworks; a framework Scion does not ship resolves to libSystem, whose stubs and a flat symbol search
   take over;
 - sets up thread-local variables (TLV), registers Objective-C classes image by image (like dyld's notifications to
-  libobjc) and runs initializers in dependency order, then jumps to `LC_MAIN` or `LC_UNIXTHREAD`.
+  libobjc) and runs initializers in dependency order, then jumps to `LC_MAIN` or `LC_UNIXTHREAD`. Once each image is
+  linked, the loader releases its file mapping (`host_unmap_file`) so the binary's pages are not kept resident for the
+  whole run.
 
 ## Running code
 
@@ -91,14 +98,30 @@ these exceptions built from open-source code: libc++/libc++abi/libunwind (LLVM) 
 
 | Library | Source | Notes |
 |---|---|---|
-| libSystem | `src/libsystem.c`, `src/libc.c`, `src/libc_ext.c`, `src/dispatch.c`, `src/stubs.c` | libc, pthreads, Mach (ports, `vm_*`, thread state), signals (Windows exceptions become Darwin signals with `sigaltstack` and `siglongjmp`), kqueue, GCD, Blocks runtime. Missing functions are added as real programs import them, Wine-style. |
+| libSystem | `src/libsystem.c`, `src/libc.c`, `src/libc_ext.c`, `src/dispatch.c`, `src/stubs.c` | libc, pthreads, Mach (ports, `vm_*`, thread state), signals (Windows exceptions become Darwin signals with `sigaltstack` and `siglongjmp`), kqueue, GCD, Blocks runtime. Host threads are reference-counted objects with slot recycling (`HostThread`), unifying `pthread_join`/`pthread_detach`, thread exit, and signal injection; exiting guest threads drain their autorelease pool and release their EBR slot before the host thread is reclaimed. Missing functions are added as real programs import them, Wine-style. |
 | libobjc | `src/objc/` | Objective-C 2 runtime with Apple's metadata layout: classes, categories, protocols, ARC entry points, weak references, associated objects, `@synchronized`, message forwarding, exceptions on libunwind, the hooks Swift uses. `objc_msgSend` is hand-written assembly for both architectures. |
-| Foundation, CoreFoundation | `src/foundation/` | Toll-free bridged: CF objects are the Foundation objects. Strings, collections, run loops, timers, notifications, operation queues, JSON, property lists (XML, binary, OpenStep), keyed archives, NSRegularExpression, dates and calendars, URLs, file management, KVO, NSInvocation, EventKit's reminders. |
-| AppKit, CoreGraphics, CoreText, CoreVideo, MetalKit, QuartzCore | `src/appkit/` | Windows are Win32 windows on one host UI thread; views are composited by Scion and drawn with its own CoreGraphics (or Metal). Menus, controls, text (CoreText layout in `coretext.m`, runs drawn by the host's text renderer), Auto Layout, table views, nibs (compiled `.nib` archives), asset catalogs (`Assets.car`), documents, status items, file dialogs. |
+| Foundation, CoreFoundation, EventKit | `src/foundation/` | Toll-free bridged: CF objects are the Foundation objects. Strings, collections, run loops, timers, notifications, operation queues, JSON, property lists (XML, binary, OpenStep), keyed archives, NSRegularExpression, dates and calendars, URLs, file management, KVO, NSInvocation, EventKit's reminders. |
+| AppKit, CoreGraphics, CoreText, CoreVideo, MetalKit, QuartzCore, UserNotifications, CoreLocation, IOKit | `src/appkit/` | Host windows on one UI thread (Win32 on Windows, SDL2/X11 on Linux); views are composited by Scion and drawn with its own CoreGraphics (or Metal). Menus, controls, text (CoreText layout in `coretext.m`, runs drawn by the host's text renderer), Auto Layout (weighted least-squares solver in `src/appkit/layout.m` with connected components, sparse `LDL^T` factorization, and a plan cache), table views, nibs (compiled `.nib` archives), asset catalogs (`Assets.car`), documents, status items, file dialogs, local notifications, CoreLocation, and IOKit power sources. |
 | Metal, MetalFX | `src/metal/` | Objective-C objects that wrap host handles; buffers live in host-visible Vulkan memory mapped into the same address space, so `-contents` is a plain pointer. |
 | GameController, CoreHaptics | `src/gamecontroller/` | XInput controllers (with rumble), raw keyboard and mouse. |
 | AudioToolbox, CoreAudio | `src/audio/` | Output AudioUnits and AudioQueues on WASAPI. |
-| Combine, SwiftUI | `src/swift/` | Written in Swift against the ABI of Apple's binaries, so apps built with Xcode link against them. SwiftUI resolves views into a node tree and lays it out with SwiftUI's propose/choose/place rule on AppKit views. |
+| Swift, Combine, SwiftUI, Charts, CryptoKit, UniformTypeIdentifiers, Symbols, WidgetKit | `src/swift/` | Written in Swift against the ABI of Apple's binaries, so apps built with Xcode link against them. SwiftUI resolves views into a node tree and lays it out with SwiftUI's propose/choose/place rule on AppKit views. |
+
+### The method cache
+
+Objective-C dispatch uses a global open-addressed method cache of 32-byte entries (`src/objc/cache.c`) read directly
+from the hand-written `objc_msgSend` assembly. Retired cache tables are reclaimed with epoch-based reclamation (EBR)
+rather than leaked on every flush:
+
+- Each thread publishes its active epoch in a cache-line-aligned per-thread slot stored at **TSD slot 121 (offset 968
+  of `struct gthread`)**, read literally by the assembly fast path.
+- On table growth or flush, writers publish the new table, advance the global epoch, issue an asymmetric process-wide
+  memory barrier (`UI_MEMBARRIER`: `membarrier` on Linux, `FlushProcessWriteBuffers` on Windows), and reclaim any
+  retired table whose retirement epoch is below the minimum published reader epoch.
+- Where the host barrier is unavailable (Wine, older kernels), readers fall back automatically to a StoreLoad fence; if
+  the barrier fails after initialization, retired tables are retained conservatively to prevent use-after-free.
+- If allocation fails during a flush, a read-only empty table is installed so stale IMPs are still invalidated.
+  `SCION_MEM_PROF=1` reports the active reclaim mode and reclaimed/freed/reused/pooled cache bytes.
 
 ## Metal
 
