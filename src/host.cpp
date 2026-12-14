@@ -844,6 +844,7 @@ static A hc_link(A sym, A from, A to, A, A, A) {
     return CreateSymbolicLinkW(t.c_str(), f.c_str(), fl) ? 0 : err_from_win();
 }
 static A hc_futex(A addr, A op, A val, A timeout, A, A) {
+    addr = G(addr);
     if (op == 1) { WakeByAddressSingle((void *)addr); return 0; }
     if (op == 2) { WakeByAddressAll((void *)addr); return 0; }
     uint32_t v = (uint32_t)val;
