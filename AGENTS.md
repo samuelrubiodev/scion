@@ -18,11 +18,10 @@ See [docs/architecture.md](docs/architecture.md) and [CONTRIBUTING.md](CONTRIBUT
 - Branches:
   - `main`: tracks `upstream/main` cleanly; do not commit directly to `main`.
   - `development`: active development branch; all feature/fix/test work lands here.
-  - `ci/setup`: CI/workflow infrastructure branch.
 - Key directories:
   - `sdk/include/`: public clean-room headers (`AppKit/`, `Foundation/`, `QuartzCore/`, etc.).
-  - `src/`: host (`*.cpp`) and guest frameworks (`foundation/`, `appkit/`, `metal/`, `objc/`, `system/`, `swift/`).
-  - `tests/`: regression suites (`objc/`, `c/`, `cpp/`, `gcd/`, `audio/`, `swift/`, `fuzz/`), `tests/build.sh`, `tests/cases.txt`, `tests/run.sh`, `tests/run.ps1`.
+  - `src/`: host (`*.cpp`) and guest frameworks (`appkit/`, `audio/`, `foundation/`, `gamecontroller/`, `metal/`, `objc/`, `swift/`).
+  - `tests/`: regression suites (`appkit/`, `apps/`, `audio/`, `c/`, `cpp/`, `fuzz/`, `gamepad/`, `gcd/`, `go/`, `metal/`, `objc/`, `swift/`), `tests/build.sh`, `tests/cases.txt`, `tests/run.sh`, `tests/run.ps1`.
   - `scripts/`: `fetch-deps.sh`, `build-dynarmic.sh`, `build-clang-linux.sh`, `build-llvm-mingw.sh`, `package.sh`.
   - `.github/workflows/`: `ci.yml`, `swift.yml`, `heavy.yml`, `release.yml`.
 

@@ -37,7 +37,7 @@ each case has a per-test timeout (`SCION_TEST_TIMEOUT`, 180 s by default) and fu
 | Desktop integration | `scion install` / `scion uninstall` of a small app bundle (Start menu on Windows, freedesktop.org on Linux) |
 | Real programs | class-dump (built from source), and the third-party apps below |
 | Runner self-tests | `tests/test_runner.sh`: checks `tests/run.sh` against timeouts, crashes, wrong exit codes, bad result files, and failure log retention (run automatically on native Linux runs) |
-| Stress matrix | `tests/stress_native.sh`: native Linux stress matrix across x86_64/arm64, sequential/parallel jobs, and shared/isolated Xvfb with `SCION_TEST_STRESS=1` (also run when `SCION_STRESS_MATRIX=1`) |
+| Stress matrix | `tests/stress_native.sh`: native Linux stress matrix across x86_64/arm64, sequential/parallel jobs, and shared/isolated Xvfb with `SCION_TEST_STRESS=1` (also run when `SCION_STRESS_MATRIX=1`; configurable via `SCION_STRESS_ROUNDS` default `3`, `SCION_STRESS_TIMEOUT` default `35` s, and `SCION_STRESS_STRICT` default `0`) |
 
 Windows have no user to click them: tests inject input through host hooks (`UI_INJECT`, `UI_PAD_INJECT`,
 `UI_RAW_INJECT`), and `SCION_TEST_GUI` / `SCION_TEST_CLICK` make any GUI app report its windows, documents and status

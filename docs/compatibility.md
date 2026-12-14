@@ -54,8 +54,13 @@ If you get another app running, please add it here (and, if it can be fetched fr
   `NSTextView` with styled text, selection and clicking), menus and key equivalents, context menus, file dialogs, Auto Layout, stack views, view-based table views,
   status items and popovers, documents, compiled nibs, asset catalogs, images (PNG, JPEG, ICNS and more through WIC),
   CoreGraphics drawing, `MTKView`, `CVDisplayLink`; a main storyboard's menu and app delegate (not its windows yet).
-  The menu bar is a native one on Windows. CoreBluetooth and IOBluetooth answer that there is no Bluetooth;
-  WidgetKit's reloads do nothing.
+  The menu bar is a native one on Windows. Local notifications (`UNUserNotificationCenter`, always authorized,
+  time-interval triggers) are shown by the host: a toast or balloon on Windows, `notify-send` on Linux. Auto Layout
+  (`src/appkit/layout.m`) solves constraints via weighted least squares (connected components, sparse `LDL^T`, and a
+  plan cache): priorities are finite weights rather than a strict lexicographic order, so conflicting `required`
+  constraints converge to the least-violating solution instead of raising, and multiplied positions are measured
+  relative to the root view rather than the nearest common ancestor. CoreBluetooth and IOBluetooth answer that there is
+  no Bluetooth; WidgetKit's reloads do nothing.
 - **Text:** attributed strings with runs of attributes (`NSAttributedString`, `CFAttributedString`), drawn and measured
   with their fonts, colors, underlines, backgrounds and paragraph styles (alignment, indents, spacing, line heights,
   wrapping and truncation). CoreText: fonts and descriptors, lines, runs, typesetters, framesetters and frames, and
@@ -81,7 +86,7 @@ If you get another app running, please add it here (and, if it can be fetched fr
   (`Table`, `TableColumn`, with a selection; clicking a column title does not sort yet), with Foundation's sort
   comparators, `FloatingPointFormatStyle`, `Date.ISO8601FormatStyle`, `URL(filePath:)`, `URLRequest`, key-path KVO,
   `os.Logger`, `UniformTypeIdentifiers` (`UTType`) and `Symbols`; `Date.FormatStyle`, percent formats,
-  interpolated `String(localized:)`, `Locale.Language` and CryptoKit's `SHA256` (no async `URLSession` yet); Swift Charts (`Chart`, line and point marks over
+  interpolated `String(localized:)`, `Locale.Language` and CryptoKit's `SHA256` (including async `URLSession.data(for:)`/`data(from:)`); Swift Charts (`Chart`, line and point marks over
   numbers, dates or categories, series, colors, symbols, the app's own axis marks and scale domains; no bar, area,
   rule or sector marks yet); desktop pieces (`HSplitView`, `DisclosureGroup`, `ViewThatFits`, `Stepper`,
   `FileDocument` with `fileExporter`, `Text(_:format:)`, `task(id:)`; gradients are painted with their first color, and
@@ -91,16 +96,20 @@ If you get another app running, please add it here (and, if it can be fetched fr
 - **Location:** CoreLocation (`CLLocationManager`: authorization, one-shot and continuous updates, the distance filter;
   `CLLocation`), with the host's location: GeoClue on Linux, Windows' location service (when Settings > Privacy > Location lets
   desktop apps use it), or `SCION_LOCATION` (see [environment.md](environment.md)). Not there yet: geocoding (`CLGeocoder` finds nothing), heading, regions and visits.
-- **Input and sound:** keyboard, mouse, XInput controllers with rumble (GameController, CoreHaptics), raw input
-  (`GCKeyboard`, `GCMouse`), audio output (AudioUnit, AudioQueue), `NSSound` with WAV files (no AIFF, MP3 or AAC
-  yet, nor the system's named sounds).
+- **Input and sound:** keyboard, mouse, global hotkeys (Carbon `RegisterEventHotKey` via `RegisterHotKey` on a Windows
+  `HWND_MESSAGE` window and `XGrabKey` on a dedicated X11 thread; collisions return `eventHotKeyExistsErr` (`-9878`),
+  and native Wayland sessions report unsupported instead of faking success), international keyboard layout and dead-key
+  translation (`UCKeyTranslate` and TIS APIs use the host layout via Windows `ToUnicodeEx` and Linux XKB, rejecting
+  Apple `uchr` tables with `paramErr` (`-50`); Option/AltGr and X11 Compose semantics are partial, with no IME),
+  XInput controllers with rumble (GameController, CoreHaptics), raw input (`GCKeyboard`, `GCMouse`), audio output
+  (AudioUnit, AudioQueue), `NSSound` with WAV files (no AIFF, MP3 or AAC yet, nor the system's named sounds).
 
 ## Not there yet
 
 These are the big gaps. Each is a good project for a contributor (see [roadmap.md](roadmap.md)).
 
 - **Networking above sockets:** no `CFNetwork` or `Network.framework`; `URLSession` has no URL cache, Digest/NTLM
-  authentication or server-trust challenges, WebSocket or background sessions, and no Swift `async` methods;
+  authentication or server-trust challenges, WebSocket or background sessions;
   credentials are not kept in a keychain. On Windows, GCD read and write sources fire for sockets only (a pipe or a
   file counts as always ready).
 - **Child processes:** no `fork`. On Windows a child gets descriptors 0-2 only, `kill` ends it without running its
@@ -110,7 +119,7 @@ These are the big gaps. Each is a good project for a contributor (see [roadmap.m
   (no bidirectional reordering). A glyph is its character. No input methods, spell checking or undo in text views.
 - **Graphics:** no OpenGL, no CoreAnimation beyond what Metal presentation needs, no CoreImage.
 - **Media:** no AVFoundation, video or audio input.
-- **Services:** no iCloud, Keychain (Security), StoreKit, notifications, XPC services or login items.
+- **Services:** no iCloud, Keychain (Security), StoreKit, XPC services or login items.
 - **Metal:** no ray tracing, mesh shaders or tile shaders; desktop GPUs are not tile-based, so imageblocks and
   programmable blending need emulation that does not exist yet.
 - **Performance:** arm64 code is translated as it runs, so the first run of an arm64 program is the slowest; later runs
