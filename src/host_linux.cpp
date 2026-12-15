@@ -434,7 +434,7 @@ HC hc_random(A buf, A n, A, A, A, A) {
     for (A got = 0; got < n;) { ssize_t r = getrandom((char *)buf + got, (size_t)(n - got), 0); if (r > 0) got += r; else if (errno != EINTR) return derr(); }
     return 0;
 }
-HC hc_ncpu(A, A, A, A, A, A) { return sysconf(_SC_NPROCESSORS_ONLN); }
+HC hc_ncpu(A, A, A, A, A, A) { static const long n = sysconf(_SC_NPROCESSORS_ONLN); return n; }   /* glibc reads /sys each time */
 HC hc_math(A op, A a, A b, A c, A, A) {
     double x, y, z, r = 0; memcpy(&x, &a, 8); memcpy(&y, &b, 8); memcpy(&z, &c, 8);
     switch (op) {

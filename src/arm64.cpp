@@ -633,6 +633,14 @@ static ArmEnv *new_env(struct gthread *t) {
     cfg.enable_cycle_counting = false; /* block links then poll halt_reason, so other threads can interrupt loops */
     /* fastmem: guest VA == host VA, so the arena base is 0; faults fall back to the callbacks above */
     if (!getenv("SCION_NOFASTMEM")) { cfg.fastmem_pointer = 0; cfg.fastmem_address_space_bits = 47; cfg.silently_mirror_fastmem = false; }
+    /* Exclusives (LDXR/STXR, and the LSE atomics the patched dynarmic builds from them) inline: a fastmem load, then a
+     * host compare-and-swap against the value it read, as QEMU's user mode does (ABA goes unnoticed). dynarmic's global
+     * monitor would instead take a spin lock and clear the reservations of all MAX_CPUS processors on every store. */
+    if (cfg.fastmem_pointer && !getenv("SCION_EXCLUSIVE_MONITOR")) {
+        cfg.fastmem_exclusive_access = true;
+        cfg.unsafe_optimizations = true;
+        cfg.optimizations |= Dynarmic::OptimizationFlag::Unsafe_IgnoreGlobalMonitor;
+    }
     /* SCION_JIT_MB: code cache per thread (dynarmic's default is 128 MB; when it fills, everything is recompiled) */
     if (const char *m = getenv("SCION_JIT_MB")) cfg.code_cache_size = (size_t)strtoul(m, nullptr, 10) << 20;
     if (const char *o = getenv("SCION_OPT")) cfg.optimizations = (Dynarmic::OptimizationFlag)strtoul(o, nullptr, 16); /* tuning */

@@ -101,6 +101,7 @@ exactly as it would on macOS. Whatever needs the host goes through one narrow ta
 - [Testing](docs/testing.md): the regression suite, on the Linux host, on Windows and under Wine
 - [Compatibility](docs/compatibility.md): what works, what does not, and how to find out why an app fails
 - [Environment variables](docs/environment.md): switches for running, tracing and profiling
+- [Performance](docs/performance.md): measuring Scion, where it stands, what is left to speed up
 - [Roadmap](docs/roadmap.md): where the project is going
 
 ## Contributing

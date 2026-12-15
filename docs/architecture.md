@@ -164,6 +164,6 @@ sdk/            headers the guest code is compiled against (no Apple SDK needed)
 compat/win/     small shims for building third-party code with MinGW
 patches/        patches applied to dependencies by scripts/fetch-deps.sh
 scripts/        dependency fetching and helper builds
-tests/          the regression suite (docs/testing.md)
+tests/          the regression suite (docs/testing.md) and a micro-benchmark (docs/performance.md)
 docs/           this documentation
 ```

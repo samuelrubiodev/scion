@@ -1,0 +1,110 @@
+diff --git a/src/dynarmic/frontend/A64/decoder/a64.inc b/src/dynarmic/frontend/A64/decoder/a64.inc
+index 23f8b719..425035f7 100644
+--- a/src/dynarmic/frontend/A64/decoder/a64.inc
++++ b/src/dynarmic/frontend/A64/decoder/a64.inc
+@@ -186,6 +186,8 @@ INST(LDAR,                   "LDARB, LDARH, LDAR",                        "zz001
+ //INST(CASB,                   "CASB, CASAB, CASALB, CASLB",                "000010001L1sssssp11111nnnnnttttt") // ARMv8.1
+ //INST(CASH,                   "CASH, CASAH, CASALH, CASLH",                "010010001L1sssssp11111nnnnnttttt") // ARMv8.1
+ //INST(CAS,                    "CAS, CASA, CASAL, CASL",                    "1z0010001L1sssssp11111nnnnnttttt") // ARMv8.1
++INST(LSE_CAS,                "CAS, CASB, CASH (all orderings)",          "zz0010001L1sssssp11111nnnnnttttt") // ARMv8.1
++INST(LSE_LDop,               "LDADD..LDUMIN, SWP, LDAPR (all sizes)",    "zz111000AR1ssssspppp00nnnnnttttt") // ARMv8.1, 8.3
+ 
+ // Loads and stores - Load register (literal)
+ INST(LDR_lit_gen,            "LDR (literal)",                             "0z011000iiiiiiiiiiiiiiiiiiittttt")
+diff --git a/src/dynarmic/frontend/A64/translate/impl/impl.h b/src/dynarmic/frontend/A64/translate/impl/impl.h
+index 86bc534d..6f60286e 100644
+--- a/src/dynarmic/frontend/A64/translate/impl/impl.h
++++ b/src/dynarmic/frontend/A64/translate/impl/impl.h
+@@ -246,6 +246,8 @@ struct TranslatorVisitor final {
+     bool STLR(Imm<2> size, Reg Rn, Reg Rt);
+     bool LDLAR(Imm<2> size, Reg Rn, Reg Rt);
+     bool LDAR(Imm<2> size, Reg Rn, Reg Rt);
++    bool LSE_LDop(Imm<2> size, bool A, bool R, Reg Rs, Imm<4> op, Reg Rn, Reg Rt);
++    bool LSE_CAS(Imm<2> size, bool L, Reg Rs, bool o0, Reg Rn, Reg Rt);
+     bool CASP(bool sz, bool L, Reg Rs, bool o0, Reg Rn, Reg Rt);
+     bool CASB(bool L, Reg Rs, bool o0, Reg Rn, Reg Rt);
+     bool CASH(bool L, Reg Rs, bool o0, Reg Rn, Reg Rt);
+diff --git a/src/dynarmic/frontend/A64/translate/impl/load_store_exclusive.cpp b/src/dynarmic/frontend/A64/translate/impl/load_store_exclusive.cpp
+index 0e67e11b..916c32b4 100644
+--- a/src/dynarmic/frontend/A64/translate/impl/load_store_exclusive.cpp
++++ b/src/dynarmic/frontend/A64/translate/impl/load_store_exclusive.cpp
+@@ -207,3 +207,79 @@ bool TranslatorVisitor::LDAR(Imm<2> sz, Reg Rn, Reg Rt) {
+ }
+ 
+ }  // namespace Dynarmic::A64
++
++// ARMv8.1 LSE atomics (CAS, LDADD..LDUMIN, SWP), as an exclusive load and an exclusive store of the result: when the
++// store loses the reservation, the result register is left alone and the instruction runs again.
++namespace Dynarmic::A64 {
++
++static bool LSEAtomic(TranslatorVisitor& v, size_t bytes, unsigned op, Reg Rs, Reg Rn, Reg Rt) {
++    // op: 0 add, 1 clr, 2 eor, 3 set, 4 smax, 5 smin, 6 umax, 7 umin, 8 swp, 9 cas
++    const size_t bits = bytes * 8;
++    const size_t regsize = bits == 64 ? 64 : 32;
++    auto& ir = v.ir;
++    const IR::U64 address = Rn == Reg::SP ? IR::U64{v.SP(64)} : IR::U64{v.X(64, Rn)};
++    const auto acc = IR::AccType::ORDERED;
++    const auto narrow = [&](IR::U32U64 x) -> IR::UAny {
++        switch (bits) {
++        case 8: return ir.LeastSignificantByte(x);
++        case 16: return ir.LeastSignificantHalf(x);
++        default: return x;
++        }
++    };
++    const auto wide = [&](IR::U32U64 x, bool sign) -> IR::U32U64 { return bits >= 32 ? x : sign ? v.SignExtend(narrow(x), 32) : v.ZeroExtend(narrow(x), 32); };
++    const auto imm = [&](u64 x) -> IR::U32U64 { return regsize == 64 ? IR::U32U64{ir.Imm64(x)} : IR::U32U64{ir.Imm32(static_cast<u32>(x))}; };
++
++    const IR::U32U64 old = v.ZeroExtend(IR::UAny{v.ExclusiveMem(address, bytes, acc)}, regsize);
++    const IR::U32U64 s = IR::U32U64{v.X(regsize, Rs)};
++    IR::U32U64 value;
++    switch (op) {
++    case 0: value = ir.Add(old, s); break;
++    case 1: value = ir.AndNot(old, s); break;
++    case 2: value = ir.Eor(old, s); break;
++    case 3: value = ir.Or(old, s); break;
++    case 4: value = ir.MaxSigned(wide(old, true), wide(s, true)); break;
++    case 5: value = ir.MinSigned(wide(old, true), wide(s, true)); break;
++    case 6: value = ir.MaxUnsigned(old, wide(s, false)); break;
++    case 7: value = ir.MinUnsigned(old, wide(s, false)); break;
++    case 8: value = s; break;
++    default: {  // CAS: store Rt when the old value equals Rs, else put the old value back
++        const IR::U32U64 d = ir.Eor(old, wide(s, false));
++        const IR::U32U64 ne = ir.LogicalShiftRight(ir.Or(d, ir.Sub(imm(0), d)), ir.Imm8(static_cast<u8>(regsize - 1)));
++        const IR::U32U64 eq = ir.Sub(ne, imm(1));  // all ones when equal
++        value = ir.Or(ir.And(IR::U32U64{v.X(regsize, Rt)}, eq), ir.AndNot(old, eq));
++        break;
++    }
++    }
++    const IR::U32 status = v.ExclusiveMem(address, bytes, acc, IR::UAnyU128{narrow(value)});
++
++    const Reg dest = op == 9 ? Rs : Rt;
++    if (dest != Reg::ZR) {  // in 64 bits: a W write would clear the top half of a register that must stay as it was
++        const IR::U64 ok = ir.Sub(ir.ZeroExtendToLong(status), ir.Imm64(1));  // all ones when the store succeeded
++        const IR::U64 old64 = regsize == 64 ? IR::U64{old} : ir.ZeroExtendToLong(old);
++        v.X(64, dest, ir.Or(ir.And(old64, ok), ir.AndNot(IR::U64{v.X(64, dest)}, ok)));
++    }
++    ir.SetCheckBit(ir.IsZero(status));
++    ir.SetTerm(IR::Term::CheckBit{IR::Term::LinkBlock{ir.current_location->AdvancePC(4)}, IR::Term::LinkBlock{*ir.current_location}});
++    return false;
++}
++
++bool TranslatorVisitor::LSE_LDop(Imm<2> size, bool A, bool R, Reg Rs, Imm<4> op, Reg Rn, Reg Rt) {
++    const size_t bytes = size_t{1} << size.ZeroExtend();
++    const unsigned o = op.ZeroExtend();
++    if (o == 0b1100 && A && !R && Rs == Reg::R31) {  // LDAPR: a load-acquire
++        const IR::U64 address = Rn == Reg::SP ? IR::U64{SP(64)} : IR::U64{X(64, Rn)};
++        const size_t regsize = bytes == 8 ? 64 : 32;
++        X(regsize, Rt, ZeroExtend(IR::UAny{Mem(address, bytes, IR::AccType::ORDERED)}, regsize));
++        return true;
++    }
++    if (o > 8) {
++        return InterpretThisInstruction();
++    }
++    return LSEAtomic(*this, bytes, o, Rs, Rn, Rt);
++}
++
++bool TranslatorVisitor::LSE_CAS(Imm<2> size, bool, Reg Rs, bool, Reg Rn, Reg Rt) {  // every ordering is the strongest
++    return LSEAtomic(*this, size_t{1} << size.ZeroExtend(), 9, Rs, Rn, Rt);
++}
++
++}  // namespace Dynarmic::A64

@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- Faster: mutexes, condition variables and `malloc`'s lock are taken with atomics in the guest, with no host call
+  unless a thread has to sleep or be woken; arm64 code runs the ARMv8.1 LSE atomics (CAS, LDADD, SWP...) and LDAPR in
+  the JIT instead of leaving it for each one (`patches/dynarmic-lse.patch`), with exclusives done as an inline host
+  compare-and-swap (`SCION_EXCLUSIVE_MONITOR=1` for dynarmic's global monitor); `NSString` hashing and equality no
+  longer copy the string; GCD no longer reads the CPU count from `/sys` on every `dispatch_async`. Retain/release is
+  about 1.4x (x86_64) and 1.8x (arm64) faster, `dispatch_group_async` 10x. New: `docs/performance.md`, a
+  micro-benchmark (`tests/bench`) and the `atomics` test.
+
 - Windows x64: async signal injection no longer touches a thread inside a kernel transition
   (`CONTEXT_EXCEPTION_ACTIVE`), and DF is clear in the signal trampoline.
 

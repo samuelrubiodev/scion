@@ -408,13 +408,19 @@ int pthread_mutexattr_init(uint64_t *a) { memset(a, 0, 16); return 0; }
 int pthread_mutexattr_settype(uint64_t *a, int t) { a[1] = (uint64_t)t; return 0; }
 int pthread_mutexattr_gettype(const uint64_t *a, int *t) { *t = (int)a[1]; return 0; }
 int pthread_mutexattr_destroy(uint64_t *a) { return 0; }
-int pthread_cond_timedwait(uint64_t *c, uint64_t *m, const struct timespec *abs) {
-    int64_t rel = abs->tv_sec * 1000000000 + abs->tv_nsec - H(clock, 0);
-    return (int)-H(cond, c + 1, m + 1, 0, rel < 0 ? 0 : rel);
-}
 int sched_yield(void) { H(sleep, 0); return 0; }
-/* the host lock/condvar live at offset 8, after Darwin's signature word */
-/* Darwin pthread_mutex_t is 64 bytes: [0] signature, [1] host SRWLOCK, [2] owner, [3] recursion depth (recursive only) */
+/* Mutexes and condition variables live in the guest: a 32-bit word that atomics take when it is free, and the host's
+ * futex (Linux) or WaitOnAddress (Windows) only to sleep and wake when it is not. An uncontended lock costs no hostcall.
+ * Lock word: 0 free, 1 held, 2 held with (maybe) sleepers (Drepper, "Futexes are tricky", mutex 2). */
+static inline void glock(uint32_t *w) {
+    uint32_t c = 0;
+    if (__atomic_compare_exchange_n(w, &c, 1, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
+    if (c != 2) c = __atomic_exchange_n(w, 2, __ATOMIC_ACQUIRE);
+    while (c) { H(futex, w, 0, 2, -1); c = __atomic_exchange_n(w, 2, __ATOMIC_ACQUIRE); }
+}
+static inline int gtrylock(uint32_t *w) { uint32_t c = 0; return __atomic_compare_exchange_n(w, &c, 1, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED); }
+static inline void gunlock(uint32_t *w) { if (__atomic_exchange_n(w, 0, __ATOMIC_RELEASE) == 2) H(futex, w, 1, 0, 0); }
+/* Darwin pthread_mutex_t is 64 bytes: [0] signature, [1] the lock word, [2] owner, [3] recursion depth (recursive only) */
 #define MTX_SIG_RECURSIVE_INIT 0x32AAABA2ull /* PTHREAD_RECURSIVE_MUTEX_INITIALIZER */
 #define MTX_SIG_RECURSIVE 0x4d55545852ull    /* ours: initialized as PTHREAD_MUTEX_RECURSIVE */
 int pthread_mutex_init(uint64_t *m, const uint64_t *a) { memset(m, 0, 64); if (a && a[1] == 2) m[0] = MTX_SIG_RECURSIVE; return 0; }
@@ -423,22 +429,22 @@ int pthread_mutex_lock(uint64_t *m) {
     if (mtx_recursive(m)) {
         uint64_t me = (uint64_t)self();
         if (__atomic_load_n(&m[2], __ATOMIC_RELAXED) == me) { m[3]++; return 0; }
-        H(lock, m + 1, 0); __atomic_store_n(&m[2], me, __ATOMIC_RELAXED); m[3] = 1; return 0;
+        glock((uint32_t *)(m + 1)); __atomic_store_n(&m[2], me, __ATOMIC_RELAXED); m[3] = 1; return 0;
     }
-    H(lock, m + 1, 0); return 0;
+    glock((uint32_t *)(m + 1)); return 0;
 }
 int pthread_mutex_unlock(uint64_t *m) {
     if (mtx_recursive(m)) { if (--m[3]) return 0; __atomic_store_n(&m[2], 0, __ATOMIC_RELAXED); }
-    H(lock, m + 1, 1); return 0;
+    gunlock((uint32_t *)(m + 1)); return 0;
 }
 int pthread_mutex_trylock(uint64_t *m) {
     if (mtx_recursive(m)) {
         uint64_t me = (uint64_t)self();
         if (__atomic_load_n(&m[2], __ATOMIC_RELAXED) == me) { m[3]++; return 0; }
-        if (!H(lock, m + 1, 2)) return 16;
+        if (!gtrylock((uint32_t *)(m + 1))) return 16;
         __atomic_store_n(&m[2], me, __ATOMIC_RELAXED); m[3] = 1; return 0;
     }
-    return H(lock, m + 1, 2) ? 0 : 16 /* EBUSY */;
+    return gtrylock((uint32_t *)(m + 1)) ? 0 : 16 /* EBUSY */;
 }
 /* pthread_rwlock_t (200 bytes): [1] host SRWLOCK, [2] exclusive owner (0 = held shared or free) */
 int pthread_rwlock_init(uint64_t *l, const void *a) { memset(l, 0, 200); return 0; }
@@ -462,13 +468,38 @@ void __assert_rtn(const char *fn, const char *file, int line, const char *expr) 
     write(2, b, strlen(b)); abort();
 }
 int pthread_mutex_destroy(uint64_t *m) { return 0; }
+/* Darwin pthread_cond_t is 48 bytes: [0] signature, [1] low half: a sequence bumped by every signal, high half: the
+ * number of waiters (signals with nobody waiting make no hostcall). A waiter sleeps until the sequence moves. */
 int pthread_cond_init(uint64_t *c, const void *a) { memset(c, 0, 48); return 0; }
-int pthread_cond_wait(uint64_t *c, uint64_t *m) { H(cond, c + 1, m + 1, 0, -1); return 0; }
-int pthread_cond_timedwait_relative_np(uint64_t *c, uint64_t *m, const struct timespec *ts) {
-    return (int)-H(cond, c + 1, m + 1, 0, ts->tv_sec * 1000000000 + ts->tv_nsec);
+static int cond_wait(uint64_t *c, uint64_t *m, int64_t ns) {
+    uint32_t *seq = (uint32_t *)(c + 1), *waiters = seq + 1;
+    __atomic_fetch_add(waiters, 1, __ATOMIC_SEQ_CST);
+    uint32_t v = __atomic_load_n(seq, __ATOMIC_SEQ_CST);
+    uint64_t owner = 0, depth = 0;
+    if (mtx_recursive(m)) { owner = m[2]; depth = m[3]; m[3] = 0; __atomic_store_n(&m[2], 0, __ATOMIC_RELAXED); }
+    gunlock((uint32_t *)(m + 1));
+    int64_t r = H(futex, seq, 0, v, ns);
+    __atomic_fetch_sub(waiters, 1, __ATOMIC_SEQ_CST);
+    uint32_t *w = (uint32_t *)(m + 1), x;   /* relock as contended: other waiters may have been woken with us */
+    while ((x = __atomic_exchange_n(w, 2, __ATOMIC_ACQUIRE))) H(futex, w, 0, 2, -1);
+    if (depth) { __atomic_store_n(&m[2], owner, __ATOMIC_RELAXED); m[3] = depth; }
+    return r == -D_ETIMEDOUT || r == -60 ? 60 /* ETIMEDOUT */ : 0;
 }
-int pthread_cond_signal(uint64_t *c) { H(cond, c + 1, 0, 1, 0); return 0; }
-int pthread_cond_broadcast(uint64_t *c) { H(cond, c + 1, 0, 2, 0); return 0; }
+static void cond_wake(uint64_t *c, int all) {
+    uint32_t *seq = (uint32_t *)(c + 1);
+    __atomic_fetch_add(seq, 1, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(seq + 1, __ATOMIC_SEQ_CST)) H(futex, seq, all ? 2 : 1, 0, 0);
+}
+int pthread_cond_wait(uint64_t *c, uint64_t *m) { cond_wait(c, m, -1); return 0; }
+int pthread_cond_timedwait_relative_np(uint64_t *c, uint64_t *m, const struct timespec *ts) {
+    return cond_wait(c, m, ts->tv_sec * 1000000000 + ts->tv_nsec);
+}
+int pthread_cond_timedwait(uint64_t *c, uint64_t *m, const struct timespec *abs) {
+    int64_t rel = abs->tv_sec * 1000000000 + abs->tv_nsec - H(clock, 0);
+    return rel <= 0 ? 60 : cond_wait(c, m, rel);
+}
+int pthread_cond_signal(uint64_t *c) { cond_wake(c, 0); return 0; }
+int pthread_cond_broadcast(uint64_t *c) { cond_wake(c, 1); return 0; }
 int pthread_cond_destroy(uint64_t *c) { return 0; }
 int pthread_key_create(unsigned long *k, void (*dtor)(void *)) {
     *k = (unsigned long)__atomic_fetch_add(&next_key, 1, __ATOMIC_RELAXED);
@@ -718,19 +749,19 @@ void *malloc(size_t n) {
         return h + 1;
     }
     int c = 0; while ((16u << c) < need) c++;
-    H(lock, &malloc_lock, 0);
+    glock((uint32_t *)&malloc_lock);
     struct mhdr *h = freelist[c];
     if (h) freelist[c] = *(void **)h;
     else {
         size_t sz = 16u << c;
         if (arena + sz > arena_end) {
             arena = mmap(0, 4 << 20, 3, D_MAP_ANON | D_MAP_PRIVATE, -1, 0);
-            if (arena == (void *)-1) { arena = arena_end = 0; H(lock, &malloc_lock, 1); return 0; }
+            if (arena == (void *)-1) { arena = arena_end = 0; gunlock((uint32_t *)&malloc_lock); return 0; }
             arena_end = arena + (4 << 20);
         }
         h = (struct mhdr *)arena; arena += sz;
     }
-    H(lock, &malloc_lock, 1);
+    gunlock((uint32_t *)&malloc_lock);
     h->size = n; h->cls = (uint64_t)c;
     return h + 1;
 }
@@ -739,9 +770,9 @@ void free(void *p) {
     struct mhdr *h = (struct mhdr *)p - 1;
     if (h->cls == NCLS) { munmap(h, h->size + sizeof *h); return; }
     if (h->cls & 0x100) __builtin_trap();   /* freed twice: stop here (with a backtrace), not later in malloc */
-    H(lock, &malloc_lock, 0);
+    glock((uint32_t *)&malloc_lock);
     *(void **)h = freelist[h->cls]; freelist[h->cls] = h; h->cls |= 0x100;
-    H(lock, &malloc_lock, 1);
+    gunlock((uint32_t *)&malloc_lock);
 }
 void *calloc(size_t a, size_t b) {
     size_t total;
