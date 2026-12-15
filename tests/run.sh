@@ -86,6 +86,16 @@ mkdir -p "$FAIL_LOG_DIR"
 if [ -z "$DISPLAY" ] && [ -z "$SCION_NO_XVFB" ]; then
   pgrep -f "Xvfb :88" >/dev/null || (Xvfb :88 -screen 0 1280x1024x24 -nolisten tcp >/dev/null 2>&1 &); sleep 2; export DISPLAY=:88
 fi
+# tests that move the pointer (XTest) and grab it get an X server each: DISPLAY=:N in cases.txt
+if [ -z "$SCION_NO_XVFB" ] && command -v Xvfb >/dev/null; then
+  for d in $(grep -o 'DISPLAY=:[0-9]*' "$CASES_FILE" 2>/dev/null | cut -d: -f2 | sort -u); do
+    pgrep -f "Xvfb :$d " >/dev/null || { (Xvfb :$d -screen 0 1280x1024x24 -nolisten tcp >/dev/null 2>&1 &); sleep 1; }
+  done
+fi
+# a session bus for the tray (StatusNotifierItem) when there is none
+if [ -z "$DBUS_SESSION_BUS_ADDRESS" ] && command -v dbus-daemon >/dev/null; then
+  DBUS_SESSION_BUS_ADDRESS=$(dbus-daemon --session --fork --print-address=1 2>/dev/null) && export DBUS_SESSION_BUS_ADDRESS
+fi
 # a wineserver started without a display would hide the GPU from Vulkan
 [ -n "$RUN" ] && { wineserver -k 2>/dev/null; wineserver -w 2>/dev/null; }
 
