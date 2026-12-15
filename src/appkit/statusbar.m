@@ -1,7 +1,9 @@
 /* statusbar.m — NSStatusBar / NSStatusItem: the menu-bar extras of macOS become icons in the Windows notification area.
  * Each item keeps its button in a hidden window whose frame is the icon's rect (apps place their popovers relative to
  * it); the button is drawn into a bitmap that becomes the tray icon whenever it changes. A click on the icon runs the
- * local event monitors (as a mouse-down in that window would), then shows the item's menu or sends the button's action. */
+ * local event monitors (as a mouse-down in that window would), then shows the item's menu or sends the button's action.
+ * Where the host can hand the menu to the desktop (Linux: D-Bus), the desktop shows it: the item sends it whenever it is
+ * set and when it is about to open, and the host reports the chosen item. */
 #import "internal.h"
 
 @interface NSStatusItem () {
@@ -9,8 +11,10 @@
     int _sid;
     NSWindow *_win;
     BOOL _pending;
+    NSArray *_menuRows;   /* the menu as last exported ([item, level], ids 1..) */
 }
 - (void)_mwScheduleIcon;
+- (void)_mwExportMenu;
 @end
 
 static NSMutableArray *g_items;
@@ -97,7 +101,7 @@ static NSRect g_click_rect;
 - (void)dealloc {
     [NSObject cancelPreviousPerformRequestsWithTarget:self];
     _button->_item = nil; ((_MWStatusWindow *)_win)->_item = nil;
-    [_button release]; [_menu release]; [_view release]; [_autosaveName release];
+    [_button release]; [_menu release]; [_menuRows release]; [_view release]; [_autosaveName release];
     [_win close]; [_win release];
     [super dealloc];
 }
@@ -106,7 +110,7 @@ static NSRect g_click_rect;
 - (CGFloat)length { return _length; }
 - (void)setLength:(CGFloat)l { _length = l; [self _mwScheduleIcon]; }
 - (NSMenu *)menu { return _menu; }
-- (void)setMenu:(NSMenu *)m { [m retain]; [_menu release]; _menu = m; }
+- (void)setMenu:(NSMenu *)m { [m retain]; [_menu release]; _menu = m; [self _mwExportMenu]; }
 - (NSView *)view { return _view; }
 - (void)setView:(NSView *)v { [v retain]; [_view release]; _view = v; [self _mwScheduleIcon]; }
 - (NSString *)autosaveName { return _autosaveName; }
@@ -117,7 +121,7 @@ static NSRect g_click_rect;
 - (void)setVisible:(BOOL)v {
     if (v == _visible) return;
     _visible = v;
-    if (v) [self _mwUpdateIcon]; else ui(UI_STATUS_ITEM, (uint64_t)_sid, 0, 0, 0, 0);
+    if (v) [self _mwScheduleIcon]; else ui(UI_STATUS_ITEM, (uint64_t)_sid, 0, 0, 0, 0);   /* after the app has set the item up */
 }
 /* the old API (before the button) */
 - (NSString *)title { return _button.title; }
@@ -205,7 +209,27 @@ static NSRect g_click_rect;
     NSString *tip = v.toolTip ? v.toolTip : [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleName"];
     ui(UI_STATUS_ITEM, (uint64_t)_sid, 1, U(&img), U(tip ? [tip UTF8String] : ""), 0);
 }
+- (void)_mwExportMenu {
+    MwMenuItem *items = NULL;
+    NSArray *rows = _menu ? mw_menu_items(_menu, &items) : nil;
+    [_menuRows release]; _menuRows = [rows retain];
+    ui(UI_STATUS_MENU, (uint64_t)_sid, U(items), rows.count, 0, 0);
+    free(items);
+}
 - (void)_mwClick:(const MwEvent *)h {
+    id<NSMenuDelegate> d = _menu.delegate;
+    if (h->button == 2) {   /* the desktop is about to show the exported menu */
+        [_menu update];
+        if ([(id)d respondsToSelector:@selector(menuWillOpen:)]) [d menuWillOpen:_menu];
+        [self _mwExportMenu];
+        return;
+    }
+    if (h->button == 3) {
+        NSMenuItem *i = h->b >= 1 && h->b <= _menuRows.count ? _menuRows[h->b - 1][0] : nil;
+        if (i.enabled && !i.submenu) [i.menu performActionForItemAtIndex:[i.menu indexOfItem:i]];
+        return;
+    }
+    if (h->button == 4) { if ([(id)d respondsToSelector:@selector(menuDidClose:)]) [d menuDidClose:_menu]; return; }
     CGFloat s = mw_scale0();
     NSRect raw = NSMakeRect(h->x / s, mw_height0() - (h->y + h->dy) / s, fmax(h->dx / s, 1), fmax(h->dy / s, 1));
     NSScreen *sc = [NSScreen mainScreen];

@@ -248,10 +248,7 @@ static BOOL mw_popup(NSMenu *m, NSWindow *w, NSPoint p) {
     if (i.enabled) [i.menu performActionForItemAtIndex:[i.menu indexOfItem:i]];
     return YES;
 }
-NSMenuItem *mw_popup_choose(NSMenu *m, NSWindow *w, NSPoint p) {
-    if (!m) return nil;
-    [m update];
-    if ([(id)m.delegate respondsToSelector:@selector(menuWillOpen:)]) [m.delegate menuWillOpen:m];
+NSArray *mw_menu_items(NSMenu *m, MwMenuItem **out) {
     NSMutableArray *rows = [NSMutableArray array];
     flatten(m, 0, rows);
     MwMenuItem *items = calloc([rows count] ? [rows count] : 1, sizeof *items);
@@ -262,6 +259,16 @@ NSMenuItem *mw_popup_choose(NSMenu *m, NSWindow *w, NSPoint p) {
         o->id = (int32_t)n; o->level = [r[1] intValue]; o->flags = item_flags(i, i.menu, NO);
         o->title = [i.title UTF8String]; o->key = [i.keyEquivalent UTF8String]; o->key_modifiers = (uint32_t)i.keyEquivalentModifierMask;
     }
+    *out = items;
+    return rows;
+}
+NSMenuItem *mw_popup_choose(NSMenu *m, NSWindow *w, NSPoint p) {
+    if (!m) return nil;
+    [m update];
+    if ([(id)m.delegate respondsToSelector:@selector(menuWillOpen:)]) [m.delegate menuWillOpen:m];
+    MwMenuItem *items;
+    NSArray *rows = mw_menu_items(m, &items);
+    NSUInteger n = [rows count];
     CGFloat sc = w ? w.backingScaleFactor : 1;
     CGFloat h = w ? [w _mwRootView].bounds.size.height : 0;
     if (w && h <= 0) h = [w contentRectForFrameRect:w.frame].size.height;
