@@ -431,12 +431,24 @@ void _scion_objc_image(struct mh *h, intptr_t slide) {
 static struct shard { pthread_mutex_t m; struct ptrmap rc; } shards[NSHARD]; /* extra retains beyond 1; flag bit 63 = deallocating */
 static struct shard *shard_of(id o) { return &shards[hptr((uintptr_t)o) & (NSHARD - 1)]; }
 #define DEALLOCATING (1ull << 63)
+/* Objects from class_createInstance count their references in their malloc header (libSystem: 32 bits, the top one
+ * meaning "deallocating"): atomics, no lock. Others (static, from other allocators) use the side table. */
+uint32_t *_scion_obj_rc(const void *); void _scion_obj_mark(void *);
+#define RC_DEALLOC (1u << 31)
 id _scion_objc_rootRetain(id o) {
+    uint32_t *rc = _scion_obj_rc(o);
+    if (rc) { __atomic_fetch_add(rc, 1, __ATOMIC_RELAXED); return o; }
     struct shard *s = shard_of(o);
     pthread_mutex_lock(&s->m); (*pm_slot(&s->rc, (uintptr_t)o, 1))++; pthread_mutex_unlock(&s->m);
     return o;
 }
 BOOL _scion_objc_rootTryRetain(id o) {
+    uint32_t *rc = _scion_obj_rc(o);
+    if (rc) {
+        uint32_t v = __atomic_load_n(rc, __ATOMIC_RELAXED);
+        do { if (v & RC_DEALLOC) return 0; } while (!__atomic_compare_exchange_n(rc, &v, v + 1, 1, __ATOMIC_RELAXED, __ATOMIC_RELAXED));
+        return 1;
+    }
     struct shard *s = shard_of(o); BOOL ok;
     pthread_mutex_lock(&s->m);
     uintptr_t *v = pm_slot(&s->rc, (uintptr_t)o, 1);
@@ -446,6 +458,12 @@ BOOL _scion_objc_rootTryRetain(id o) {
 }
 /* returns 1 when the object must be deallocated */
 BOOL _scion_objc_rootRelease(id o) {
+    uint32_t *rc = _scion_obj_rc(o);
+    if (rc) {
+        uint32_t v = __atomic_load_n(rc, __ATOMIC_RELAXED), n;
+        do { if (v & RC_DEALLOC) return 0; n = v ? v - 1 : RC_DEALLOC; } while (!__atomic_compare_exchange_n(rc, &v, n, 1, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED));
+        return n == RC_DEALLOC;
+    }
     struct shard *s = shard_of(o); int dealloc = 0;
     pthread_mutex_lock(&s->m);
     uintptr_t *v = pm_slot(&s->rc, (uintptr_t)o, 1);
@@ -456,6 +474,8 @@ BOOL _scion_objc_rootRelease(id o) {
     return dealloc;
 }
 uintptr_t _scion_objc_rootRetainCount(id o) {
+    uint32_t *rc = _scion_obj_rc(o);
+    if (rc) return (__atomic_load_n(rc, __ATOMIC_RELAXED) & ~RC_DEALLOC) + 1;
     struct shard *s = shard_of(o);
     pthread_mutex_lock(&s->m); uintptr_t *v = pm_slot(&s->rc, (uintptr_t)o, 0); uintptr_t r = v ? (*v & ~DEALLOCATING) + 1 : 1; pthread_mutex_unlock(&s->m);
     return r;
@@ -622,6 +642,7 @@ id class_createInstance(Class c, size_t extra) {
     id o = calloc(1, c->rw->instanceSize + extra);
     if (!o) return 0;
     o->isa = c;
+    _scion_obj_mark(o);
     if (__builtin_expect(g_mem_track, 0)) __atomic_fetch_add(&g_obj_alloc, 1, __ATOMIC_RELAXED);
     return o;
 }
@@ -636,7 +657,7 @@ void *objc_destructInstance(id o) {
     weak_clear(o);
     objc_removeAssociatedObjects(o);
     sync_remove(o);
-    struct shard *s = shard_of(o); pthread_mutex_lock(&s->m); pm_del(&s->rc, (uintptr_t)o); pthread_mutex_unlock(&s->m);
+    if (!_scion_obj_rc(o)) { struct shard *s = shard_of(o); pthread_mutex_lock(&s->m); pm_del(&s->rc, (uintptr_t)o); pthread_mutex_unlock(&s->m); }
     return o;
 }
 id object_dispose(id o) { if (o) { if (__builtin_expect(g_mem_track, 0)) __atomic_fetch_add(&g_obj_dealloc, 1, __ATOMIC_RELAXED); objc_destructInstance(o); free(o); } return 0; }
