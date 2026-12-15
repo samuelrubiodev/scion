@@ -24,7 +24,18 @@ struct timespec { int64_t tv_sec, tv_nsec; };
 
 int snprintf(char *, size_t, const char *, ...); int strncmp(const char *, const char *, size_t); void abort(void);
 void *malloc(size_t); void free(void *);
-static struct gthread *self(void) { return (struct gthread *)H(self); }
+/* the calling thread's struct gthread, without a hostcall: x86_64 keeps it at %gs:scion_tsd_off (Windows: a TLS slot of
+ * the TEB; Linux: %gs is the struct itself, slot 0 pointing to it), arm64 in TPIDRRO_EL0 (both set up by the host) */
+extern uint64_t scion_tsd_off;
+static inline struct gthread *self(void) {
+    struct gthread *t;
+#ifdef __x86_64__
+    __asm__("movq %%gs:(%1), %0" : "=r"(t) : "r"(scion_tsd_off));
+#else
+    __asm__("mrs %0, tpidrro_el0" : "=r"(t));
+#endif
+    return t;
+}
 int *__error(void) { return &self()->err; }
 static int64_t ret(int64_t r) { if (r < 0) { self()->err = (int)-r; return -1; } return r; }
 static int fail(int e) { self()->err = e; return -1; }
@@ -363,6 +374,7 @@ static void run_key_dtors(void) { /* as POSIX: up to 4 rounds while destructors 
         key_dtor[CACHE_EBR_TSD_SLOT](v);
     }
 }
+static void tc_flush(void);
 static void *thread_trampoline(void *p) {
     struct tstart *t = p;
     void *r;
@@ -371,6 +383,7 @@ static void *thread_trampoline(void *p) {
     run_key_dtors();
     self()->tsd[120] = 0;
     free(t);
+    tc_flush();
     return r;
 }
 void pthread_exit(void *v) {
@@ -739,6 +752,79 @@ static void *freelist[NCLS];
 static uint64_t malloc_lock;
 static char *arena, *arena_end;
 struct mhdr { uint64_t size, cls; };
+/* Arena chunks are 4 MB, aligned, and registered, so a pointer can be known to be a block's start for sure: each
+ * chunk opens with a bitmap of the blocks that hold Objective-C objects (_scion_obj_mark), whose reference count then
+ * lives in their header (_scion_obj_rc) instead of the runtime's side table. Under malloc_lock. */
+#define CHUNK (4u << 20)
+#define CH_MAP (CHUNK / 16 / 8)   /* one bit per 16-byte granule */
+#define CH_SLOTS 4096             /* ponytail: 16 GB of chunks are known; later ones keep their objects' counts in the side table */
+static uintptr_t chunks[CH_SLOTS];
+static unsigned ch_hash(uintptr_t b) { return (unsigned)((b >> 22) * 0x9E3779B1u) & (CH_SLOTS - 1); }
+static int arena_refill(void) {
+    char *m = mmap(0, 2 * CHUNK, 3, D_MAP_ANON | D_MAP_PRIVATE, -1, 0);
+    if (m == (void *)-1) return 0;
+    char *b = (char *)(((uintptr_t)m + CHUNK - 1) & ~(uintptr_t)(CHUNK - 1));
+    if (b > m) munmap(m, (size_t)(b - m));
+    if (b + CHUNK < m + 2 * CHUNK) munmap(b + CHUNK, (size_t)(m + 2 * CHUNK - (b + CHUNK)));
+    for (unsigned i = ch_hash((uintptr_t)b), k = 0; k < CH_SLOTS; k++, i = (i + 1) & (CH_SLOTS - 1))
+        if (!chunks[i]) { __atomic_store_n(&chunks[i], (uintptr_t)b, __ATOMIC_RELEASE); break; }
+    arena = b + CH_MAP; arena_end = b + CHUNK;
+    return 1;
+}
+static uint8_t *obj_bit(const void *o, uint8_t *mask) {   /* o's bit in its chunk's map, or 0 outside the arenas */
+    uintptr_t b = (uintptr_t)o & ~(uintptr_t)(CHUNK - 1), off = (uintptr_t)o - b;
+    if (off < CH_MAP + 16 || (off & 15)) return 0;
+    for (unsigned i = ch_hash(b), k = 0; k < CH_SLOTS; k++, i = (i + 1) & (CH_SLOTS - 1)) {
+        uintptr_t v = __atomic_load_n(&chunks[i], __ATOMIC_ACQUIRE);
+        if (v == b) { *mask = (uint8_t)(1u << (off >> 4 & 7)); return (uint8_t *)b + (off >> 7); }
+        if (!v) return 0;
+    }
+    return 0;
+}
+#define OBJ_FLAG 0x200   /* in mhdr.cls: the block holds an object marked in its chunk's map */
+void _scion_obj_mark(void *o) {   /* class_createInstance: o (from calloc) counts its references in its header */
+    uint8_t m, *bit = obj_bit(o, &m);
+    if (!bit) return;
+    struct mhdr *h = (struct mhdr *)o - 1;
+    h->cls = (h->cls & 0xFF) | OBJ_FLAG;   /* count 0 (one reference) in the top half */
+    __atomic_fetch_or(bit, m, __ATOMIC_RELEASE);
+}
+uint32_t *_scion_obj_rc(const void *o) {   /* the count of extra references of a marked object, or 0 */
+    uint8_t m, *bit = obj_bit(o, &m);
+    return bit && (__atomic_load_n(bit, __ATOMIC_ACQUIRE) & m) ? (uint32_t *)&((struct mhdr *)o - 1)->cls + 1 : 0;
+}
+
+/* Each thread keeps up to TC_MAX freed blocks of each class for itself (glibc's tcache): most malloc/free pairs take no
+ * lock. A thread's cache goes back to the shared lists when it ends. */
+#define TC_MAX 32
+struct tcache { void *head[NCLS]; uint32_t n[NCLS]; };
+static struct tcache *tc_get(void) {
+    struct gthread *t = self();
+    if (!t->mcache) {   /* calloc would come back here: straight from the arena */
+        size_t need = (sizeof(struct tcache) + sizeof(struct mhdr) + 15) & ~(size_t)15;
+        int c = 0; while ((16u << c) < need) c++;
+        glock((uint32_t *)&malloc_lock);
+        if (arena + (16u << c) > arena_end && !arena_refill()) { gunlock((uint32_t *)&malloc_lock); return 0; }
+        struct mhdr *h = (struct mhdr *)arena; arena += 16u << c;
+        gunlock((uint32_t *)&malloc_lock);
+        h->size = sizeof(struct tcache); h->cls = (uint64_t)c;
+        memset(h + 1, 0, sizeof(struct tcache));
+        t->mcache = h + 1;
+    }
+    return t->mcache;
+}
+static void tc_flush(void) {   /* a thread ends: its cached blocks go back to everyone */
+    struct gthread *t = self();
+    struct tcache *tc = t->mcache;
+    if (!tc) return;
+    t->mcache = 0;
+    glock((uint32_t *)&malloc_lock);
+    for (int c = 0; c < NCLS; c++)
+        while (tc->head[c]) { void *b = tc->head[c]; tc->head[c] = *(void **)b; *(void **)b = freelist[c]; freelist[c] = b; }
+    struct mhdr *th = (struct mhdr *)tc - 1;
+    *(void **)th = freelist[th->cls & 0xFF]; freelist[th->cls & 0xFF] = th;
+    gunlock((uint32_t *)&malloc_lock);
+}
 void *malloc(size_t n) {
     if (n > SIZE_MAX - sizeof(struct mhdr)) { *__error() = D_ENOMEM; return 0; }
     size_t need = n + sizeof(struct mhdr);
@@ -749,16 +835,18 @@ void *malloc(size_t n) {
         return h + 1;
     }
     int c = 0; while ((16u << c) < need) c++;
+    struct tcache *tc = tc_get();
+    if (tc && tc->head[c]) {
+        struct mhdr *h = tc->head[c]; tc->head[c] = *(void **)h; tc->n[c]--;
+        h->size = n; h->cls = (uint64_t)c;
+        return h + 1;
+    }
     glock((uint32_t *)&malloc_lock);
     struct mhdr *h = freelist[c];
     if (h) freelist[c] = *(void **)h;
     else {
         size_t sz = 16u << c;
-        if (arena + sz > arena_end) {
-            arena = mmap(0, 4 << 20, 3, D_MAP_ANON | D_MAP_PRIVATE, -1, 0);
-            if (arena == (void *)-1) { arena = arena_end = 0; gunlock((uint32_t *)&malloc_lock); return 0; }
-            arena_end = arena + (4 << 20);
-        }
+        if (arena + sz > arena_end && !arena_refill()) { gunlock((uint32_t *)&malloc_lock); return 0; }
         h = (struct mhdr *)arena; arena += sz;
     }
     gunlock((uint32_t *)&malloc_lock);
@@ -770,8 +858,13 @@ void free(void *p) {
     struct mhdr *h = (struct mhdr *)p - 1;
     if (h->cls == NCLS) { munmap(h, h->size + sizeof *h); return; }
     if (h->cls & 0x100) __builtin_trap();   /* freed twice: stop here (with a backtrace), not later in malloc */
+    if (h->cls & OBJ_FLAG) { uint8_t m, *bit = obj_bit(p, &m); if (bit) __atomic_fetch_and(bit, (uint8_t)~m, __ATOMIC_RELEASE); }
+    int c = (int)(h->cls & 0xFF);
+    h->cls = (uint64_t)c | 0x100;
+    struct tcache *tc = self()->mcache;
+    if (tc && tc->n[c] < TC_MAX) { *(void **)h = tc->head[c]; tc->head[c] = h; tc->n[c]++; return; }
     glock((uint32_t *)&malloc_lock);
-    *(void **)h = freelist[h->cls]; freelist[h->cls] = h; h->cls |= 0x100;
+    *(void **)h = freelist[c]; freelist[c] = h;
     gunlock((uint32_t *)&malloc_lock);
 }
 void *calloc(size_t a, size_t b) {
@@ -1399,8 +1492,8 @@ __asm__(".globl _scion_tlv_get_addr\n_scion_tlv_get_addr:\n"
         " movdqu %xmm8, 192(%rsp)\n movdqu %xmm9, 208(%rsp)\n movdqu %xmm10, 224(%rsp)\n movdqu %xmm11, 240(%rsp)\n"
         " movdqu %xmm12, 256(%rsp)\n movdqu %xmm13, 272(%rsp)\n movdqu %xmm14, 288(%rsp)\n movdqu %xmm15, 304(%rsp)\n"
         " call _scion_tlv_slow\n"
-        " movq 0(%rsp), %rcx\n movq 8(%rsp), %rdx\n movq 16(%rsp), %rsi\n movq 24(%rsp), %rdi\n"
-        " movq 32(%rsp), %r8\n movq 40(%rsp), %r9\n movq 48(%rsp), %r10\n movq 56(%rsp), %r11\n"
+        " movq 0(%rsp), %rcx\n movq %rdx, 8(%rsp)\n movq %rsi, 16(%rsp)\n movq %rdi, 24(%rsp)\n"
+        " movq %r8, 32(%rsp)\n movq %r9, 40(%rsp)\n movq %r10, 48(%rsp)\n movq %r11, 56(%rsp)\n"
         " movdqu 64(%rsp), %xmm0\n movdqu 80(%rsp), %xmm1\n movdqu 96(%rsp), %xmm2\n movdqu 112(%rsp), %xmm3\n"
         " movdqu 128(%rsp), %xmm4\n movdqu 144(%rsp), %xmm5\n movdqu 160(%rsp), %xmm6\n movdqu 176(%rsp), %xmm7\n"
         " movdqu 192(%rsp), %xmm8\n movdqu 208(%rsp), %xmm9\n movdqu 224(%rsp), %xmm10\n movdqu 240(%rsp), %xmm11\n"
