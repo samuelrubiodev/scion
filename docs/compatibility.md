@@ -54,7 +54,11 @@ If you get another app running, please add it here (and, if it can be fetched fr
   `NSTextView` with styled text, selection and clicking), menus and key equivalents, context menus, file dialogs, Auto Layout, stack views, view-based table views,
   status items and popovers, documents, compiled nibs, asset catalogs, images (PNG, JPEG, ICNS and more through WIC),
   CoreGraphics drawing, `MTKView`, `CVDisplayLink`; a main storyboard's menu and app delegate (not its windows yet).
-  The menu bar is a native one on Windows. Local notifications (`UNUserNotificationCenter`, always authorized,
+  The menu bar is a native one on Windows; on Linux Scion draws it at the top of each window, with its menus, submenus
+  and context menus (pointer and keys), Metal windows included. Status items show in the notification area on Windows
+  and in the tray on Linux desktops that have one (KDE, GNOME with the AppIndicator extension, XFCE...), as
+  StatusNotifierItems on D-Bus; their menus go to the desktop as D-Bus menus (`com.canonical.dbusmenu`), drawn in its
+  style and brought up to date (`menuNeedsUpdate:`) when they open. Local notifications (`UNUserNotificationCenter`, always authorized,
   time-interval triggers) are shown by the host: a toast or balloon on Windows, `notify-send` on Linux. Auto Layout
   (`src/appkit/layout.m`) solves constraints via weighted least squares (connected components, sparse `LDL^T`, and a
   plan cache): priorities are finite weights rather than a strict lexicographic order, so conflicting `required`
