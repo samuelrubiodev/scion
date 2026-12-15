@@ -22,17 +22,17 @@ code shows as offsets in the Mach-O files (subtract the slice's offset in a univ
 ## Where it stands
 
 Measured on the native Linux host, on a 2-CPU x86_64 cloud machine (lower is better; ns per operation unless noted).
-"Before" is the main branch before these changes; "after" adds guest-side locks, native LSE atomics in the arm64 JIT and the other
-fixes below.
+"Before" is the main branch before this work; "now" adds everything below. The machine is noisy: differences under
+about 20% mean little.
 
-| | native Linux | x86_64 before | x86_64 after | arm64 before | arm64 after |
+| | native Linux | x86_64 before | x86_64 now | arm64 before | arm64 now |
 |---|---:|---:|---:|---:|---:|
 | CPU: hash 50 MB (ms) | 39 | 40 | 38 | 199 | 106 |
-| `malloc` + `free`, 64 B | 10 | 45 | 34 | 183 | 97 |
+| `malloc` + `free`, 64 B | 10 | 45 | 9–13 | 183 | 48–50 |
 | `pthread_mutex` lock + unlock | 4 | 22 | 16 | 82 | 47 |
 | `objc_msgSend` (cached) | | 3 | 2 | 18 | 15 |
-| `retain` + `release` | | 48 | 35 | 305 | 166 |
-| `alloc` + `init` + `release` | | 152 | 141 | 954 | 637 |
+| `retain` + `release` | | 48 | 25 | 305 | 160 |
+| `alloc` + `init` + `release` | | 152 | 115 | 954 | 640 |
 | `NSString` `isEqual:` + `hash` | | 399 | 83 | 2670 | 460 |
 | `NSDictionary` lookup | | 134 | 112 | 698 | 581 |
 | `NSJSONSerialization`, small object | | 6240 | 4170 | 28615 | 21595 |
@@ -59,20 +59,24 @@ for plain CPU work, plus the cost of whatever leaves the JIT (host calls, instru
   heap; constant strings copy their characters without a message per character.
 - **The CPU count** is read once: glibc's `sysconf` reads `/sys` every time, and GCD asked for it on every
   `dispatch_async`.
+- **Per-thread `malloc` caches.** Each thread keeps up to 32 freed blocks of each size class (as glibc's tcache), so
+  most `malloc`/`free` pairs take no lock; they go back to the shared lists when the thread ends.
+- **Reference counts in the object's header.** Arena chunks are now 4 MB-aligned and registered, each with a bitmap of
+  the blocks that hold Objective-C objects; an object from `class_createInstance` keeps its count in its `malloc`
+  header and `retain`/`release` are one atomic operation, without the side table's lock (which other objects still use).
+- **The current thread without a host call.** libSystem reads its thread structure from `%gs` (x86_64) or `TPIDRRO_EL0`
+  (arm64) instead of asking the host: `errno`, `pthread_getspecific` and the `malloc` caches use it.
 
 ## What is left
 
 In order of expected effect:
 
-1. **Reference counts.** `retain` and `release` look the object up in a side table under a lock, on every call. Apple's
-   runtime keeps the count in the object's `isa` (non-pointer isa); a lock-free table, or the count in the `malloc`
-   header for objects Scion allocated, would cut most of that.
-2. **`malloc`.** One global lock and power-of-two size classes, with no per-thread caches; a mimalloc-style allocator
-   (per-thread free lists) would bring it close to native.
-3. **Foundation's collections and strings** go through messages for every element and keep strings as UTF-16 copies;
+1. **Foundation's collections and strings** go through messages for every element and keep strings as UTF-16 copies;
    `NSDictionary` builds an `NSNumber` and hashes it through messages. Direct access to the concrete classes' storage
    would help, as the `NSString` fix did.
-4. **The arm64 JIT.** dynarmic's code is about 3 times slower than native. Its optimization passes and the size of
+2. **The arm64 JIT.** dynarmic's code is about 3 times slower than native. Its optimization passes and the size of
    blocks (calls, returns, `check_halt_on_memory_access`) are the levers; the code cache already saves compile time
    on later runs.
-5. **System calls** cost a host call each, a few tens of nanoseconds more than native on Linux: file I/O is close to native already.
+3. **`objc_msgSend` on arm64**: 15 ns against 2 on x86_64, mostly the JIT's cost per call and block; for arm64 apps
+   it now dominates `retain`/`release` and allocation.
+4. **System calls** cost a host call each, a few tens of nanoseconds more than native on Linux: file I/O is close to native already.

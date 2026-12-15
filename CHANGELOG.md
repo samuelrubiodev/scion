@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Faster: `malloc` keeps per-thread caches of freed blocks (no lock for most calls); objects from
+  `class_createInstance` count their references in their `malloc` header with atomics instead of the runtime's locked
+  side table (arena chunks are aligned and know which blocks hold objects); libSystem finds the current thread through
+  `%gs` / `TPIDRRO_EL0` instead of a host call. On x86_64 `malloc`+`free` is 3–4x faster and `retain`+`release` 1.4x.
+
 - Faster: mutexes, condition variables and `malloc`'s lock are taken with atomics in the guest, with no host call
   unless a thread has to sleep or be woken; arm64 code runs the ARMv8.1 LSE atomics (CAS, LDADD, SWP...) and LDAPR in
   the JIT instead of leaving it for each one (`patches/dynarmic-lse.patch`), with exclusives done as an inline host
