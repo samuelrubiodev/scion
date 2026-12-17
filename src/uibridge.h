@@ -37,7 +37,12 @@ enum {
                             7 real X11 pointer hit-test at screen (b, c) -> window id or 0, -2 if unsupported,
                             8 X11 input-shape rect count, 9 the last UI_NOTIFY as "title\nbody" into char *b,
                             capacity c -> 1 if there was one, 10 the last UI_OPEN as "how target" into char *b, capacity c -> 1 if
-                            there was one; with b NULL, later UI_OPENs only record (tests)), value */
+                            there was one; with b NULL, later UI_OPENs only record (tests); Linux, whose menus Scion draws: 11 where
+                            menu item b shows, int32_t c[4] = x, y, w, h screen pixels -> 1 (bar titles always; items while their
+                            menu is open; a context menu's items as 1 << 20 + id), 12 real pointer input through XTest: move to
+                            b, c and click button d (1 left, 3 right; 0: move only) -> 1, 0 without XTest; 13 status item b through D-Bus, op c:
+                            0 icon size (w | h << 16), 1 Activate, 2 ContextMenu, 3 its menu's layout as text into char *d,
+                            capacity e, 4 click its menu's item d -> -1 when not on the bus, 0 on hosts without D-Bus), value */
     UI_RAW_NEXT,         /* MwRaw *out, timeout_ns: raw keyboard/mouse input (GCKeyboard, GCMouse) while the app is in front */
     UI_RAW_INJECT,       /* const MwRaw*: a synthetic raw event (tests) */
     UI_TEXT,             /* MwText*, b = mask_cap bytes (required >0 when mask != 0; 0 rejected with -2): measures (mask == 0) or renders into mask -> 1 ok, -2 buffer too small, 0 fail */
@@ -56,6 +61,8 @@ enum {
                             a toast on 10/11, from the app's notification-area icon; Linux: notify-send) -> 1 */
     UI_OPEN,             /* const char *target, int how: 0 opens a URL, or a file or folder (a path), with the host's default
                             program; 1 shows a path in the file manager (Explorer selects it; Linux opens its folder) -> 1 started */
+    UI_STATUS_MENU,      /* id, const MwMenuItem *items, count (0: none): status item id's menu, for the desktop to show
+                            (Linux: com.canonical.dbusmenu on D-Bus; ids are the guest's) -> 1, 0 when the host shows none */
     UI_OP_COUNT
 };
 
@@ -114,7 +121,8 @@ enum {
     UI_EV_MENU_OPEN,        /* a menu is about to show: answer with UI_MENU_STATE */
     UI_EV_DPI,              /* a = new dpi */
     UI_EV_QUIT,             /* system shutdown / logoff */
-    UI_EV_STATUS,           /* a = status item id, button (0 left, 1 right); x, y, dx, dy = the icon's rect, screen pixels */
+    UI_EV_STATUS,           /* a = status item id, button (0 left, 1 right; its UI_STATUS_MENU: 2 about to open (answer
+                               with UI_STATUS_MENU), 3 item b chosen, 4 closed); x, y, dx, dy = the icon's rect, screen pixels */
     UI_EV_HOTKEY,           /* a = registered hotkey id */
 };
 

@@ -108,6 +108,8 @@ NSViewController *mw_view_controller_for_view(NSView *v); /* perf.m: owning NSVi
 void mw_binding_push(id control, NSString *binding, id value); /* misc.m: push control edits to bound model */
 void mw_cache_display(NSView *v, NSRect r, NSBitmapImageRep *rep);
 NSMenuItem *mw_popup_choose(NSMenu *m, NSWindow *w, NSPoint p); /* menu.m: the chosen item (its action not performed) */
+NSArray *mw_menu_items(NSMenu *m, MwMenuItem **items);  /* menu.m: m's visible items, depth first ([item, level] rows), and
+                                                           as MwMenuItems with ids 1.. (calloc'd: free them) */
 
 typedef NS_ENUM(NSUInteger, NSTextFieldBezelStyle) {
     NSTextFieldSquareBezel = 0,

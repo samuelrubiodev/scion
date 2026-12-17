@@ -58,7 +58,10 @@ icons after a few seconds and quit. That is how the third-party apps are checked
 `tests/run.sh` needs Wine (64-bit), a display and Vulkan:
 
 - With no `DISPLAY`, it starts `Xvfb :88`. Wine's null display driver gives windows no size, so the window tests need a
-  real (or virtual) X server.
+  real (or virtual) X server. Tests that move the pointer with XTest and grab it (the menu bar's) get one each, from
+  `DISPLAY=:N` in their line of `cases.txt`.
+- With no session bus, it starts one (`dbus-daemon`), for the tray tests on the native Linux host (the icon, and its
+  menu as the tray reads it).
 - Mesa's **lavapipe** (`mesa-vulkan-drivers`) provides Vulkan on the CPU, so the Metal tests run without a GPU, slowly.
 - The runner restarts `wineserver` first: one started without a display hides the GPU from Vulkan.
 - If Wine aborts with `free(): invalid pointer` in a container, create its runtime directory (`mkdir -p /run/user/$(id -u)`).

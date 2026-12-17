@@ -27,7 +27,7 @@ furthest.
 These are the areas where work has the most effect. Each is self-contained enough for one contributor to own.
 
 **Linux** (`src/host_linux.cpp`, `src/ui_linux.cpp`)
-- A menu bar, status items in the tray (StatusNotifierItem), HiDPI, a Flatpak or AppImage.
+- HiDPI, a Flatpak or AppImage. The menu bar, menus (including Metal windows) and the tray (with D-Bus menus) are there.
 - CoreLocation: geocoding, heading.
 
 **Run more apps**
